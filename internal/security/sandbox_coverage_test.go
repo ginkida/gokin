@@ -3,13 +3,16 @@ package security
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -297,58 +300,89 @@ func TestSandbox_ApplySandbox_NonLinux(t *testing.T) {
 // TLS — WithSSRFRedirectProtection (0% → full)
 // ===========================================================================
 
+// httptest servers listen on loopback, which the real guard refuses at dial
+// time. Redirect tests therefore allow loopback dials so that the redirect
+// check, not the dialer, is what refuses.
+func loopbackAllowed(ip net.IP) bool { return !ip.IsLoopback() && DefaultIPValidator.isBlockedIP(ip) }
+
 func TestSandbox_WithSSRFRedirectProtection_BlocksInternalRedirect(t *testing.T) {
+	var reached atomic.Bool
+	internal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached.Store(true) }))
+	defer internal.Close()
 	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "http://127.0.0.1:1/", http.StatusFound)
+		http.Redirect(w, r, internal.URL+"/", http.StatusFound)
 	}))
 	defer bad.Close()
 
-	client := &http.Client{}
-	protected := WithSSRFRedirectProtection(client)
-
-	_, err := protected.Get(bad.URL)
-	if err == nil {
-		t.Error("WithSSRFRedirectProtection should block redirect to 127.0.0.1")
+	_, err := withSSRFProtection(&http.Client{}, loopbackAllowed).Get(bad.URL)
+	if err == nil || !strings.Contains(err.Error(), "SSRF protection blocked redirect") {
+		t.Fatalf("redirect to loopback not refused by the redirect check: %v", err)
 	}
-	if !strings.Contains(err.Error(), "SSRF") {
-		t.Errorf("error should mention SSRF, got: %v", err)
-	}
-}
-
-func TestSandbox_WithSSRFRedirectProtection_AllowsSafeRedirect(t *testing.T) {
-	// httptest.Server binds to 127.0.0.1, which SSRF protection blocks.
-	// So we can't test "safe redirect" with a real httptest server.
-	// Instead, verify that the redirect handler IS called and the block
-	// happens at the redirect target (not at the initial request).
-	// This still exercises the CheckRedirect closure.
-	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Redirect to a blocked IP — the protection should block this.
-		http.Redirect(w, r, "http://10.0.0.1/", http.StatusFound)
-	}))
-	defer redirector.Close()
-
-	client := &http.Client{}
-	protected := WithSSRFRedirectProtection(client)
-
-	_, err := protected.Get(redirector.URL)
-	// The redirect to 10.0.0.1 should be blocked by SSRF protection.
-	if err == nil {
-		t.Error("should error on redirect to blocked IP 10.0.0.1")
+	if reached.Load() {
+		t.Fatal("redirect target was contacted")
 	}
 }
 
 func TestSandbox_WithSSRFRedirectProtection_TooManyRedirects(t *testing.T) {
-	loop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, r.URL.String(), http.StatusFound)
+	client := withSSRFProtection(&http.Client{}, loopbackAllowed)
+	// Exercise the counter directly: a live redirect chain would leave loopback.
+	via := make([]*http.Request, 10)
+	req, _ := http.NewRequest(http.MethodGet, "http://8.8.8.8/", nil)
+	if err := client.CheckRedirect(req, via); err == nil || !strings.Contains(err.Error(), "too many redirects") {
+		t.Fatalf("redirect limit not enforced: %v", err)
+	}
+	if err := client.CheckRedirect(req, via[:1]); err != nil {
+		t.Fatalf("redirect to a public address refused: %v", err)
+	}
+}
+
+// The DNS-rebinding case: the URL check passed on one answer and the
+// connection resolves to an internal address. Only the dial-time guard can
+// stop it, so the request here deliberately skips ValidateURLForSSRF.
+func TestSandbox_WithSSRFRedirectProtection_RefusesInternalDial(t *testing.T) {
+	var reached atomic.Bool
+	internal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached.Store(true) }))
+	defer internal.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(internal.URL, "http://"))
+
+	for _, client := range []*http.Client{
+		WithSSRFRedirectProtection(&http.Client{}),
+		WithSSRFRedirectProtection(&http.Client{Transport: &http.Transport{}}),
+	} {
+		_, err := client.Get("http://localhost:" + port + "/")
+		if err == nil || !strings.Contains(err.Error(), "SSRF protection: connection to") {
+			t.Fatalf("dial to loopback through a name not refused: %v", err)
+		}
+	}
+	if reached.Load() {
+		t.Fatal("internal server was contacted")
+	}
+}
+
+// A local HTTP proxy (127.0.0.1:7890 and the like) must keep working: the
+// guard exempts the configured proxy address and nothing else.
+func TestSandbox_WithSSRFRedirectProtection_AllowsConfiguredLoopbackProxy(t *testing.T) {
+	var proxied atomic.Value
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Store(r.URL.String())
+		_, _ = w.Write([]byte("via proxy"))
 	}))
-	defer loop.Close()
+	defer proxy.Close()
+	proxyURL, _ := url.Parse(proxy.URL)
 
-	client := &http.Client{}
-	protected := WithSSRFRedirectProtection(client)
+	client := WithSSRFRedirectProtection(&http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}})
+	resp, err := client.Get("http://example.com/page")
+	if err != nil {
+		t.Fatalf("request through a loopback proxy refused: %v", err)
+	}
+	_ = resp.Body.Close()
+	if got, _ := proxied.Load().(string); got != "http://example.com/page" {
+		t.Fatalf("proxy saw %q", got)
+	}
 
-	_, err := protected.Get(loop.URL)
-	if err == nil {
-		t.Error("should error on too many redirects")
+	// Without the proxy the same loopback address is refused.
+	if _, err := WithSSRFRedirectProtection(&http.Client{}).Get(proxy.URL); err == nil {
+		t.Fatal("loopback target reachable when it is not the configured proxy")
 	}
 }
 

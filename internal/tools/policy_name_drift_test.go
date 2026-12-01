@@ -3,6 +3,8 @@ package tools
 import (
 	"sort"
 	"testing"
+
+	"gokin/internal/client"
 )
 
 // A tool name written into a policy set must name a tool that exists. A
@@ -34,6 +36,13 @@ func TestPolicyToolSetsNameOnlyRegisteredTools(t *testing.T) {
 		"sequentialReadOnlyTools": sequentialReadOnlyTools,
 		"planModeReadOnlyTools":   planModeReadOnlyTools,
 		"idempotentStateTools":    idempotentStateTools,
+		"client.compactArgumentTools": func() map[string]bool {
+			set := map[string]bool{}
+			for _, name := range client.CompactArgumentToolNames() {
+				set[name] = true
+			}
+			return set
+		}(),
 	}
 	for preset, members := range toolPresets {
 		expanded, err := ExpandToolPresets(members)

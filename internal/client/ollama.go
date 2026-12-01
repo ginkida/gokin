@@ -409,7 +409,14 @@ func (c *OllamaClient) doStreamChat(ctx context.Context, req *api.ChatRequest) (
 				prefix := fallbackText.String() + resp.Message.Content[:min(len(resp.Message.Content), 4096-fallbackText.Len())]
 				fallbackTool = fallbackToolHeader(prefix)
 			}
-			if err := textGuard.check(req.Model, fallbackTool, resp.Message.Content, textLimit); err != nil {
+			// The text stream can hold several calls after this header, so a
+			// path tool's small limits must not govern the whole response; each
+			// parsed call is still checked under its own name below.
+			guardTool := fallbackTool
+			if compactArgumentTools[guardTool] {
+				guardTool = ""
+			}
+			if err := textGuard.check(req.Model, guardTool, resp.Message.Content, textLimit); err != nil {
 				return err
 			}
 			if textLimit > 0 {

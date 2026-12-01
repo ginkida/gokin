@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -43,9 +44,22 @@ func NewDownloader(config *Config, tempDir string) *Downloader {
 	if err != nil {
 		httpClient = &http.Client{Timeout: 10 * time.Minute}
 	}
-	httpClient = security.WithSSRFRedirectProtection(httpClient)
+	// Every hop, including redirects, must stay on GitHub's release hosts over
+	// HTTPS. Certificate verification then proves the peer is GitHub, which is
+	// a stronger guarantee than judging the resolved IP and, unlike that,
+	// works behind fake-IP DNS proxies that answer from 198.18.0.0/15.
+	redirecting := *httpClient
+	redirecting.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("too many redirects")
+		}
+		if err := validateUpdateDownloadURL(req.URL.String()); err != nil {
+			return fmt.Errorf("SSRF protection blocked update redirect: %w", err)
+		}
+		return nil
+	}
 	return &Downloader{
-		httpClient:  httpClient,
+		httpClient:  &redirecting,
 		config:      config,
 		tempDir:     tempDir,
 		validateURL: validateUpdateDownloadURL,
@@ -184,12 +198,28 @@ func (d *Downloader) validateDownloadURL(rawURL string) error {
 	return validator(rawURL)
 }
 
+// validateUpdateDownloadURL admits only GitHub release hosts over HTTPS on
+// the default port. Release metadata comes from the GitHub API, so an asset or
+// checksum URL anywhere else is not one GitHub handed out.
 func validateUpdateDownloadURL(rawURL string) error {
-	result := security.ValidateURLForSSRF(rawURL)
-	if !result.Valid {
-		return fmt.Errorf("unsafe update URL: %s", result.Reason)
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("unsafe update URL: %w", err)
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if !strings.EqualFold(parsed.Scheme, "https") || parsed.User != nil ||
+		(parsed.Port() != "" && parsed.Port() != "443") || !isGitHubReleaseHost(host) {
+		return fmt.Errorf("unsafe update URL: %q is not a GitHub release host over HTTPS", parsed.Host)
 	}
 	return nil
+}
+
+func isGitHubReleaseHost(host string) bool {
+	switch host {
+	case "github.com", "api.github.com":
+		return true
+	}
+	return strings.HasSuffix(host, ".githubusercontent.com") && host != ".githubusercontent.com"
 }
 
 func (d *Downloader) ensureTempDir() error {
@@ -368,7 +398,7 @@ func (d *Downloader) extractTarGz(archivePath, binaryName string) (string, error
 
 		// Archive paths always use slash separators, regardless of host OS.
 		baseName := path.Base(strings.ReplaceAll(header.Name, "\\", "/"))
-		if baseName == binaryName || baseName == binaryName+".exe" {
+		if archiveEntryIsBinary(baseName, binaryName) {
 			if header.FileInfo().Mode().IsRegular() {
 				if header.Size < 0 || header.Size > maxExtractedBinaryBytes {
 					return "", fmt.Errorf("extracted binary exceeds %d-byte limit", maxExtractedBinaryBytes)
@@ -379,6 +409,15 @@ func (d *Downloader) extractTarGz(archivePath, binaryName string) (string, error
 	}
 
 	return "", fmt.Errorf("binary %q not found in archive", binaryName)
+}
+
+// archiveEntryIsBinary reports whether an archive entry is the program for
+// this platform. Release archives carry the build-target name
+// (gokin-darwin-arm64, gokin-windows-amd64.exe); a bare "gokin" is accepted
+// too. An entry for another platform never matches.
+func archiveEntryIsBinary(baseName, binaryName string) bool {
+	baseName = strings.TrimSuffix(baseName, ".exe")
+	return baseName == binaryName || baseName == binaryName+"-"+runtime.GOOS+"-"+runtime.GOARCH
 }
 
 // extractZip extracts a binary from a zip archive.
@@ -411,7 +450,7 @@ func (d *Downloader) extractZip(archivePath, binaryName string) (string, error) 
 		}
 
 		baseName := path.Base(strings.ReplaceAll(f.Name, "\\", "/"))
-		if baseName == binaryName || baseName == binaryName+".exe" {
+		if archiveEntryIsBinary(baseName, binaryName) {
 			if f.FileInfo().Mode().IsRegular() {
 				if f.UncompressedSize64 > uint64(maxExtractedBinaryBytes) {
 					return "", fmt.Errorf("extracted binary exceeds %d-byte limit", maxExtractedBinaryBytes)

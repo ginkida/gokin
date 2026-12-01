@@ -39,6 +39,7 @@ type fakeMCPServer struct {
 	// specific methods to simulate slow servers.
 	hookMu     sync.Mutex
 	handleHook func(method string)
+	stopped    chan struct{}
 }
 
 func startFakeServer(t *testing.T, tr *fakeTransport, initial []*ToolInfo) *fakeMCPServer {
@@ -49,8 +50,18 @@ func startFakeServer(t *testing.T, tr *fakeTransport, initial []*ToolInfo) *fake
 		cancel:    cancel,
 		t:         t,
 		tools:     initial,
+		stopped:   make(chan struct{}),
 	}
-	go s.run()
+	go func() {
+		defer close(s.stopped)
+		s.run()
+	}()
+	// Join the server before the test completes: a request handled after the
+	// test returned would otherwise call t.Logf on a finished test (a race).
+	t.Cleanup(func() {
+		cancel()
+		<-s.stopped
+	})
 	return s
 }
 

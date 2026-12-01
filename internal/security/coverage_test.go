@@ -79,13 +79,14 @@ func TestIPValidator_ValidateURL_PrivateIP(t *testing.T) {
 	}
 }
 
-func TestIPValidator_ValidateURL_IPv4Blocked(t *testing.T) {
+// This test used to assert the opposite and so pinned a defect: a
+// "::ffff:0:0/96" rule that net.IPNet.Contains reduced to 0.0.0.0/0, blocking
+// every IPv4 host for web_fetch, web_search and the updater.
+func TestIPValidator_ValidateURL_PublicIPv4Allowed(t *testing.T) {
 	v := NewIPValidator()
-	// All IPv4 addresses are blocked via the ::ffff:0:0/96 IPv4-mapped range.
-	// Even public IPs like 1.1.1.1 are blocked because To4() matches 0.0.0.0/0.
 	r := v.ValidateURL("http://1.1.1.1/x")
-	if r.Valid {
-		t.Error("IPv4 1.1.1.1 should be blocked via ::ffff:0:0/96")
+	if !r.Valid {
+		t.Errorf("public IPv4 1.1.1.1 rejected: %s", r.Reason)
 	}
 }
 
@@ -99,7 +100,7 @@ func TestIPValidator_ValidateURL_IPv6Private(t *testing.T) {
 
 func TestIPValidator_ValidateURL_IPv6Public(t *testing.T) {
 	v := NewIPValidator()
-	// All IPv4 is blocked via ::ffff:0:0/96. Only public IPv6 can pass.
+	// A public IPv6 literal needs no DNS.
 	// 2606:4700:4700::1111 is Cloudflare DNS — public IPv6.
 	r := v.ValidateURL("http://[2606:4700:4700::1111]/x")
 	if !r.Valid {
@@ -126,13 +127,11 @@ func TestIPValidator_ValidateIP_Blocked(t *testing.T) {
 	}
 }
 
-func TestIPValidator_ValidateIP_IPv4AllBlocked(t *testing.T) {
+func TestIPValidator_ValidateIP_PublicIPv4Allowed(t *testing.T) {
 	v := NewIPValidator()
-	// All IPv4 addresses are blocked via the ::ffff:0:0/96 range (To4 path).
-	// This is by design — the validator is conservative for IPv4.
 	r := v.ValidateIP(net.ParseIP("1.1.1.1"))
-	if r.Valid {
-		t.Error("1.1.1.1 should be blocked (all IPv4 blocked via ::ffff:0:0/96)")
+	if !r.Valid {
+		t.Errorf("public IPv4 1.1.1.1 rejected: %s", r.Reason)
 	}
 }
 
@@ -163,7 +162,7 @@ func TestIPValidator_ValidateHostname_Localhost(t *testing.T) {
 
 func TestIPValidator_ValidateHostname_RawIPv6(t *testing.T) {
 	v := NewIPValidator()
-	// All IPv4 addresses are blocked via ::ffff:0:0/96. Use a public IPv6.
+	// A public IPv6 literal needs no DNS.
 	r := v.ValidateHostname("2606:4700:4700::1111")
 	if !r.Valid {
 		t.Errorf("public IPv6 should be valid: %s", r.Reason)

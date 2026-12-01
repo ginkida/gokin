@@ -121,3 +121,50 @@ func TestOllamaTextFileFixtureWindow(t *testing.T) {
 		})
 	}
 }
+
+// Field report: glm-5.3-flash looped inside a read call's arguments and the
+// guard needed 33 KB — about a minute of streaming — to notice. Path and
+// pattern tools never carry large arguments, so they trip within 4 KiB.
+func TestOutputGuardStopsLoopingPathToolEarly(t *testing.T) {
+	phrase := `"file_path": "src/a.go", ` // 25 bytes, the reported period
+	for _, tool := range []string{"read", "grep", "glob", "git_diff"} {
+		var guard outputGuard
+		data := []byte(`{"file_path":"src/a.go",` + strings.Repeat(phrase, 2000))
+		var failure *DegenerateOutputError
+		for offset := 0; offset < len(data) && failure == nil; offset += 97 {
+			if err := guard.check("test-model", tool, string(data[offset:min(offset+97, len(data))]), DefaultMaxToolArgumentBytes); err != nil {
+				failure, _ = OutputRecoveryError(err)
+			}
+		}
+		if failure == nil || failure.Period == 0 || failure.Bytes > 6<<10 {
+			t.Fatalf("%s loop not stopped early: %+v", tool, failure)
+		}
+	}
+
+	// A non-periodic runaway still hits the compact size cap.
+	var guard outputGuard
+	noise := make([]byte, 0, 70<<10)
+	for i := 0; len(noise) < 70<<10; i++ {
+		noise = fmt.Appendf(noise, "%d,", i*7919)
+	}
+	failure, ok := OutputRecoveryError(guard.check("test-model", "read", string(noise), DefaultMaxToolArgumentBytes))
+	if !ok || !failure.SizeLimit || failure.Bytes > 71<<10 {
+		t.Fatalf("oversized read arguments not capped: %+v", failure)
+	}
+
+	// Ordinary arguments and long-but-legitimate patterns pass.
+	for tool, args := range map[string]string{
+		"read": `{"file_path":"internal/app/message_processor.go","offset":120,"limit":400}`,
+		"grep": `{"pattern":"` + strings.Repeat("alpha|beta_", 60) + `gamma","path":"internal"}`,
+	} {
+		var guard outputGuard
+		if err := guard.check("test-model", tool, args, DefaultMaxToolArgumentBytes); err != nil {
+			t.Fatalf("%s legitimate arguments rejected: %v", tool, err)
+		}
+	}
+	// Tools that carry content keep their larger windows.
+	var write outputGuard
+	if err := write.check("test-model", "bash", strings.Repeat(phrase, 400), DefaultMaxToolArgumentBytes); err != nil {
+		t.Fatalf("bash tripped at 10 KiB: %v", err)
+	}
+}

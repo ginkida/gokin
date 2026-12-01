@@ -106,7 +106,8 @@ func OutputRecoveryError(err error) (*DegenerateOutputError, bool) {
 
 // outputGuard retains a bounded suffix, checking at most once per KiB. A KMP
 // prefix table finds exact periods in linear time, independent of SSE chunking.
-// A period <=256 requires >=128 repetitions, or >=512 for file-content tools.
+// A period <=256 requires >=128 repetitions, or >=512 for file-content tools;
+// path/pattern tools need >=16 within 4 KiB and are capped at 64 KiB.
 // Opaque/base64 data and structured file rows are excluded; the argument cap
 // still bounds these legitimate fixtures.
 type outputGuard struct {
@@ -116,6 +117,9 @@ type outputGuard struct {
 }
 
 func (g *outputGuard) check(model, tool, delta string, limit int) error {
+	if compactArgumentTools[tool] && (limit <= 0 || limit > compactArgumentLimit) {
+		limit = compactArgumentLimit
+	}
 	g.bytes += len(delta)
 	failure := &DegenerateOutputError{Model: model, Tool: tool, Bytes: g.bytes}
 	if limit > 0 && g.bytes > limit {
@@ -158,7 +162,36 @@ func (g *outputGuard) check(model, tool, delta string, limit int) error {
 	return failure
 }
 
+// compactArgumentTools take paths, patterns and a few options. Their
+// arguments are never large, so a runaway call is evident within a few KiB;
+// waiting for the general 32 KiB window let a looping read stream for about a
+// minute on a slow provider before it was stopped.
+var compactArgumentTools = map[string]bool{
+	"read": true, "grep": true, "glob": true, "list_dir": true, "tree": true,
+	"git_status": true, "git_diff": true, "git_log": true, "git_blame": true,
+	"review_changes": true, "check_impact": true, "go_search": true,
+	"go_to_definition": true, "find_references": true, "history_search": true,
+}
+
+// CompactArgumentToolNames lists the tools with compact-argument limits, for
+// the policy-name drift test.
+func CompactArgumentToolNames() []string {
+	names := make([]string, 0, len(compactArgumentTools))
+	for name := range compactArgumentTools {
+		names = append(names, name)
+	}
+	return names
+}
+
+const (
+	compactArgumentWindow = 4 << 10
+	compactArgumentLimit  = 64 << 10
+)
+
 func repetitionWindow(tool string) int {
+	if compactArgumentTools[tool] {
+		return compactArgumentWindow
+	}
 	switch tool {
 	case "write", "edit", "batch", "diff", "harness", "use_tool":
 		// These tools accept file contents (including nested replacements and

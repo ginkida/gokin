@@ -1,13 +1,20 @@
 package security
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
+
+	"golang.org/x/net/idna"
 )
 
 // TLSVersion represents a TLS protocol version
@@ -196,14 +203,41 @@ func CreateDefaultHTTPClient() (*http.Client, error) {
 	return CreateSecureHTTPClient(cfg, 30*time.Second)
 }
 
-// WithSSRFRedirectProtection wraps an http.Client so every redirect target is
-// re-validated for SSRF before being followed. Without this, an attacker can
-// serve a 302 redirect to an internal IP from a publicly-reachable domain that
-// passed the initial URL check.
+// WithSSRFRedirectProtection wraps an http.Client so that it cannot reach
+// internal addresses:
 //
-// The returned client has the same Transport and Timeout as the original.
+//   - every redirect target is re-validated before it is followed, and
+//   - every connection is checked against the address actually dialed.
+//
+// The dial-time check closes the DNS-rebinding gap: ValidateURLForSSRF judges
+// one DNS answer, the transport resolves again when it connects, and a name
+// with a short TTL can answer a public address first and 127.0.0.1 second.
+//
+// A configured HTTP(S)_PROXY is exempt: the transport dials the proxy, which
+// is commonly a local process on 127.0.0.1, and the proxy then makes the
+// target connection itself, out of this process's sight. Behind a proxy the
+// URL pre-check is therefore the only defence, and a proxy that resolves names
+// itself can still reach what its own resolver returns.
+//
+// The guard covers *http.Transport (and a nil Transport) dialing through
+// DialContext. A wrapping RoundTripper or a transport with DialTLSContext keeps
+// its own dial path and is not guarded.
+//
+// Only clients that must never reach local services may use this; provider
+// clients (Ollama on localhost) must not.
 func WithSSRFRedirectProtection(c *http.Client) *http.Client {
-	patched := *c // shallow copy — preserves Transport, Timeout, Jar
+	return withSSRFProtection(c, DefaultIPValidator.isBlockedIP)
+}
+
+func withSSRFProtection(c *http.Client, blocked func(net.IP) bool) *http.Client {
+	patched := *c // shallow copy — preserves Timeout, Jar
+	base, ok := c.Transport.(*http.Transport)
+	if c.Transport == nil {
+		base, ok = http.DefaultTransport.(*http.Transport)
+	}
+	if ok {
+		patched.Transport = guardTransport(base, blocked)
+	}
 	patched.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return fmt.Errorf("too many redirects")
@@ -215,6 +249,73 @@ func WithSSRFRedirectProtection(c *http.Client) *http.Client {
 		return nil
 	}
 	return &patched
+}
+
+func guardTransport(base *http.Transport, blocked func(net.IP) bool) *http.Transport {
+	transport := base.Clone()
+	// A custom DialContext disables net/http's automatic HTTP/2 setup.
+	transport.ForceAttemptHTTP2 = true
+	var proxies sync.Map // proxy dial address -> struct{}
+	if proxy := base.Proxy; proxy != nil {
+		transport.Proxy = func(req *http.Request) (*url.URL, error) {
+			proxyURL, err := proxy(req)
+			if err == nil && proxyURL != nil {
+				proxies.Store(proxyDialAddress(proxyURL), struct{}{})
+			}
+			return proxyURL, err
+		}
+	}
+	plain := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	guarded := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		// Control sees the literal ip:port of each connection attempt, after
+		// resolution and for every Happy Eyeballs candidate.
+		Control: func(_, address string, _ syscall.RawConn) error {
+			addrPort, err := netip.ParseAddrPort(address)
+			if err != nil {
+				return fmt.Errorf("SSRF protection: cannot verify connection address %q", address)
+			}
+			ip := net.IP(addrPort.Addr().WithZone("").AsSlice())
+			if blocked(ip) {
+				return fmt.Errorf("SSRF protection: connection to %s refused", ip)
+			}
+			return nil
+		},
+	}
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		// The address is the unresolved host:port the transport asked for, so
+		// a target name can never impersonate the configured proxy.
+		if _, ok := proxies.Load(address); ok {
+			return plain.DialContext(ctx, network, address)
+		}
+		return guarded.DialContext(ctx, network, address)
+	}
+	return transport
+}
+
+// proxyDialAddress mirrors net/http's canonical proxy address, including the
+// ASCII form of an internationalized host name.
+func proxyDialAddress(proxyURL *url.URL) string {
+	host := proxyURL.Hostname()
+	// Like net/http, convert only non-ASCII names; ASCII keeps its case.
+	if !isASCII(host) {
+		if ascii, err := idna.Lookup.ToASCII(host); err == nil {
+			host = ascii
+		}
+	}
+	port := proxyURL.Port()
+	if port == "" {
+		switch strings.ToLower(proxyURL.Scheme) {
+		case "https":
+			port = "443"
+		case "socks5", "socks5h":
+			port = "1080"
+		default:
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // ValidateTLSConfig checks if a TLS configuration is secure
@@ -253,4 +354,13 @@ func TLSVersionString(version uint16) string {
 	default:
 		return fmt.Sprintf("Unknown (0x%04x)", version)
 	}
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
