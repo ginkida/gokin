@@ -17,6 +17,7 @@ import (
 	"gokin/internal/testkit"
 	"gokin/internal/tools"
 
+	"github.com/google/uuid"
 	"google.golang.org/genai"
 )
 
@@ -30,6 +31,10 @@ func summaryAppFixture(t *testing.T) (*App, []string, *testkit.MockClient) {
 		a.captureTurnRewind(prompt)
 		a.session.AddUserMessage(prompt)
 		a.session.AddModelMessage(strings.Repeat(prompt+" long technical details ", 180))
+		current := a.session.GetHistory()
+		for _, message := range current[len(current)-2:] {
+			a.session.BindMessageUUID(a.session.GetID(), message, uuid.NewString())
+		}
 	}
 	points, err := a.ListRewindPoints(t.Context())
 	if err != nil {

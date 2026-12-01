@@ -49,7 +49,7 @@ func (m *Manager) CallHookTool(ctx context.Context, server, name string, args ma
 		if err != nil {
 			return output, err
 		}
-		m.notifyHookConnection(server)
+		go m.notifyToolsChanged(server)
 	}
 	// Only published, currently permitted tools can be used. This preserves
 	// server namespaces and keeps unknown/removed tools off the wire.
@@ -65,7 +65,7 @@ func (m *Manager) CallHookTool(ctx context.Context, server, name string, args ma
 		}
 	}
 	m.mu.RUnlock()
-	if tool == nil || client == nil || !client.IsInitialized() {
+	if tool == nil || tool.modelHidden || client == nil || !client.IsInitialized() {
 		return output, fmt.Errorf("MCP hook tool is unavailable")
 	}
 	if err := tool.Validate(args); err != nil {
@@ -109,19 +109,17 @@ func (m *Manager) CallHookTool(ctx context.Context, server, name string, args ma
 	return output, nil
 }
 
-func (m *Manager) notifyHookConnection(name string) {
+func (m *Manager) notifyToolsChanged(name string) {
 	m.mu.RLock()
 	callback := m.onToolsChanged
 	m.mu.RUnlock()
 	if callback == nil {
 		return
 	}
-	go func() {
-		defer func() {
-			if value := recover(); value != nil {
-				logging.Warn("MCP hook connection callback panicked", "server", name, "recover", value)
-			}
-		}()
-		callback(name)
+	defer func() {
+		if value := recover(); value != nil {
+			logging.Warn("MCP tools-changed callback panicked", "server", name, "recover", value)
+		}
 	}()
+	callback(name)
 }

@@ -12,10 +12,14 @@ func (s *Store) ImportHistoryWindows(windows []chat.HistoryWindowArchive) error 
 	return s.importHistoryWindows(windows)
 }
 
+func (s *Store) importHistoryWindows(windows []chat.HistoryWindowArchive) error {
+	return s.visitHistoryWindows(windows, nil, s.saveSummaryLocked)
+}
+
 // Caller holds s.mu. Frames arrive in publication order. Each durable archive
 // flattens just the removed prefix, so thousands of window slides do not form
 // an expansion chain and unaffected recent messages keep their representation.
-func (s *Store) importHistoryWindows(windows []chat.HistoryWindowArchive) error {
+func (s *Store) visitHistoryWindows(windows []chat.HistoryWindowArchive, pending map[string]SummaryArchive, add func(SummaryArchive) error) error {
 	if err := chat.ValidateHistoryWindows(windows); err != nil {
 		return err
 	}
@@ -28,7 +32,7 @@ func (s *Store) importHistoryWindows(windows []chat.HistoryWindowArchive) error 
 		if err != nil {
 			return err
 		}
-		blocks, err := s.transcriptBlocks(before)
+		blocks, err := s.transcriptBlocksWithPending(before, pending, pending != nil)
 		if err != nil {
 			return err
 		}
@@ -70,7 +74,7 @@ func (s *Store) importHistoryWindows(windows []chat.HistoryWindowArchive) error 
 			}
 		}
 		if !exists {
-			if err := s.saveSummaryLocked(archive); err != nil {
+			if err := add(archive); err != nil {
 				return err
 			}
 		}

@@ -88,8 +88,12 @@ func TestDefaultSSHConfig(t *testing.T) {
 func TestNewSSHClient(t *testing.T) {
 	cfg := &SSHConfig{Host: "test", Port: 22, User: "user"}
 	client := NewSSHClient(cfg)
-	if client.config != cfg {
+	if client.config == nil || *client.config != *cfg {
 		t.Error("config not set")
+	}
+	cfg.User = "changed-after-construction"
+	if client.config.User != "user" {
+		t.Error("caller mutation changed an existing connection identity")
 	}
 	if client.LastUse().IsZero() {
 		t.Error("LastUse should not be zero after construction")
@@ -182,9 +186,10 @@ func TestExpandPath_TildeWithoutSlash(t *testing.T) {
 
 func TestBuildSSHConfig_PasswordOnly(t *testing.T) {
 	client := NewSSHClient(&SSHConfig{
-		User:     "test",
-		Password: "secret",
-		Timeout:  10 * time.Second,
+		KnownHostsPath: generateTestKnownHosts(t),
+		User:           "test",
+		Password:       "secret",
+		Timeout:        10 * time.Second,
 	})
 	cfg, err := client.buildSSHConfig()
 	if err != nil {
@@ -201,9 +206,10 @@ func TestBuildSSHConfig_PasswordOnly(t *testing.T) {
 func TestBuildSSHConfig_WithKey(t *testing.T) {
 	keyPath := generateTestKey(t)
 	client := NewSSHClient(&SSHConfig{
-		User:    "test",
-		KeyPath: keyPath,
-		Timeout: 10 * time.Second,
+		KnownHostsPath: generateTestKnownHosts(t),
+		User:           "test",
+		KeyPath:        keyPath,
+		Timeout:        10 * time.Second,
 	})
 	cfg, err := client.buildSSHConfig()
 	if err != nil {
@@ -217,10 +223,11 @@ func TestBuildSSHConfig_WithKey(t *testing.T) {
 func TestBuildSSHConfig_KeyAndPassword(t *testing.T) {
 	keyPath := generateTestKey(t)
 	client := NewSSHClient(&SSHConfig{
-		User:     "test",
-		KeyPath:  keyPath,
-		Password: "secret",
-		Timeout:  10 * time.Second,
+		KnownHostsPath: generateTestKnownHosts(t),
+		User:           "test",
+		KeyPath:        keyPath,
+		Password:       "secret",
+		Timeout:        10 * time.Second,
 	})
 	cfg, err := client.buildSSHConfig()
 	if err != nil {
@@ -235,10 +242,11 @@ func TestBuildSSHConfig_KeyAndPassword(t *testing.T) {
 
 func TestBuildSSHConfig_KeyNonExistent_WithPassword(t *testing.T) {
 	client := NewSSHClient(&SSHConfig{
-		User:     "test",
-		KeyPath:  "/nonexistent/key",
-		Password: "secret",
-		Timeout:  10 * time.Second,
+		KnownHostsPath: generateTestKnownHosts(t),
+		User:           "test",
+		KeyPath:        "/nonexistent/key",
+		Password:       "secret",
+		Timeout:        10 * time.Second,
 	})
 	cfg, err := client.buildSSHConfig()
 	if err != nil {
@@ -257,11 +265,8 @@ func TestBuildSSHConfig_KeyNonExistent_WithPassword(t *testing.T) {
 func TestBuildHostKeyCallback_EmptyPath(t *testing.T) {
 	client := NewSSHClient(&SSHConfig{})
 	cb, err := client.buildHostKeyCallback()
-	if err != nil {
-		t.Fatalf("buildHostKeyCallback: %v", err)
-	}
-	if cb == nil {
-		t.Error("callback should not be nil")
+	if err == nil || cb != nil {
+		t.Fatal("empty known_hosts path must fail without a callback")
 	}
 }
 
@@ -270,11 +275,8 @@ func TestBuildHostKeyCallback_NonExistentFile(t *testing.T) {
 		KnownHostsPath: "/nonexistent/known_hosts",
 	})
 	cb, err := client.buildHostKeyCallback()
-	if err != nil {
-		t.Fatalf("buildHostKeyCallback: %v", err)
-	}
-	if cb == nil {
-		t.Error("callback should not be nil (falls back to insecure)")
+	if err == nil || cb != nil {
+		t.Fatal("missing known_hosts must fail without a callback")
 	}
 }
 
@@ -295,17 +297,16 @@ func TestBuildHostKeyCallback_ValidFile(t *testing.T) {
 func TestBuildHostKeyCallback_InvalidFile(t *testing.T) {
 	// Create a file with invalid content that knownhosts.New can't parse
 	path := filepath.Join(t.TempDir(), "bad_known_hosts")
-	os.WriteFile(path, []byte("this is not valid known_hosts format\n"), 0644)
+	if err := os.WriteFile(path, []byte("this is not valid known_hosts format\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
 
 	client := NewSSHClient(&SSHConfig{
 		KnownHostsPath: path,
 	})
 	cb, err := client.buildHostKeyCallback()
-	if err != nil {
-		t.Fatalf("buildHostKeyCallback: %v", err)
-	}
-	if cb == nil {
-		t.Error("callback should not be nil (falls back to insecure on parse error)")
+	if err == nil || cb != nil {
+		t.Fatal("malformed known_hosts must fail without a callback")
 	}
 }
 
@@ -315,11 +316,12 @@ func TestBuildHostKeyCallback_InvalidFile(t *testing.T) {
 
 func TestSSHClientConnect_ConnectionRefused(t *testing.T) {
 	client := NewSSHClient(&SSHConfig{
-		Host:     "127.0.0.1",
-		Port:     1, // port 1 is rarely listening
-		User:     "test",
-		Password: "test",
-		Timeout:  100 * time.Millisecond,
+		KnownHostsPath: generateTestKnownHosts(t),
+		Host:           "127.0.0.1",
+		Port:           1, // port 1 is rarely listening
+		User:           "test",
+		Password:       "test",
+		Timeout:        100 * time.Millisecond,
 	})
 	err := client.Connect(context.Background())
 	if err == nil {
@@ -332,11 +334,12 @@ func TestSSHClientConnect_CancelledContext(t *testing.T) {
 	cancel()
 
 	client := NewSSHClient(&SSHConfig{
-		Host:     "127.0.0.1",
-		Port:     1,
-		User:     "test",
-		Password: "test",
-		Timeout:  100 * time.Millisecond,
+		KnownHostsPath: generateTestKnownHosts(t),
+		Host:           "127.0.0.1",
+		Port:           1,
+		User:           "test",
+		Password:       "test",
+		Timeout:        100 * time.Millisecond,
 	})
 	err := client.Connect(ctx)
 	if err == nil {
@@ -350,11 +353,12 @@ func TestSSHClientConnect_CancelledContext(t *testing.T) {
 
 func TestSSHClientExecute_ConnectFails(t *testing.T) {
 	client := NewSSHClient(&SSHConfig{
-		Host:     "127.0.0.1",
-		Port:     1,
-		User:     "test",
-		Password: "test",
-		Timeout:  100 * time.Millisecond,
+		KnownHostsPath: generateTestKnownHosts(t),
+		Host:           "127.0.0.1",
+		Port:           1,
+		User:           "test",
+		Password:       "test",
+		Timeout:        100 * time.Millisecond,
 	})
 	output, exitCode, err := client.Execute(context.Background(), "ls")
 	if err == nil {
@@ -373,11 +377,12 @@ func TestSSHClientExecute_CancelledContext(t *testing.T) {
 	cancel()
 
 	client := NewSSHClient(&SSHConfig{
-		Host:     "127.0.0.1",
-		Port:     1,
-		User:     "test",
-		Password: "test",
-		Timeout:  100 * time.Millisecond,
+		KnownHostsPath: generateTestKnownHosts(t),
+		Host:           "127.0.0.1",
+		Port:           1,
+		User:           "test",
+		Password:       "test",
+		Timeout:        100 * time.Millisecond,
 	})
 	_, _, err := client.Execute(ctx, "ls")
 	if err == nil {
@@ -387,11 +392,12 @@ func TestSSHClientExecute_CancelledContext(t *testing.T) {
 
 func TestSSHClientUpload_ConnectFails(t *testing.T) {
 	client := NewSSHClient(&SSHConfig{
-		Host:     "127.0.0.1",
-		Port:     1,
-		User:     "test",
-		Password: "test",
-		Timeout:  100 * time.Millisecond,
+		KnownHostsPath: generateTestKnownHosts(t),
+		Host:           "127.0.0.1",
+		Port:           1,
+		User:           "test",
+		Password:       "test",
+		Timeout:        100 * time.Millisecond,
 	})
 	err := client.Upload(context.Background(), "/local", "/remote")
 	if err == nil {
@@ -401,11 +407,12 @@ func TestSSHClientUpload_ConnectFails(t *testing.T) {
 
 func TestSSHClientDownload_ConnectFails(t *testing.T) {
 	client := NewSSHClient(&SSHConfig{
-		Host:     "127.0.0.1",
-		Port:     1,
-		User:     "test",
-		Password: "test",
-		Timeout:  100 * time.Millisecond,
+		KnownHostsPath: generateTestKnownHosts(t),
+		Host:           "127.0.0.1",
+		Port:           1,
+		User:           "test",
+		Password:       "test",
+		Timeout:        100 * time.Millisecond,
 	})
 	err := client.Download(context.Background(), "/remote", "/local")
 	if err == nil {

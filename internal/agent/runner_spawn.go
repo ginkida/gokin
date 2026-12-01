@@ -132,6 +132,15 @@ func (r *Runner) withFewShot(deps runnerAgentDeps, agentType, prompt string) str
 // agentType should be "explore", "bash", "general", "plan", "claude-code-guide", or "coordinator".
 // Also supports dynamic types registered via AgentTypeRegistry.
 func (r *Runner) Spawn(ctx context.Context, agentType string, prompt string, maxTurns int, model string) (string, error) {
+	if canPromoteTask(ctx) {
+		return runForegroundTask(ctx, func(worker context.Context, task *foregroundTask) (string, error) {
+			return r.spawn(worker, agentType, prompt, maxTurns, model, task)
+		})
+	}
+	return r.spawn(ctx, agentType, prompt, maxTurns, model, nil)
+}
+
+func (r *Runner) spawn(ctx context.Context, agentType string, prompt string, maxTurns int, model string, task *foregroundTask) (string, error) {
 	// Cleanup old completed agents and results to prevent unbounded growth
 	r.cleanupOldResults()
 
@@ -139,12 +148,16 @@ func (r *Runner) Spawn(ctx context.Context, agentType string, prompt string, max
 	agent := r.newConfiguredAgent(ctx, deps, agentType, maxTurns, model, deps.permissions)
 	runLease, err := r.acquireAgentRunLease(agent.ID)
 	if err != nil {
+		agent.abandonWorktreeLock()
 		return "", err
 	}
 	defer runLease.Release()
 
 	r.mu.Lock()
 	r.agents[agent.ID] = agent
+	if task != nil {
+		r.results[agent.ID] = &AgentResult{AgentID: agent.ID, Type: agent.Type, Status: AgentStatusPending}
+	}
 	r.mu.Unlock()
 
 	// Wire tool activity to both meta-agent and UI
@@ -177,6 +190,7 @@ func (r *Runner) Spawn(ctx context.Context, agentType string, prompt string, max
 	runCtx, runCancel = agentRunContext(ctx, agent)
 	defer runCancel()
 	agent.SetCancelFunc(runCancel)
+	finished := task.publish(ctx, agent)
 
 	// Notify UI about agent start — pass the prompt so the feed can surface
 	// what this agent is actually working on (instead of "Sub-agent: general").
@@ -218,10 +232,7 @@ func (r *Runner) Spawn(ctx context.Context, agentType string, prompt string, max
 	r.recordAgentExecutionLearning(deps, agentType, prompt, result, duration, "spawn")
 	r.reportAgentUsage(agent.ID, result)
 
-	r.mu.Lock()
-	r.results[agent.ID] = cloneAgentResult(result)
-	r.mu.Unlock()
-	r.notifyResultReady(agent.ID)
+	r.publishBackgroundResult(agent.ID, cloneAgentResult(result), finished)
 
 	if err == nil && workspaceErr != nil {
 		err = workspaceErr
@@ -281,6 +292,7 @@ func (r *Runner) SpawnWithContext(
 	agent := r.newConfiguredAgent(ctx, deps, agentType, maxTurns, model, perms)
 	runLease, err := r.acquireAgentRunLease(agent.ID)
 	if err != nil {
+		agent.abandonWorktreeLock()
 		return "", nil, err
 	}
 	defer runLease.Release()
@@ -427,6 +439,7 @@ func (r *Runner) SpawnAsync(ctx context.Context, agentType string, prompt string
 	agent := r.newConfiguredAgent(ctx, deps, agentType, maxTurns, model, deps.permissions)
 	runLease, leaseErr := r.acquireAgentRunLease(agent.ID)
 	if leaseErr != nil {
+		agent.abandonWorktreeLock()
 		logging.Error("refusing duplicate async agent run", "agent_id", agent.ID, "error", leaseErr)
 		return ""
 	}
@@ -480,6 +493,7 @@ func (r *Runner) SpawnAsync(ctx context.Context, agentType string, prompt string
 	invokeSubAgentActivity(onSubAgentActivity, agent.ID, agentType, prompt, "", nil, "start", false, "")
 
 	// Run agent asynchronously with proper cleanup
+	finished := beginBackgroundTask(ctx, agent)
 	leaseTransferred = true
 	go func() {
 		defer runLease.Release()
@@ -512,10 +526,7 @@ func (r *Runner) SpawnAsync(ctx context.Context, agentType string, prompt string
 				if deps.metaAgent != nil {
 					deps.metaAgent.UnregisterAgent(agentID)
 				}
-				r.mu.Lock()
-				r.results[agentID] = result
-				r.mu.Unlock()
-				r.notifyResultReady(agentID)
+				r.publishBackgroundResult(agentID, result, finished)
 			}
 		}()
 
@@ -598,10 +609,7 @@ func (r *Runner) SpawnAsync(ctx context.Context, agentType string, prompt string
 		r.recordAgentExecutionLearning(deps, agentType, prompt, result, duration, "spawn_async")
 		r.reportAgentUsage(agentID, result)
 
-		r.mu.Lock()
-		r.results[agentID] = result
-		r.mu.Unlock()
-		r.notifyResultReady(agentID)
+		r.publishBackgroundResult(agentID, result, finished)
 
 		// Notify UI about agent completion
 		invokeAgentComplete(onComplete, agentID, result)
@@ -633,6 +641,7 @@ func (r *Runner) SpawnAsyncWithStreaming(
 	agent := r.newConfiguredAgent(ctx, deps, agentType, maxTurns, model, deps.permissions)
 	runLease, leaseErr := r.acquireAgentRunLease(agent.ID)
 	if leaseErr != nil {
+		agent.abandonWorktreeLock()
 		logging.Error("refusing duplicate streaming agent run", "agent_id", agent.ID, "error", leaseErr)
 		return ""
 	}
@@ -705,6 +714,7 @@ func (r *Runner) SpawnAsyncWithStreaming(
 	invokeSubAgentActivity(onSubAgentActivity, agent.ID, agentType, prompt, "", nil, "start", false, "")
 
 	// Run agent asynchronously with streaming and progress updates
+	finished := beginBackgroundTask(ctx, agent)
 	leaseTransferred = true
 	go func() {
 		defer runLease.Release()
@@ -732,10 +742,7 @@ func (r *Runner) SpawnAsyncWithStreaming(
 				if deps.metaAgent != nil {
 					deps.metaAgent.UnregisterAgent(agentID)
 				}
-				r.mu.Lock()
-				r.results[agentID] = result
-				r.mu.Unlock()
-				r.notifyResultReady(agentID)
+				r.publishBackgroundResult(agentID, result, finished)
 			}
 		}()
 
@@ -824,10 +831,7 @@ func (r *Runner) SpawnAsyncWithStreaming(
 		r.recordAgentExecutionLearning(deps, agentType, prompt, result, duration, "spawn_async_streaming")
 		r.reportAgentUsage(agentID, result)
 
-		r.mu.Lock()
-		r.results[agentID] = result
-		r.mu.Unlock()
-		r.notifyResultReady(agentID)
+		r.publishBackgroundResult(agentID, result, finished)
 
 		// Notify UI about agent completion
 		invokeAgentComplete(onComplete, agentID, result)
@@ -921,6 +925,7 @@ func (r *Runner) SpawnMultiple(ctx context.Context, tasks []AgentTask) ([]string
 			var leaseErr error
 			runLease, leaseErr = r.acquireAgentRunLease(agent.ID)
 			if leaseErr != nil {
+				agent.abandonWorktreeLock()
 				mu.Lock()
 				results[idx] = &AgentResult{
 					AgentID:   agent.ID,

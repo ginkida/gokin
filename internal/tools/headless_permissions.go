@@ -31,6 +31,13 @@ type HeadlessPermissions struct {
 }
 type headlessPermissionsKey struct{}
 
+// IsHeadlessInvocation also identifies delegated calls sharing an interactive
+// MCP manager. They must not borrow another turn's terminal for elicitation.
+func IsHeadlessInvocation(ctx context.Context) bool {
+	_, ok := ctx.Value(headlessPermissionsKey{}).(*HeadlessPermissions)
+	return ok
+}
+
 var ErrStrictPermissionDenied = errors.New("strict permissions: tool call denied")
 
 func ContextWithHeadlessPermissions(ctx context.Context, strict bool, mode string) (context.Context, *HeadlessPermissions) {
@@ -96,6 +103,8 @@ func deniedMutationTargets(name string, args map[string]any) []string {
 	switch name {
 	case "write", "edit", "refactor":
 		keys = []string{"file_path"}
+	case "notebook_edit":
+		keys = []string{"notebook_path"}
 	case "delete", "mkdir":
 		keys = []string{"path"}
 	case "batch":

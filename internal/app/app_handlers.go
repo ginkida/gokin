@@ -67,6 +67,9 @@ func (a *App) registerPermRequest() (id string, ch chan permission.Decision, cle
 // promptPermission is called by the permission manager to ask the user for permission.
 // It sends a request to the TUI and waits for a response with timeout.
 func (a *App) promptPermission(ctx context.Context, req *permission.Request) (permission.Decision, error) {
+	if handler := permission.PromptHandlerFromContext(ctx); handler != nil {
+		return handler(ctx, req)
+	}
 	if !a.hasProgram() {
 		toolName := "operation"
 		if req != nil && strings.TrimSpace(req.ToolName) != "" {
@@ -242,6 +245,10 @@ func (a *App) notifyPromptExpired(kind ui.PromptKind, reqID, message string) {
 
 // promptQuestion is called by the AskUserTool to ask the user a question.
 func (a *App) promptQuestion(ctx context.Context, question string, options []string, defaultOpt string) (string, error) {
+	return a.promptQuestionWithQueue(ctx, question, options, defaultOpt, false)
+}
+
+func (a *App) promptQuestionWithQueue(ctx context.Context, question string, options []string, defaultOpt string, deferIfBusy bool) (string, error) {
 	if !a.hasProgram() {
 		return "", fmt.Errorf("program not running")
 	}
@@ -250,10 +257,12 @@ func (a *App) promptQuestion(ctx context.Context, question string, options []str
 
 	// Send question request to TUI
 	a.safeSendToProgram(ui.QuestionRequestMsg{
-		ID:       reqID,
-		Question: question,
-		Options:  options,
-		Default:  defaultOpt,
+		ID:          reqID,
+		Question:    question,
+		Options:     options,
+		Default:     defaultOpt,
+		DeferIfBusy: deferIfBusy,
+		Done:        ctx.Done(),
 	})
 
 	// Reminder timer — nudge the user after 60s, then every 60s, so a question

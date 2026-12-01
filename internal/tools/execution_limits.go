@@ -82,6 +82,13 @@ type invocationTurnLedger struct {
 	limit, used int
 }
 type maxBudgetUSDContextKey struct{}
+type sdkQueryBudgetContextKey struct{}
+
+type sdkQueryBudget struct {
+	mu     sync.Mutex
+	limit  float64
+	ledger *InvocationBudgetLedger
+}
 
 // InvocationBudgetLedger is shared by every retry and delegated agent that
 // inherits an invocation context.
@@ -272,10 +279,47 @@ func ContextWithMaxBudgetUSD(ctx context.Context, maxBudgetUSD float64) context.
 	if maxBudgetUSD <= 0 {
 		return ctx
 	}
-	return context.WithValue(ctx, maxBudgetUSDContextKey{}, &InvocationBudgetLedger{
+	return context.WithValue(ctx, maxBudgetUSDContextKey{}, newInvocationBudgetLedger(maxBudgetUSD))
+}
+
+func newInvocationBudgetLedger(maxBudgetUSD float64) *InvocationBudgetLedger {
+	return &InvocationBudgetLedger{
 		limitUSD:   maxBudgetUSD,
 		roundToken: make(chan struct{}, 1),
+	}
+}
+
+// ContextWithSDKQueryBudget owns one budget for the SDK process connection.
+// It starts empty even when the conversation resumes with historical usage.
+func ContextWithSDKQueryBudget(ctx context.Context, limit float64) context.Context {
+	if limit <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, sdkQueryBudgetContextKey{}, &sdkQueryBudget{
+		limit: limit, ledger: newInvocationBudgetLedger(limit),
 	})
+}
+
+// ContextWithSDKTurnBudget gives every request in the turn the same ledger.
+// A fresh ledger is used by standalone SDK headless invocations.
+func ContextWithSDKTurnBudget(ctx context.Context, limit float64) context.Context {
+	query, _ := ctx.Value(sdkQueryBudgetContextKey{}).(*sdkQueryBudget)
+	if query == nil {
+		return ContextWithMaxBudgetUSD(ctx, limit)
+	}
+	query.mu.Lock()
+	defer query.mu.Unlock()
+	return context.WithValue(ctx, maxBudgetUSDContextKey{}, query.ledger)
+}
+
+// ResetSDKQueryBudget starts a new budget only after an explicit clear.
+// In-flight callbacks retain their old turn ledger.
+func ResetSDKQueryBudget(ctx context.Context) {
+	if query, ok := ctx.Value(sdkQueryBudgetContextKey{}).(*sdkQueryBudget); ok {
+		query.mu.Lock()
+		query.ledger = newInvocationBudgetLedger(query.limit)
+		query.mu.Unlock()
+	}
 }
 
 // MaxBudgetUSDFromContext returns the positive invocation cost ceiling.

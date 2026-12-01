@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 	"gokin/internal/logging"
 	"gokin/internal/security"
 	"gokin/internal/skills"
+	"gokin/internal/ssh"
 	"gokin/internal/toolschema"
 
 	"google.golang.org/genai"
@@ -38,10 +41,14 @@ type ChangeHandler func(ChangeEvent)
 type Session struct {
 	toolSchemaProfile *toolschema.Profile
 
-	ID        string
-	StartTime time.Time
-	WorkDir   string
-	History   []*genai.Content
+	ID                   string
+	StartTime            time.Time
+	WorkDir              string
+	worktreeRepositoryID string
+	hookWorktree         *HookWorktreeBinding
+	activeWorktree       *ActiveWorktree
+	sshWorkspace         ssh.Workspace
+	History              []*genai.Content
 	// Provider is the provider identifier the session was built against
 	// (e.g. "deepseek", "deepseek", "glm"). Loaded from disk on resume and
 	// compared against the active provider — if they differ, the session
@@ -59,6 +66,8 @@ type Session struct {
 	// — a direct field write from another package would race the save.
 	systemInstruction       string
 	title                   string
+	transcriptUUIDs         map[*genai.Content]transcriptMessageBindings
+	tag                     string
 	tokenCounts             []int // tokens per message
 	totalTokens             int   // cached total
 	version                 int64 // version for optimistic concurrency control
@@ -67,11 +76,13 @@ type Session struct {
 	windowArchives          []HistoryWindowArchive
 	goalState               goals.State
 	runPolicy               *SessionRunPolicy
+	sdkUsage                SDKSessionUsage
 	scratchpad              string
 	workingMemory           string
 	sessionMemory           string
-	toolCheckpoints         []SerializedToolCheckpoint     // persisted tool checkpoint journal
-	pendingRecoveries       []SerializedPendingRecovery    // durable retry lineage, session-scoped
+	toolCheckpoints         []SerializedToolCheckpoint  // persisted tool checkpoint journal
+	pendingRecoveries       []SerializedPendingRecovery // durable retry lineage, session-scoped
+	sdkTaskReports          []SerializedSDKTaskReport
 	invocationLedger        *skills.InvocationLedger       // exact latest rendered Skills, session-scoped
 	checkpointInvokedSkills map[string][]skills.Invocation // Skill snapshots for named rollback points
 	checkpointSkillHooks    map[string][]skills.HookActivation
@@ -98,10 +109,7 @@ func (s *Session) GetTitle() string {
 }
 
 func (s *Session) SetTitle(title string) {
-	title = strings.Join(strings.Fields(title), " ")
-	if runes := []rune(title); len(runes) > 200 {
-		title = string(runes[:200])
-	}
+	title = normalizeTitle(title)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.title != title {
@@ -263,6 +271,10 @@ func (s *Session) SetHistoryIfVersion(history []*genai.Content, expectedVersion 
 // SetHistoryIfVersionWithSkillCarry is SetHistoryWithSkillCarry with optimistic
 // concurrency. It returns the exact committed slice for token accounting.
 func (s *Session) SetHistoryIfVersionWithSkillCarry(history []*genai.Content, expectedVersion int64, insertAt int) ([]*genai.Content, bool) {
+	return s.setHistoryIfVersionWithSkillCarry(history, expectedVersion, insertAt, nil)
+}
+
+func (s *Session) setHistoryIfVersionWithSkillCarry(history []*genai.Content, expectedVersion int64, insertAt int, ids map[*genai.Content]transcriptMessageBindings) ([]*genai.Content, bool) {
 	s.mu.Lock()
 
 	if s.version != expectedVersion {
@@ -270,6 +282,20 @@ func (s *Session) SetHistoryIfVersionWithSkillCarry(history []*genai.Content, ex
 		return nil, false
 	}
 
+	if ids != nil {
+		// Archived history is rebuilt from serialized messages, so its
+		// previous pointers are no longer used. Keep any in-flight bindings.
+		for _, content := range s.History {
+			delete(s.transcriptUUIDs, content)
+		}
+		if s.transcriptUUIDs == nil {
+			s.transcriptUUIDs = ids
+		} else {
+			for content, id := range ids {
+				s.transcriptUUIDs[content] = id
+			}
+		}
+	}
 	oldCount := len(s.History)
 	committed := s.prepareWindowHistoryLocked(history, insertAt)
 	s.History = committed
@@ -289,12 +315,17 @@ func (s *Session) GetVersion() int64 {
 
 // GetHistoryWithVersion returns a copy of the history along with its version.
 func (s *Session) GetHistoryWithVersion() ([]*genai.Content, int64) {
+	history, version, _ := s.GetHistoryWithIdentity()
+	return history, version
+}
+
+// GetHistoryWithIdentity binds a compaction snapshot to one conversation.
+func (s *Session) GetHistoryWithIdentity() ([]*genai.Content, int64, string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
 	history := make([]*genai.Content, len(s.History))
 	copy(history, s.History)
-	return history, s.version
+	return history, s.version, s.ID
 }
 
 // GetHistory returns a copy of the history.
@@ -317,6 +348,10 @@ func (s *Session) Clear() {
 	s.tokenCounts = make([]int, 0)
 	s.totalTokens = 0
 	s.title = ""
+	s.transcriptUUIDs = nil
+	s.tag = ""
+	s.sdkUsage = SDKSessionUsage{}
+	s.sshWorkspace = ssh.Workspace{}
 	s.workingMemory = ""
 	s.sessionMemory = ""
 	if s.invocationLedger != nil {
@@ -333,6 +368,7 @@ func (s *Session) Clear() {
 	// an automatic retry capable of resurrecting it.
 	s.toolCheckpoints = nil
 	s.pendingRecoveries = nil
+	s.sdkTaskReports = nil
 	s.windowArchives = nil
 	s.goalState = goals.State{}
 	s.version++
@@ -671,6 +707,27 @@ func (s *Session) SetWorkDir(dir string) {
 	s.WorkDir = dir
 }
 
+// BindWorkspace publishes the directory and its resume credentials together.
+// Retry records and branches associated with another checkout are retired.
+func (s *Session) BindWorkspace(dir, repositoryID string, hook *HookWorktreeBinding) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if filepath.Clean(s.WorkDir) != filepath.Clean(dir) {
+		s.toolCheckpoints = nil
+		s.pendingRecoveries = nil
+		s.sdkTaskReports = nil
+		s.Branches = make(map[string]*Session)
+		s.activeWorktree = nil
+	}
+	s.WorkDir = dir
+	s.worktreeRepositoryID = repositoryID
+	s.hookWorktree = nil
+	if hook != nil {
+		binding := *hook
+		s.hookWorktree = &binding
+	}
+}
+
 // GetWorkDir returns the session working directory under lock. Persistence and
 // resume code run concurrently with session setup/export paths and must not
 // read the exported field without synchronization.
@@ -706,18 +763,16 @@ func (s *Session) GetID() string {
 	return s.ID
 }
 
-// SetID updates the session's ID under lock and returns the PREVIOUS value.
-// GetState() reads s.ID on the async save goroutine while the app goroutine
-// may swap it (e.g. SaveCommand's temporary rename-for-export), so every
-// external mutation must go through here rather than a direct field write —
-// round 6: SaveCommand.Execute wrote session.ID directly at 3 sites, racing
-// the autosave goroutine's locked read (concretely reachable: a queued
-// autosave from a just-sent message racing an immediately-following /save).
+// SetID selects a fresh session identity under lock and returns the previous ID.
+// RestoreFromState and Fork carry the saved usage along with the conversation.
 func (s *Session) SetID(id string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := s.ID
 	s.ID = id
+	if prev != id {
+		s.sdkUsage = SDKSessionUsage{}
+	}
 	return prev
 }
 
@@ -742,30 +797,42 @@ func (s *Session) GetState() *SessionState {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	history := make([]SerializedContent, len(s.History))
-	for i, content := range s.History {
-		history[i] = SerializeContent(content)
-	}
+	history := s.serializeTranscriptLocked(s.History)
 
 	state := &SessionState{
-		ToolSchemas:       s.toolSchemaProfile.Snapshot(),
-		ID:                s.ID,
-		Title:             s.title,
-		StartTime:         s.StartTime,
-		LastActive:        time.Now(),
-		WorkDir:           s.WorkDir,
-		Provider:          s.Provider,
-		History:           history,
-		HistoryWindows:    cloneHistoryWindows(s.windowArchives),
-		Goal:              goals.Clone(s.goalState),
-		RunPolicy:         CloneRunPolicy(s.runPolicy),
-		TokenCounts:       make([]int, len(s.tokenCounts)),
-		TotalTokens:       s.totalTokens,
-		Version:           s.version,
-		Scratchpad:        s.scratchpad,
-		WorkingMemory:     s.workingMemory,
-		SessionMemory:     s.sessionMemory,
-		SystemInstruction: s.systemInstruction,
+		ToolSchemas:          s.toolSchemaProfile.Snapshot(),
+		ID:                   s.ID,
+		Title:                s.title,
+		Tag:                  s.tag,
+		StartTime:            s.StartTime,
+		LastActive:           time.Now(),
+		WorkDir:              s.WorkDir,
+		WorktreeRepositoryID: s.worktreeRepositoryID,
+		ActiveWorktree:       cloneActiveWorktree(s.activeWorktree),
+		Provider:             s.Provider,
+		History:              history,
+		HistoryWindows:       cloneHistoryWindows(s.windowArchives),
+		Goal:                 goals.Clone(s.goalState),
+		RunPolicy:            CloneRunPolicy(s.runPolicy),
+		TokenCounts:          make([]int, len(s.tokenCounts)),
+		TotalTokens:          s.totalTokens,
+		Version:              s.version,
+		Scratchpad:           s.scratchpad,
+		WorkingMemory:        s.workingMemory,
+		SessionMemory:        s.sessionMemory,
+		SystemInstruction:    s.systemInstruction,
+	}
+	if s.sshWorkspace != (ssh.Workspace{}) {
+		workspace := s.sshWorkspace
+		state.SSHWorkspace = &workspace
+	}
+	if s.hookWorktree != nil {
+		binding := *s.hookWorktree
+		state.HookWorktree = &binding
+	}
+	if !s.sdkUsage.empty() {
+		usage := s.sdkUsage.clone()
+		state.SDKUsage = &usage
 	}
 	if s.invocationLedger != nil {
 		state.InvokedSkills, state.SkillHooks = s.invocationLedger.SnapshotWithHooks()
@@ -815,6 +882,7 @@ func (s *Session) GetState() *SessionState {
 	if len(s.pendingRecoveries) > 0 {
 		state.PendingRecoveries = cloneSerializedPendingRecoveries(s.pendingRecoveries)
 	}
+	state.SDKTaskReports = slices.Clone(s.sdkTaskReports)
 
 	// Generate summary
 	state.Summary = state.GenerateSummary()
@@ -826,6 +894,9 @@ func (s *Session) GetState() *SessionState {
 func (s *Session) RestoreFromState(state *SessionState) error {
 	if state == nil {
 		return fmt.Errorf("cannot restore nil session state")
+	}
+	if err := ValidateSDKTaskReports(state.SDKTaskReports); err != nil {
+		return err
 	}
 	if err := validateSessionHookGraph(state, 0, make(map[*SessionState]bool)); err != nil {
 		return err
@@ -853,10 +924,27 @@ func (s *Session) RestoreFromState(state *SessionState) error {
 	s.ID = state.ID
 	s.StartTime = state.StartTime
 	s.WorkDir = state.WorkDir
+	s.worktreeRepositoryID = state.WorktreeRepositoryID
+	s.activeWorktree = cloneActiveWorktree(state.ActiveWorktree)
+	s.sshWorkspace = ssh.Workspace{}
+	if state.SSHWorkspace != nil {
+		s.sshWorkspace = *state.SSHWorkspace
+	}
+	s.hookWorktree = nil
+	if state.HookWorktree != nil {
+		binding := *state.HookWorktree
+		s.hookWorktree = &binding
+	}
 	s.Provider = state.Provider
 	s.runPolicy = CloneRunPolicy(state.RunPolicy)
+	s.sdkUsage = SDKSessionUsage{}
+	if state.SDKUsage != nil {
+		s.sdkUsage = state.SDKUsage.clone()
+	}
 	s.title = state.Title
+	s.tag = state.Tag
 	s.History = history
+	s.transcriptUUIDs = transcriptUUIDsFromState(history, state.History)
 	// Align tokenCounts with history length. Legacy sessions serialised with
 	// an empty TokenCounts slice (saved before v0.78.32) would violate
 	// len(tokenCounts)==len(History); pad with zeros in that case.
@@ -934,6 +1022,7 @@ func (s *Session) RestoreFromState(state *SessionState) error {
 	// Restore tool checkpoints — always replace.
 	s.toolCheckpoints = cloneSerializedToolCheckpoints(state.ToolCheckpoints)
 	s.pendingRecoveries = cloneSerializedPendingRecoveries(state.PendingRecoveries)
+	s.sdkTaskReports = slices.Clone(state.SDKTaskReports)
 	s.windowArchives = cloneHistoryWindows(state.HistoryWindows)
 	s.goalState = goals.Clone(state.Goal)
 
@@ -1142,6 +1231,7 @@ func (s *Session) Fork(name string) *Session {
 		windowArchives:          cloneHistoryWindows(s.windowArchives),
 		goalState:               goals.Clone(s.goalState),
 		runPolicy:               CloneRunPolicy(s.runPolicy),
+		sdkUsage:                s.sdkUsage.clone(),
 		tokenCounts:             tokenCountsCopy,
 		totalTokens:             s.totalTokens,
 		scratchpad:              s.scratchpad,
@@ -1331,6 +1421,7 @@ func (s *Session) RestoreCheckpoint(name string) bool {
 	// recovery choice, so cancel all automatic side-effect replay generations.
 	s.toolCheckpoints = nil
 	s.pendingRecoveries = nil
+	s.sdkTaskReports = nil
 
 	s.version++
 	return true

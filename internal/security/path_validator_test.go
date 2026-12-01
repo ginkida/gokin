@@ -213,3 +213,21 @@ func TestJoinPathSafe(t *testing.T) {
 		t.Error("empty base should error")
 	}
 }
+
+func TestWorktreeOwnerStoreCannotBeWrittenThroughSecretExceptions(t *testing.T) {
+	root := resolveDir(t.TempDir())
+	t.Setenv("XDG_DATA_HOME", root)
+	dir := filepath.Join(root, "gokin", "sessions", "worktree-owners")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "fixture.json")
+	validator := NewPathValidator([]string{root}, false)
+	if !validator.IsSecretPath(path) {
+		t.Fatal("owner store was missing from protected paths")
+	}
+	validator.SetAllowSecretPaths([]string{dir})
+	if err := IsBlockedWritePath(path); err == nil {
+		t.Fatal("owner store became writable")
+	}
+}

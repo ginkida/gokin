@@ -159,10 +159,15 @@ func (a *App) RewindToPoint(ctx context.Context, id, mode string) (string, error
 			state = snapshot.State
 		}
 		state.ID, state.StartTime, state.Provider, state.WorkDir = previous.ID, previous.StartTime, previous.Provider, previous.WorkDir
+		state.ActiveWorktree = previous.ActiveWorktree
+		state.SSHWorkspace = previous.SSHWorkspace
+		state.Title = previous.Title
+		state.Tag = previous.Tag
 		state.LastActive = previous.LastActive
 		state.RunPolicy = chat.CloneRunPolicy(previous.RunPolicy)
 		state.Version = previous.Version + 1
 		state.ToolCheckpoints, state.PendingRecoveries = nil, nil
+		state.SDKTaskReports = nil
 		probe := chat.NewSession()
 		if err := probe.RestoreFromState(state); err != nil {
 			return nil, err
@@ -170,6 +175,7 @@ func (a *App) RewindToPoint(ctx context.Context, id, mode string) (string, error
 		publish := func(target *chat.SessionState) error {
 			return a.sessionManager.ApplyAndSave(func() (func(), error) {
 				before := a.session.GetState()
+				target.SDKUsage = before.SDKUsage
 				if err := a.session.RestoreFromState(target); err != nil {
 					return nil, err
 				}

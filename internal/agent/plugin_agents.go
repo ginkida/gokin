@@ -195,6 +195,10 @@ func loadPluginAgents(plugin hooks.ClaudePlugin, manager *hooks.Manager, next ma
 		}
 		return
 	}
+	walkClaudeAgentFiles(root, "agents", load, warn)
+}
+
+func walkClaudeAgentFiles(root *os.Root, directory string, load func(relative, prefix string), warn func(error)) {
 	entriesRead := 0
 	var walk func(string, []string)
 	walk = func(relative string, prefix []string) {
@@ -202,11 +206,17 @@ func loadPluginAgents(plugin hooks.ClaudePlugin, manager *hooks.Manager, next ma
 			warn(fmt.Errorf("agent directory depth exceeds %d", maxPluginAgentDepth))
 			return
 		}
-		dir, err := root.Open(relative)
+		subtree, err := root.OpenRoot(relative)
 		if err != nil {
-			if relative != "agents" || !os.IsNotExist(err) {
+			if relative != directory || !os.IsNotExist(err) {
 				warn(err)
 			}
+			return
+		}
+		dir, err := subtree.Open(".")
+		_ = subtree.Close()
+		if err != nil {
+			warn(err)
 			return
 		}
 		entries, err := dir.ReadDir(maxPluginAgentScanEntries - entriesRead + 1)
@@ -240,7 +250,7 @@ func loadPluginAgents(plugin hooks.ClaudePlugin, manager *hooks.Manager, next ma
 			}
 		}
 	}
-	walk("agents", nil)
+	walk(directory, nil)
 }
 
 func validPluginAgentSegment(name string) bool {
@@ -256,6 +266,10 @@ func validPluginAgentSegment(name string) bool {
 }
 
 func parsePluginAgent(data []byte, fallback, prefix string, plugin hooks.ClaudePlugin) (*DynamicAgentType, error) {
+	return parseClaudeAgent(data, fallback, prefix, &plugin)
+}
+
+func parseClaudeAgent(data []byte, fallback, prefix string, plugin *hooks.ClaudePlugin) (*DynamicAgentType, error) {
 	if !utf8.Valid(data) || len(data) > maxAgentTypeBytes {
 		return nil, fmt.Errorf("agent must be bounded UTF-8")
 	}
@@ -279,10 +293,17 @@ func parsePluginAgent(data []byte, fallback, prefix string, plugin hooks.ClaudeP
 		}
 		body = strings.Join(lines[end+1:], "\n")
 	}
+	return parseClaudeAgentFields(fields, body, fallback, prefix, plugin)
+}
+
+func parseClaudeAgentFields(fields map[string]yaml.Node, body, fallback, prefix string, plugin *hooks.ClaudePlugin) (*DynamicAgentType, error) {
 	metadata := func(key string, limit int) (string, error) {
 		node, present := fields[key]
 		if !present {
 			return "", nil
+		}
+		if key == "description" && plugin == nil && len(node.Value) <= limit {
+			node.Value = strings.Join(strings.Fields(node.Value), " ")
 		}
 		if node.Kind != yaml.ScalarNode || node.Tag != "!!str" || len(node.Value) > limit || strings.ContainsAny(node.Value, "\x00\r\n") {
 			return "", fmt.Errorf("invalid agent %s", key)
@@ -294,9 +315,12 @@ func parsePluginAgent(data []byte, fallback, prefix string, plugin hooks.ClaudeP
 		return nil, err
 	}
 	if name == "" {
+		if plugin == nil {
+			return nil, nil // Documentation stored alongside definitions.
+		}
 		name = fallback
 	}
-	if !validPluginAgentSegment(name) {
+	if !validPluginAgentSegment(name) || plugin == nil && strings.HasPrefix(name, "-") {
 		return nil, fmt.Errorf("invalid agent name")
 	}
 	description, err := metadata("description", 2048)
@@ -304,6 +328,9 @@ func parsePluginAgent(data []byte, fallback, prefix string, plugin hooks.ClaudeP
 		return nil, err
 	}
 	if description == "" {
+		if plugin == nil {
+			return nil, fmt.Errorf("agent description is required")
+		}
 		description = "Agent from " + plugin.Name + " plugin"
 	}
 	model, err := metadata("model", 128)
@@ -323,40 +350,63 @@ func parsePluginAgent(data []byte, fallback, prefix string, plugin hooks.ClaudeP
 			return nil, fmt.Errorf("maxTurns must be between 1 and %d", MaxTurnLimit)
 		}
 	}
-	// Plugin files cannot supply execution authority via these fields. Claude
-	// also ignores them; global plugin hooks remain managed by hooks.Manager.
-	for _, key := range []string{"skills", "memory", "background", "omitClaudeMd", "isolation", "experimental"} {
-		if node, present := fields[key]; present && node.Kind != 0 && node.Tag != "!!null" && !(node.Tag == "!!bool" && node.Value == "false") {
-			return nil, fmt.Errorf("plugin agent field %s is not yet supported", key)
+	isolation := ""
+	if node, present := fields["isolation"]; present && node.Tag != "!!null" {
+		if node.Kind != yaml.ScalarNode || node.Tag != "!!str" || node.Value != "worktree" {
+			return nil, fmt.Errorf("agent isolation must be worktree")
+		}
+		isolation = node.Value
+	}
+	unsupported := []string{"skills", "memory", "background", "omitClaudeMd", "experimental"}
+	if plugin == nil {
+		unsupported = append(unsupported, "mcpServers", "hooks", "autoCompactWindow", "permissionMode")
+	}
+	for _, key := range unsupported {
+		if node, present := fields[key]; present && node.Tag != "!!null" && !(node.Tag == "!!bool" && node.Value == "false") {
+			return nil, fmt.Errorf("agent field %s is not yet supported", key)
 		}
 	}
-	allowed, err := parsePluginAgentTools(fields["tools"])
+	allowed, allowedAgentTypes, err := parseClaudeAgentTools(fields["tools"], true, plugin != nil)
 	if err != nil {
 		return nil, fmt.Errorf("agent tools: %w", err)
 	}
-	denied, err := parsePluginAgentTools(fields["disallowedTools"])
+	denied, _, err := parseClaudeAgentTools(fields["disallowedTools"], false, plugin != nil)
 	if err != nil {
 		return nil, fmt.Errorf("agent disallowedTools: %w", err)
 	}
 	_, toolsSpecified := fields["tools"]
-	body, err = plugin.ExpandContent(strings.TrimSpace(body))
-	if err != nil {
-		return nil, err
+	initialPrompt := ""
+	if value, present := fields["initialPrompt"]; present && value.Tag != "!!null" && plugin == nil {
+		if value.Kind != yaml.ScalarNode || value.Tag != "!!str" || len(value.Value) > 64<<10 || strings.ContainsRune(value.Value, 0) {
+			return nil, fmt.Errorf("invalid agent initialPrompt")
+		}
+		initialPrompt = strings.TrimSpace(value.Value)
 	}
-	if len(body) > maxAgentTypeBytes {
-		return nil, fmt.Errorf("expanded agent prompt exceeds limit")
+	definition := &DynamicAgentType{
+		Name: name, Description: description, SystemPrompt: strings.TrimSpace(body), InitialPrompt: initialPrompt,
+		AllowedTools: allowed, AllowedAgentTypes: allowedAgentTypes, DisallowedTools: denied, ToolsSpecified: toolsSpecified,
+		Model: model, Effort: effort, MaxTurns: maxTurns, Isolation: isolation, plugin: plugin, claudeDefinition: plugin == nil,
 	}
-	qualified := plugin.Name + ":"
-	if prefix != "" {
-		qualified += prefix + ":"
+	if plugin != nil {
+		definition.SystemPrompt, err = plugin.ExpandContent(definition.SystemPrompt)
+		if err != nil {
+			return nil, err
+		}
+		if len(definition.SystemPrompt) > maxAgentTypeBytes {
+			return nil, fmt.Errorf("expanded agent prompt exceeds limit")
+		}
+		if prefix != "" {
+			name = prefix + ":" + name
+		}
+		definition.Name = plugin.Name + ":" + name
+		definition.Source = "claude-plugin:" + plugin.ID()
 	}
-	qualified += name
-	return &DynamicAgentType{Name: qualified, Description: description, SystemPrompt: body, AllowedTools: allowed, DisallowedTools: denied, ToolsSpecified: toolsSpecified, Model: model, Effort: effort, MaxTurns: maxTurns, Source: "claude-plugin:" + plugin.ID(), plugin: &plugin}, nil
+	return definition, nil
 }
 
-func parsePluginAgentTools(node yaml.Node) ([]string, error) {
+func parseClaudeAgentTools(node yaml.Node, allow, plugin bool) ([]string, []string, error) {
 	if node.Kind == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var values []string
 	if node.Kind == yaml.ScalarNode && node.Tag == "!!str" {
@@ -364,47 +414,84 @@ func parsePluginAgentTools(node yaml.Node) ([]string, error) {
 	} else if node.Kind == yaml.SequenceNode {
 		for _, item := range node.Content {
 			if item.Kind != yaml.ScalarNode || item.Tag != "!!str" {
-				return nil, fmt.Errorf("tool lists must contain strings")
+				return nil, nil, fmt.Errorf("tool lists must contain strings")
 			}
 			values = append(values, item.Value)
 		}
 	} else {
-		return nil, fmt.Errorf("expected comma-separated tools or a YAML list")
+		return nil, nil, fmt.Errorf("expected comma-separated tools or a YAML list")
 	}
 	var names []string
+	agentTypes := make(map[string]bool)
+	unrestrictedTask := false
 	for _, value := range values {
-		// Agent tool specifiers remove/select the whole tool. Do not reuse
-		// skill pre-approval semantics, which match individual command args.
-		var b strings.Builder
-		depth := 0
-		for _, c := range value {
-			switch c {
-			case '(':
-				depth++
-				if depth > 1 {
-					return nil, fmt.Errorf("nested tool specifier")
+		rules, err := permission.SplitToolRuleList(value)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, rule := range rules {
+			name, specifier, scoped := strings.Cut(rule, "(")
+			if scoped && (!strings.HasSuffix(specifier, ")") || strings.ContainsAny(strings.TrimSuffix(specifier, ")"), "()")) {
+				return nil, nil, fmt.Errorf("invalid tool specifier %q", rule)
+			}
+			parsed, err := permission.CanonicalizeTemporaryToolDenies([]string{name})
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(parsed) != 1 {
+				return nil, nil, fmt.Errorf("tool specifier must name a tool")
+			}
+			name = parsed[0]
+			names = append(names, name)
+			// Deny specifiers remove the whole tool. Legacy plugin allow-lists
+			// also select whole tools except for the Agent type selector.
+			if !allow {
+				continue
+			}
+			if name != "task" {
+				if scoped && !plugin {
+					return nil, nil, fmt.Errorf("argument-scoped tool %q is not yet supported", name)
 				}
-			case ')':
-				depth--
-				if depth < 0 {
-					return nil, fmt.Errorf("unmatched tool specifier")
+				continue
+			}
+			if !scoped {
+				unrestrictedTask = true
+				continue
+			}
+			if len(rule) > permission.MaxTemporaryToolGrantRule {
+				return nil, nil, fmt.Errorf("Agent specifier exceeds %d bytes", permission.MaxTemporaryToolGrantRule)
+			}
+			for _, item := range strings.Split(strings.TrimSuffix(specifier, ")"), ",") {
+				agentType := strings.TrimSpace(item)
+				for _, segment := range strings.Split(agentType, ":") {
+					if !validPluginAgentSegment(segment) || strings.ContainsAny(segment, "*?[]") {
+						return nil, nil, fmt.Errorf("invalid Agent type %q", agentType)
+					}
 				}
-			default:
-				if depth == 0 {
-					b.WriteRune(c)
+				switch agentType {
+				case "Explore":
+					agentType = string(AgentTypeExplore)
+				case "Plan":
+					agentType = string(AgentTypePlan)
+				case "Bash":
+					agentType = string(AgentTypeBash)
+				case "general-purpose":
+					agentType = string(AgentTypeGeneral)
 				}
+				agentTypes[agentType] = true
 			}
 		}
-		if depth != 0 {
-			return nil, fmt.Errorf("unterminated tool specifier")
-		}
-		parsed, err := permission.ParseTemporaryToolDenyList(b.String())
-		if err != nil {
-			return nil, err
-		}
-		names = append(names, parsed...)
 	}
-	return permission.CanonicalizeTemporaryToolDenies(names)
+	names, err := permission.CanonicalizeTemporaryToolDenies(names)
+	if err != nil || unrestrictedTask || len(agentTypes) == 0 {
+		return names, nil, err
+	}
+	allowedAgentTypes := make([]string, 0, len(agentTypes))
+	for name := range agentTypes {
+		allowedAgentTypes = append(allowedAgentTypes, name)
+	}
+	sort.Strings(allowedAgentTypes)
+	return names, allowedAgentTypes, nil
 }
 
 func pluginAgentToolMatches(pattern string, tool tools.Tool) bool {
@@ -430,13 +517,14 @@ func pluginAgentToolMatches(pattern string, tool tools.Tool) bool {
 	return false
 }
 
-func pluginAgentToolNames(dt *DynamicAgentType, registry tools.ToolRegistry) []string {
-	names := make([]string, 0)
+func claudeAgentToolNames(dt *DynamicAgentType, registry tools.ToolRegistry) (names []string, matchedAllowList bool) {
+	names = make([]string, 0)
 	for _, tool := range registry.List() {
 		allowed := !dt.ToolsSpecified
 		for _, rule := range dt.AllowedTools {
 			allowed = allowed || pluginAgentToolMatches(rule, tool)
 		}
+		matchedAllowList = matchedAllowList || allowed
 		for _, rule := range dt.DisallowedTools {
 			if pluginAgentToolMatches(rule, tool) {
 				allowed = false
@@ -448,7 +536,7 @@ func pluginAgentToolNames(dt *DynamicAgentType, registry tools.ToolRegistry) []s
 		}
 	}
 	sort.Strings(names)
-	return names
+	return names, matchedAllowList
 }
 
 type pluginAgentAuthorityKey struct{}

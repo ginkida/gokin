@@ -1,5 +1,34 @@
 package tools
 
+import "gokin/internal/security"
+
+// CloneForegroundWorktreeRegistry preserves the foreground's edit policy while
+// giving file tools workspace-local validators. The executor supplies the
+// read tracker in each call and resets it at checkout boundaries.
+func CloneForegroundWorktreeRegistry(base ToolRegistry, workDir string, ceiling []string) *Registry {
+	return cloneWorkspaceRegistry(base, workDir, ceiling, func(source Tool, dir string) Tool {
+		if original, ok := source.(*BashTool); ok {
+			return original.foregroundWorktreeShell(dir)
+		}
+		tool := CloneToolForWorkDir(source, dir)
+		switch target := tool.(type) {
+		case *ReadTool:
+			target.SetPredictor(nil)
+		case *WriteTool:
+			original := source.(*WriteTool)
+			target.SetRequireReadBeforeOverwrite(original.requireReadBeforeOverwrite)
+			target.SetDiffHandler(original.diffHandler)
+			target.SetDiffEnabled(original.DiffEnabled())
+		case *EditTool:
+			original := source.(*EditTool)
+			target.SetRequireReadBeforeEdit(original.requireReadBeforeEdit)
+			target.SetDiffHandler(original.diffHandler)
+			target.SetDiffEnabled(original.DiffEnabled())
+		}
+		return tool
+	})
+}
+
 // CloneRegistryForWorkDir clones a registry for a different workspace root.
 // Tools with workspace-bound state get fresh instances pointed at workDir.
 func CloneRegistryForWorkDir(baseRegistry ToolRegistry, workDir string) *Registry {
@@ -10,6 +39,10 @@ func CloneRegistryForWorkDir(baseRegistry ToolRegistry, workDir string) *Registr
 // caller. A nil ceiling preserves the full registry; a non-nil empty ceiling
 // deliberately produces an empty registry.
 func CloneRegistryForWorkDirWithToolCeiling(baseRegistry ToolRegistry, workDir string, ceiling []string) *Registry {
+	return cloneWorkspaceRegistry(baseRegistry, workDir, ceiling, CloneToolForWorkDir)
+}
+
+func cloneWorkspaceRegistry(baseRegistry ToolRegistry, workDir string, ceiling []string, clone func(Tool, string) Tool) *Registry {
 	cloned := NewRegistry()
 	hasToolsList := false
 	restricted := ceiling != nil
@@ -34,7 +67,7 @@ func CloneRegistryForWorkDirWithToolCeiling(baseRegistry ToolRegistry, workDir s
 			hasToolsList = true
 			continue
 		}
-		_ = cloned.Register(CloneToolForWorkDir(tool, workDir))
+		_ = cloned.Register(clone(tool, workDir))
 	}
 
 	if hasToolsList {
@@ -42,6 +75,21 @@ func CloneRegistryForWorkDirWithToolCeiling(baseRegistry ToolRegistry, workDir s
 	}
 
 	return cloned
+}
+
+func (t *BashTool) foregroundWorktreeShell(workDir string) *BashTool {
+	t.policyMu.RLock()
+	timeout, unrestricted := t.timeout, t.unrestrictedMode
+	sandbox := t.sandboxPolicy.Config()
+	t.policyMu.RUnlock()
+
+	shell := NewBashTool(workDir)
+	shell.SetTimeout(timeout)
+	shell.SetSandboxPolicy(security.NewSandboxPolicy(workDir, sandbox))
+	shell.SetUnrestrictedMode(unrestricted)
+	shell.SetWorkspaceBoundary(workDir)
+	shell.SetBackgroundAllowed(false)
+	return shell
 }
 
 // CloneToolForWorkDir clones a tool for agent-local use. If workDir is empty,
@@ -68,6 +116,10 @@ func cloneToolForWorkDir(tool Tool, workDir string) Tool {
 		return cloned
 	case *EditTool:
 		cloned := NewEditTool(pickWorkDir(workDir, t.workDir))
+		cloned.undoManager = t.undoManager
+		return cloned
+	case *NotebookEditTool:
+		cloned := NewNotebookEditTool(pickWorkDir(workDir, t.workDir))
 		cloned.undoManager = t.undoManager
 		return cloned
 	case *BashTool:

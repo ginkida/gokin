@@ -63,7 +63,7 @@ func NewExecutionJournal(workDir string) (*ExecutionJournal, error) {
 // NewExecutionJournalInDir creates journal storage in a caller-owned absolute
 // directory. The eval runner uses a sibling of the model-writable workspace so
 // runtime evidence cannot be replaced through ordinary file or bash tools.
-// Interactive sessions continue to use NewExecutionJournal and .gokin.
+// Foreground worktree launches also keep runtime files outside their workspace.
 func NewExecutionJournalInDir(dir string) (*ExecutionJournal, error) {
 	if !filepath.IsAbs(dir) {
 		return nil, fmt.Errorf("execution journal directory must be absolute")
@@ -71,9 +71,12 @@ func NewExecutionJournalInDir(dir string) (*ExecutionJournal, error) {
 	return newExecutionJournalInDir(dir)
 }
 
-func newExecutionJournalForWorkDir(workDir string) (*ExecutionJournal, error) {
+func newExecutionJournalForWorkDir(workDir, runtimeDir string) (*ExecutionJournal, error) {
 	if dir := strings.TrimSpace(os.Getenv(evalRuntimeDirEnv)); dir != "" {
 		return NewExecutionJournalInDir(dir)
+	}
+	if runtimeDir != "" {
+		return NewExecutionJournalInDir(runtimeDir)
 	}
 	return NewExecutionJournal(workDir)
 }

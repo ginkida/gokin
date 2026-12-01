@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"gokin/internal/logging"
+	"gokin/internal/mcpauth"
 )
 
 // Transport defines the interface for MCP transport implementations.
@@ -38,8 +39,8 @@ type Transport interface {
 // server from growing the client process without bound.
 const maxHTTPResponseBodyBytes int64 = 8 << 20
 
-// A single SSE response may contain a result plus interleaved notifications.
-// Keep delivery bounded across requests, but large enough for realistic bursts.
+// SSE streams may contain results and interleaved notifications. Keep pending
+// delivery bounded across requests, while allowing realistic bursts.
 const maxHTTPQueuedMessages = 256
 
 // SafeEnvVars is the whitelist of environment variables passed to MCP server processes.
@@ -350,7 +351,7 @@ func (t *StdioTransport) Receive() (*JSONRPCMessage, error) {
 	}
 
 	var msg JSONRPCMessage
-	if err := json.Unmarshal([]byte(line), &msg); err != nil {
+	if err := decodeRPC([]byte(line), &msg); err != nil {
 		return nil, fmt.Errorf("failed to parse JSON-RPC message: %w", err)
 	}
 
@@ -424,6 +425,7 @@ type HTTPTransport struct {
 	headers map[string]string
 	timeout time.Duration
 	client  *http.Client
+	oauth   *mcpauth.Client
 
 	// For receiving messages (long-polling or SSE)
 	recvChan chan *JSONRPCMessage
@@ -434,9 +436,14 @@ type HTTPTransport struct {
 	closed bool
 	// sessionID is the Mcp-Session-Id the server assigns on initialize (modern
 	// "Streamable HTTP" transport); echoed back on every subsequent request.
-	sessionID string
-	ctx       context.Context
-	cancel    context.CancelFunc
+	sessionID            string
+	protocolVersion      string
+	toolHeaders          map[string][]headerBinding
+	invalidToolHeaders   map[string]bool
+	notificationsStarted bool
+	notificationsDone    chan struct{}
+	ctx                  context.Context
+	cancel               context.CancelFunc
 }
 
 // NewHTTPTransport creates a new HTTP transport.
@@ -509,6 +516,20 @@ func (t *HTTPTransport) Send(msg *JSONRPCMessage) error {
 // SendContext lets a handshake or tool timeout bound the HTTP request while
 // the transport's independent lifetime still owns its long-lived connection.
 func (t *HTTPTransport) SendContext(caller context.Context, msg *JSONRPCMessage) error {
+	if err := t.sendContext(caller, msg); err != nil {
+		return err
+	}
+	if msg.Method == MethodInitialized {
+		t.startNotifications()
+	}
+	return nil
+}
+
+func (t *HTTPTransport) sendContext(caller context.Context, msg *JSONRPCMessage) error {
+	return t.sendToContext(caller, msg, t.url)
+}
+
+func (t *HTTPTransport) sendToContext(caller context.Context, msg *JSONRPCMessage, address string) error {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
@@ -526,12 +547,19 @@ func (t *HTTPTransport) SendContext(caller context.Context, msg *JSONRPCMessage)
 	}
 
 	// Create request with timeout
-	ctx, cancel := context.WithTimeout(caller, t.timeout)
+	ctx := caller
+	budget := rpcBudgetFrom(caller)
+	if budget == nil {
+		budget = newRPCBudget(caller, t.timeout)
+		defer budget.close()
+		ctx = budget
+	}
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(t.ctx, cancel)
 	defer stop()
 
-	req, err := http.NewRequestWithContext(ctx, "POST", t.url, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, "POST", address, bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", sanitizeHTTPError(err))
 	}
@@ -545,16 +573,37 @@ func (t *HTTPTransport) SendContext(caller context.Context, msg *JSONRPCMessage)
 	for k, v := range t.headers {
 		req.Header.Set(k, v)
 	}
+	if err := t.applyOAuth(ctx, req); err != nil {
+		return err
+	}
 	t.mu.Lock()
 	sid := t.sessionID
+	version := t.protocolVersion
 	t.mu.Unlock()
+	if version == ModernProtocolVersion && msg.IsResponse() {
+		return fmt.Errorf("modern MCP does not permit client JSON-RPC responses")
+	}
 	if sid != "" {
 		req.Header.Set("Mcp-Session-Id", sid)
 	}
+	if version != "" {
+		req.Header.Set("Mcp-Protocol-Version", version)
+	}
+	modern := requestModernVersion(msg)
+	if modern {
+		if err := t.applyModernHeaders(req, msg); err != nil {
+			return err
+		}
+	}
 
 	// Send request
-	resp, err := t.client.Do(req)
+	httpClient := *t.client
+	httpClient.Timeout = 0 // the pausable RPC budget owns the deadline
+	resp, err := httpClient.Do(req)
 	if err != nil {
+		if budget.Err() != nil {
+			return budget.Err()
+		}
 		return fmt.Errorf("HTTP request failed: %w", sanitizeHTTPError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -566,8 +615,34 @@ func (t *HTTPTransport) SendContext(caller context.Context, msg *JSONRPCMessage)
 
 	// Check status
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return &AuthRequiredError{Status: resp.StatusCode}
+		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10)) // cap error body; it only feeds the message
+		if modern {
+			var response JSONRPCMessage
+			if decodeRPC(body, &response) == nil && response.Error != nil {
+				if response.ID != nil && !sameJSONRPCID(response.ID, msg.ID) {
+					return fmt.Errorf("MCP HTTP error response has a mismatched request ID")
+				}
+				return &HTTPStatusError{Status: resp.StatusCode, RPC: response.Error}
+			}
+			return &HTTPStatusError{Status: resp.StatusCode}
+		}
 		return fmt.Errorf("HTTP error %d: %s", resp.StatusCode, string(body))
+	}
+	if msg.IsResponse() {
+		// Responses to server requests are acknowledgements, not new RPCs.
+		// Never route a response body into an unrelated same-numbered call.
+		_, err := readLimitedHTTPBody(resp.Body, resp.ContentLength, maxHTTPResponseBodyBytes)
+		return err
+	}
+	if modern {
+		respSID = ""
+	}
+
+	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		return t.receivePOSTStream(ctx, resp.Body, resp.ContentLength, msg, respSID)
 	}
 
 	body, err := readLimitedHTTPBody(resp.Body, resp.ContentLength, maxHTTPResponseBodyBytes)
@@ -575,40 +650,124 @@ func (t *HTTPTransport) SendContext(caller context.Context, msg *JSONRPCMessage)
 		return err
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
+		if modern && msg.Method == MethodDiscover {
+			return errLegacyDiscoveryResponse
+		}
 		// Accepted with no body (e.g. a notification ack) — nothing to dispatch.
-		t.commitSessionID(respSID)
 		logging.Debug("MCP HTTP message sent", "method", msg.Method, "id", msg.ID)
 		return nil
 	}
 
-	// Streamable HTTP returns either a single JSON object (application/json) or
-	// an SSE stream (text/event-stream) whose `data:` lines each carry one
-	// JSON-RPC message. Handle both; dispatch every message (the response plus
-	// any interleaved notifications) to the receive channel.
-	var payloads [][]byte
-	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		payloads = extractSSEPayloads(body)
-	} else {
-		payloads = [][]byte{body}
-	}
+	// A non-streaming response is one JSON-RPC message.
+	payloads := [][]byte{body}
 	responses := make([]*JSONRPCMessage, 0, len(payloads))
 	for _, p := range payloads {
 		var response JSONRPCMessage
-		if err := json.Unmarshal(p, &response); err != nil {
+		if err := decodeRPC(p, &response); err != nil {
 			return fmt.Errorf("failed to decode response: %w", err)
 		}
 		responses = append(responses, &response)
+		response.budget = rpcBudgetFrom(ctx)
 	}
-	if err := t.enqueueHTTPResponses(responses); err != nil {
+	if len(responses) == 1 && responses[0].Error != nil {
+		respSID = ""
+	}
+	if err := t.enqueueHTTPResponsesForSession(responses, respSID); err != nil {
 		return err
 	}
-	t.commitSessionID(respSID)
 
 	logging.Debug("MCP HTTP message sent",
 		"method", msg.Method,
 		"id", msg.ID)
 
 	return nil
+}
+
+// Deliver events as they arrive. Waiting for EOF deadlocks when the server
+// keeps the SSE connection open after sending its response. Control events
+// with empty data are valid and must not be decoded as JSON.
+func (t *HTTPTransport) receivePOSTStream(ctx context.Context, body io.ReadCloser, contentLength int64, request *JSONRPCMessage, sessionID string) error {
+	modern := requestModernVersion(request)
+	listening := modern && request.Method == MethodSubscriptionsListen
+	if contentLength > maxHTTPResponseBodyBytes && !listening {
+		return fmt.Errorf("MCP HTTP response exceeds %d-byte limit", maxHTTPResponseBodyBytes)
+	}
+	limited := &io.LimitedReader{R: body, N: maxHTTPResponseBodyBytes + 1}
+	decoder := newSSEDecoder(limited)
+	if listening {
+		decoder = newSSEDecoder(body)
+	} // every event remains independently bounded
+	lastID := ""
+	retry := time.Second
+	var resumedBody io.ReadCloser
+	defer func() {
+		if resumedBody != nil {
+			resumedBody.Close()
+		}
+	}()
+	for {
+		event, err := decoder.Next()
+		if !listening && limited.N <= 0 {
+			return fmt.Errorf("MCP HTTP response exceeds %d-byte limit", maxHTTPResponseBodyBytes)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if request.IsRequest() {
+					if lastID != "" && !modern {
+						body.Close()
+						if resumedBody != nil {
+							resumedBody.Close()
+						}
+						resp, err := t.resumePOSTStream(ctx, lastID, sessionID, retry)
+						if err != nil {
+							return err
+						}
+						resumedBody = resp.Body
+						limited.R = resumedBody
+						decoder = newSSEDecoder(limited)
+						continue
+					}
+					return fmt.Errorf("MCP SSE stream ended before its response: %w", io.ErrUnexpectedEOF)
+				}
+				return nil
+			}
+			return err
+		}
+		if event.HasRetry {
+			retry = event.Retry
+		}
+		if len(event.Data) == 0 {
+			if event.HasID {
+				lastID = event.ID
+			}
+			continue
+		}
+		var response JSONRPCMessage
+		if err := decodeRPC(event.Data, &response); err != nil {
+			return fmt.Errorf("failed to decode SSE response: %w", err)
+		}
+		response.budget = rpcBudgetFrom(ctx)
+		matching := response.IsResponse() && sameJSONRPCID(response.ID, request.ID)
+		acceptedSession := ""
+		if matching && response.Error == nil {
+			acceptedSession = sessionID
+		}
+		if err := t.enqueueHTTPResponsesForSession([]*JSONRPCMessage{&response}, acceptedSession); err != nil {
+			return err
+		}
+		if event.HasID {
+			lastID = event.ID
+		}
+		if matching {
+			return nil
+		}
+	}
+}
+
+func sameJSONRPCID(a, b any) bool {
+	left, leftOK := rpcIDKey(a)
+	right, rightOK := rpcIDKey(b)
+	return leftOK && rightOK && left == right
 }
 
 func (t *HTTPTransport) commitSessionID(sessionID string) {
@@ -621,6 +780,10 @@ func (t *HTTPTransport) commitSessionID(sessionID string) {
 }
 
 func (t *HTTPTransport) enqueueHTTPResponses(responses []*JSONRPCMessage) error {
+	return t.enqueueHTTPResponsesForSession(responses, "")
+}
+
+func (t *HTTPTransport) enqueueHTTPResponsesForSession(responses []*JSONRPCMessage, sessionID string) error {
 	if len(responses) == 0 {
 		return nil
 	}
@@ -628,8 +791,7 @@ func (t *HTTPTransport) enqueueHTTPResponses(responses []*JSONRPCMessage) error 
 	// Serialize the capacity check and sends so concurrent HTTP requests cannot
 	// each observe the same free slots. Receive only increases available space,
 	// therefore every send below is guaranteed non-blocking once this check
-	// succeeds. Reject the whole batch instead of exposing a partial SSE event
-	// sequence or deadlocking the caller before it can invoke Receive.
+	// succeeds. Streaming delivery applies this boundary to each complete event.
 	t.recvMu.Lock()
 	defer t.recvMu.Unlock()
 
@@ -646,6 +808,8 @@ func (t *HTTPTransport) enqueueHTTPResponses(responses []*JSONRPCMessage) error 
 		return t.ctx.Err()
 	default:
 	}
+	// Publish only after validation, before a receiver can start its next request.
+	t.commitSessionID(sessionID)
 	for _, response := range responses {
 		t.recvChan <- response
 	}
@@ -692,13 +856,22 @@ func (t *HTTPTransport) Receive() (*JSONRPCMessage, error) {
 // Close closes the HTTP transport.
 func (t *HTTPTransport) Close() error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 
 	if t.closed {
+		t.mu.Unlock()
 		return nil
 	}
 	t.closed = true
 	t.cancel()
+	done := t.notificationsDone
+	t.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			return fmt.Errorf("MCP notification stream did not stop within 2s")
+		}
+	}
 
 	logging.Debug("MCP HTTP transport closed")
 	return nil
@@ -710,23 +883,15 @@ func (t *HTTPTransport) Close() error {
 // comment lines) are ignored. Returns one entry per event that carried data.
 func extractSSEPayloads(body []byte) [][]byte {
 	var out [][]byte
-	var cur []string
-	flush := func() {
-		if len(cur) > 0 {
-			out = append(out, []byte(strings.Join(cur, "\n")))
-			cur = nil
+	decoder := newSSEDecoder(bytes.NewReader(body))
+	for {
+		event, err := decoder.Next()
+		if err != nil {
+			break
+		}
+		if len(event.Data) > 0 {
+			out = append(out, event.Data)
 		}
 	}
-	for _, raw := range strings.Split(string(body), "\n") {
-		line := strings.TrimRight(raw, "\r")
-		if line == "" {
-			flush()
-			continue
-		}
-		if strings.HasPrefix(line, "data:") {
-			cur = append(cur, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-		}
-	}
-	flush()
 	return out
 }

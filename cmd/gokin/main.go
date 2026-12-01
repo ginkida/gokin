@@ -6,18 +6,25 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
+	"gokin/internal/agent"
 	"gokin/internal/app"
 	"gokin/internal/chat"
+	"gokin/internal/claudesources"
 	"gokin/internal/config"
 	appcontext "gokin/internal/context"
+	"gokin/internal/gitexec"
+	"gokin/internal/goals"
 	"gokin/internal/hooks"
 	"gokin/internal/lifecycle"
 	"gokin/internal/logging"
@@ -37,54 +44,69 @@ var (
 	// via `-X main.version=$(git describe --tags)` — see .github/workflows/release.yml.
 	// Bump this when merging a sprint worth of changes so `go build` without
 	// ldflags still shows something sensible in /version.
-	version              = "0.103.1"
-	cfgFile              string
-	model                string
-	reasoningEffort      string
-	provider             string
-	baseURL              string
-	runSetup             bool
-	continueLast         bool
-	resumeSession        string
-	resetSessionPolicy   bool
-	sessionID            string
-	forkSession          bool
-	backgroundMode       bool
-	noSessionPersistence bool
-	headless             bool
-	deferredSchemas      bool
-	printMode            bool
-	prompt               string
-	outputFormat         string
-	inputFormat          string
-	headlessTurns        int
-	headlessLimit        time.Duration
-	headlessBudget       float64
-	permissionMode       string
-	skipPermissions      bool
-	allowNetwork         bool
-	requireSandbox       bool
-	noSandbox            bool
-	toolCeiling          []string
-	allowedTools         []string
-	deniedTools          []string
-	allowedToolsCompat   []string
-	deniedToolsCompat    []string
-	addDirs              []string
-	pluginDirs           []string
-	systemPrompt         string
-	systemPromptFile     string
-	appendSystemPrompt   string
-	appendSystemFile     string
-	jsonSchema           string
-	bare                 bool
-	noPlugins            bool
-	strictPermissions    bool
-	brief                bool
-	noSelfReview         bool
-	debugCategories      string
-	debugFile            string
-	rootInvocationArgs   []string
+	version                = "0.104.0"
+	cfgFile                string
+	model                  string
+	reasoningEffort        string
+	sdkThinkingMode        string
+	sdkThinkingTokens      int32
+	sdkThinkingDisplay     string
+	provider               string
+	baseURL                string
+	runSetup               bool
+	continueLast           bool
+	resumeSession          string
+	resetSessionPolicy     bool
+	sessionID              string
+	forkSession            bool
+	backgroundMode         bool
+	launchWorktreeName     string
+	noSessionPersistence   bool
+	headless               bool
+	deferredSchemas        bool
+	printMode              bool
+	verbose                bool
+	includePartialMessages bool
+	permissionPromptTool   string
+	awaitSDKInitialize     bool
+	sdkInitializeFieldList string
+	sdkMCPConfigSources    []string
+	prompt                 string
+	outputFormat           string
+	inputFormat            string
+	headlessTurns          int
+	headlessLimit          time.Duration
+	headlessBudget         float64
+	permissionMode         string
+	skipPermissions        bool
+	allowSDKBypass         bool
+	allowNetwork           bool
+	requireSandbox         bool
+	noSandbox              bool
+	toolCeiling            []string
+	allowedTools           []string
+	deniedTools            []string
+	allowedToolsCompat     []string
+	deniedToolsCompat      []string
+	addDirs                []string
+	pluginDirs             []string
+	claudeAgentSource      string
+	claudeMainAgent        string
+	claudeSettingSources   string
+	claudeFlagSettings     string
+	systemPrompt           string
+	systemPromptFile       string
+	appendSystemPrompt     string
+	appendSystemFile       string
+	jsonSchema             string
+	bare                   bool
+	noPlugins              bool
+	strictPermissions      bool
+	brief                  bool
+	noSelfReview           bool
+	debugCategories        string
+	debugFile              string
+	rootInvocationArgs     []string
 )
 
 const maxHeadlessStdinBytes = 16 << 20
@@ -125,14 +147,23 @@ func newRootCommand() *cobra.Command {
 	}
 
 	// Global flags
+	rootCmd.PersistentFlags().StringVar(&permissionPromptTool, "permission-prompt-tool", "", "SDK permission transport (stdio only)")
+	rootCmd.PersistentFlags().BoolVar(&includePartialMessages, "include-partial-messages", false, "include model stream events in SDK stream-json output")
+	rootCmd.PersistentFlags().BoolVar(&verbose, "verbose", false, "emit Claude Agent SDK text envelopes with stream-json output")
+	rootCmd.PersistentFlags().BoolVar(&awaitSDKInitialize, "await-initialize", false, "require an initial SDK control request on stdin")
+	rootCmd.PersistentFlags().StringVar(&sdkInitializeFieldList, "initialize-fields", "", "read settings and/or disallowedTools from the first SDK initialize request")
+	rootCmd.PersistentFlags().StringArrayVar(&sdkMCPConfigSources, "mcp-config", nil, "load SDK MCP servers from a JSON document or file")
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default is $HOME/.config/gokin/config.yaml)")
 	rootCmd.PersistentFlags().StringVar(&model, "model", "", "model to use (default depends on provider)")
 	rootCmd.PersistentFlags().StringVar(&reasoningEffort, "effort", "", "GLM-5.3 reasoning effort for this run: auto, low, high, or max")
+	rootCmd.PersistentFlags().StringVar(&sdkThinkingMode, "thinking", "", "SDK launch thinking mode: adaptive or disabled")
+	rootCmd.PersistentFlags().Int32Var(&sdkThinkingTokens, "max-thinking-tokens", 0, "SDK launch thinking budget")
+	rootCmd.PersistentFlags().StringVar(&sdkThinkingDisplay, "thinking-display", "", "SDK thinking display mode (omitted)")
 	rootCmd.PersistentFlags().StringVar(&provider, "provider", "", "provider to use for this run (glm, deepseek, ollama)")
 	rootCmd.PersistentFlags().StringVar(&baseURL, "base-url", "", "custom provider API base URL for this run (in-memory only)")
 	rootCmd.PersistentFlags().BoolVar(&runSetup, "setup", false, "run the setup wizard")
 	rootCmd.PersistentFlags().BoolVarP(&continueLast, "continue", "c", false, "continue the most recent session in this workspace")
-	rootCmd.PersistentFlags().StringVarP(&resumeSession, "resume", "r", "", "resume an exact session ID or saved name")
+	rootCmd.PersistentFlags().StringVarP(&resumeSession, "resume", "r", "", "resume an exact session ID or saved title in the current workspace")
 	rootCmd.PersistentFlags().StringVar(&sessionID, "session-id", "", "use a specific UUID for a new session")
 	rootCmd.PersistentFlags().BoolVar(&forkSession, "fork-session", false, "resume into a new session ID instead of modifying the source")
 	rootCmd.PersistentFlags().BoolVar(&backgroundMode, "background", false, "start as a detached session and return immediately")
@@ -150,6 +181,7 @@ func newRootCommand() *cobra.Command {
 	rootCmd.PersistentFlags().StringVar(&permissionMode, "permission-mode", "", "permission mode for this run: default, acceptEdits, dontAsk, bypassPermissions, or plan")
 	rootCmd.PersistentFlags().BoolVar(&resetSessionPolicy, "reset-session-policy", false, "discard saved session limits and use only this invocation's policy flags")
 	rootCmd.PersistentFlags().BoolVar(&skipPermissions, "dangerously-skip-permissions", false, "bypass permission prompts for this run (sandbox, path boundaries, and hard safety checks remain active)")
+	rootCmd.PersistentFlags().BoolVar(&allowSDKBypass, "allow-dangerously-skip-permissions", false, "allow a local SDK host to request bypassPermissions during this run")
 	rootCmd.PersistentFlags().BoolVar(&allowNetwork, "allow-network", false, "allow host network access for sandboxed commands in this run")
 	rootCmd.PersistentFlags().BoolVar(&requireSandbox, "require-sandbox", false, "refuse command execution if OS sandbox enforcement is unavailable")
 	rootCmd.PersistentFlags().BoolVar(&noSandbox, "no-sandbox", false, "explicitly disable command isolation for this run")
@@ -158,6 +190,10 @@ func newRootCommand() *cobra.Command {
 	rootCmd.PersistentFlags().StringSliceVar(&toolCeiling, "tools", nil, "restrict tools to exact names or presets: @read (local inspection + todo), @test (@read + bash/run_tests/verify_code), @edit (@test + edit/write/mkdir); comma-separated; empty means no tools")
 	rootCmd.PersistentFlags().StringSliceVar(&deniedTools, "disallowed-tools", nil, "deny matching tools/calls; bare names are also hidden from the model")
 	rootCmd.PersistentFlags().StringSliceVar(&deniedToolsCompat, "disallowedTools", nil, "deny matching tools/calls; bare names are also hidden from the model (Claude-compatible)")
+	rootCmd.PersistentFlags().StringVar(&claudeMainAgent, "agent", "", "select a named agent for the main session")
+	rootCmd.PersistentFlags().StringVar(&claudeAgentSource, "agents", "", "define subagents for this session as JSON (headless also accepts a JSON file)")
+	rootCmd.PersistentFlags().StringVar(&claudeSettingSources, "setting-sources", "", "load selected Claude filesystem sources: user,project,local (default all; empty selects none)")
+	rootCmd.PersistentFlags().StringVar(&claudeFlagSettings, "settings", "", "launch settings as inline JSON or a JSON file")
 	rootCmd.PersistentFlags().StringArrayVar(&pluginDirs, "plugin-dir", nil, "load skills, agents, hooks, MCP, and LSP servers from a Claude plugin directory (repeatable; session only)")
 	rootCmd.PersistentFlags().StringArrayVar(&addDirs, "add-dir", nil, "grant access to a directory outside the workspace (repeatable; in-memory for this run)")
 	rootCmd.PersistentFlags().StringVar(&systemPrompt, "system-prompt", "", "replace the generated system prompt for this run")
@@ -172,6 +208,7 @@ func newRootCommand() *cobra.Command {
 	rootCmd.PersistentFlags().BoolVar(&noSelfReview, "no-self-review", false, "disable optional headless completion review and verification nudges; keep the hard done-gate (GOKIN_NO_SELF_REVIEW=1)")
 	rootCmd.PersistentFlags().StringVar(&debugCategories, "debug", "", "enable file debug logging with optional categories, for example api,mcp")
 	rootCmd.PersistentFlags().Lookup("debug").NoOptDefVal = "*"
+	rootCmd.Flags().StringVarP(&launchWorktreeName, "worktree", "w", "", "start in a Git worktree with an optional name")
 	rootCmd.PersistentFlags().StringVar(&debugFile, "debug-file", "", "write debug logs to this file (implicitly enables --debug)")
 
 	// Version command
@@ -187,6 +224,8 @@ func newRootCommand() *cobra.Command {
 	rootCmd.AddCommand(newUpdateCmd())
 	rootCmd.AddCommand(newEvalCmd())
 	rootCmd.AddCommand(newDoctorCmd())
+	rootCmd.AddCommand(newMCPCmd())
+	rootCmd.AddCommand(newSessionsCmd())
 	rootCmd.AddCommand(plugins.NewCommand(func() (plugins.Options, error) {
 		if bare {
 			return plugins.Options{}, fmt.Errorf("plugin management is unavailable in bare mode")
@@ -210,6 +249,7 @@ func newRootCommand() *cobra.Command {
 	rootCmd.AddCommand(newBackgroundLogsCmd())
 	rootCmd.AddCommand(newBackgroundResultCmd())
 	rootCmd.AddCommand(newBackgroundStopCmd())
+	rootCmd.AddCommand(newBackgroundRemoveCmd())
 	rootCmd.AddCommand(newBackgroundRespawnCmd())
 	rootCmd.AddCommand(newBackgroundSendCmd())
 	rootCmd.AddCommand(newBackgroundAttachCmd())
@@ -219,7 +259,7 @@ func newRootCommand() *cobra.Command {
 
 func main() {
 	rootCmd := newRootCommand()
-	rootInvocationArgs = normalizeOptionalDebugArgs(os.Args[1:])
+	rootInvocationArgs = normalizeWorktreeArgs(normalizeOptionalDebugArgs(os.Args[1:]))
 	rootCmd.SetArgs(rootInvocationArgs)
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(commandExitCode(err))
@@ -248,7 +288,10 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 		return launchBackgroundSession(cmd, args)
 	}
 
-	effectiveHeadless := headless || printMode
+	effectiveHeadless := headless || printMode || (verbose && inputFormat == "stream-json" && outputFormat == "stream-json")
+	if permissionPromptTool != "" && (permissionPromptTool != "stdio" || !verbose || inputFormat != "stream-json" || outputFormat != "stream-json") {
+		return fmt.Errorf("--permission-prompt-tool supports only stdio with --verbose and stream-json input/output")
+	}
 	trace.Phase("cli_validation")
 	if !effectiveHeadless && (brief || strictPermissions || noSelfReview) {
 		return fmt.Errorf("--brief, --strict-permissions and --no-self-review require --headless or --print")
@@ -263,15 +306,26 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 	// begins (CLI validation, config/auth, app init, and exact resume).
 	jsonEnvelopeWritten := false
 	failureKind := "cli"
+	startupRequestID := ""
 	failureSessionID := strings.TrimSpace(resumeSession)
 	if strings.TrimSpace(sessionID) != "" {
 		failureSessionID = strings.TrimSpace(sessionID)
 	}
+	sdkRuntime := false
 	defer func() {
 		if runErr == nil || !effectiveHeadless || !isStructuredHeadlessOutput(headlessFormat) || jsonEnvelopeWritten {
 			return
 		}
-		if encodeErr := writeHeadlessFailure(os.Stdout, failureSessionID, failureKind, runErr, trace.Snapshot()); encodeErr != nil {
+		var out io.Writer = os.Stdout
+		if sdkRuntime {
+			out = &claudeStreamWriter{out: os.Stdout}
+		}
+		if startupRequestID != "" {
+			if encodeErr := writeHeadlessControl(os.Stdout, startupRequestID, nil, runErr); encodeErr != nil {
+				runErr = errors.Join(runErr, encodeErr)
+			}
+		}
+		if encodeErr := writeHeadlessFailure(out, failureSessionID, failureKind, runErr, trace.Snapshot()); encodeErr != nil {
 			runErr = errors.Join(runErr, encodeErr)
 		}
 	}()
@@ -281,11 +335,31 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 	if err != nil {
 		return err
 	}
-	if err := validateHeadlessExecutionLimits(effectiveHeadless, headlessTurns, headlessLimit, headlessBudget); err != nil {
+	sdkRuntime = verbose && headlessInputFormat == headlessInputStreamJSON && headlessFormat == app.HeadlessOutputStreamJSON
+	if headlessInputFormat == headlessInputStreamJSON {
+		if strings.TrimSpace(prompt) != "" || strings.TrimSpace(strings.Join(args, " ")) != "" {
+			return fmt.Errorf("--input-format stream-json reads prompts from stdin; do not also pass --prompt or positional input")
+		}
+		if stdinIsTerminal(cmd) {
+			return fmt.Errorf("--input-format stream-json requires redirected stdin")
+		}
+	}
+	initialThinking, err := resolveSDKLaunchThinking(cmd, sdkRuntime)
+	if err != nil {
 		return err
 	}
-	resolvedPermissionMode, err := resolveCLIPermissionMode(permissionMode, skipPermissions)
-	if err != nil {
+	var launch *sdkMCPLaunchOptions
+	if awaitSDKInitialize || len(sdkMCPConfigSources) > 0 {
+		if !verbose || headlessInputFormat != headlessInputStreamJSON || headlessFormat != app.HeadlessOutputStreamJSON {
+			return fmt.Errorf("--await-initialize and --mcp-config require SDK stream-json input and output")
+		}
+		servers, err := sdkMCPLaunchConfig(sdkMCPConfigSources)
+		if err != nil {
+			return err
+		}
+		launch = &sdkMCPLaunchOptions{awaitInitialize: awaitSDKInitialize, servers: servers}
+	}
+	if err := validateHeadlessExecutionLimits(effectiveHeadless, headlessTurns, headlessLimit, headlessBudget); err != nil {
 		return err
 	}
 	flagChanged := func(name string, nonEmptyFallback bool) bool {
@@ -293,6 +367,103 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 			return nonEmptyFallback
 		}
 		return cmd.Flags().Changed(name)
+	}
+	var flagSettings claudesources.FlagSettings
+	settingsFlag := flagChanged("settings", claudeFlagSettings != "")
+	var initializeDenies []string
+	if flagChanged("initialize-fields", sdkInitializeFieldList != "") {
+		failureKind = "sdk_initialize"
+		if !sdkRuntime || !awaitSDKInitialize {
+			return fmt.Errorf("--initialize-fields requires --await-initialize and SDK stream-json input and output")
+		}
+		fields, err := parseSDKInitializeFields(sdkInitializeFieldList)
+		if err != nil {
+			return err
+		}
+		if fields.settings && settingsFlag {
+			return fmt.Errorf("cannot pass --settings when initialize supplies settings")
+		}
+		if fields.disallowedTools && flagChanged("disallowedTools", len(deniedToolsCompat) > 0) {
+			return fmt.Errorf("cannot pass --disallowedTools when initialize supplies disallowedTools")
+		}
+		boot, err := readSDKInitializeBootstrap(cmd.InOrStdin(), fields)
+		startupRequestID = boot.requestID
+		if err != nil {
+			return err
+		}
+		launch.bootstrap = boot
+		flagSettings, initializeDenies = boot.settings, boot.disallowedTools
+		failureKind = "validation"
+	}
+	if settingsFlag {
+		var err error
+		flagSettings, err = claudesources.LoadFlagSettings(claudeFlagSettings)
+		if err != nil {
+			return err
+		}
+	}
+	flagHooks, err := hooks.PrepareClaudeFlagHooks(flagSettings.Hooks)
+	if err != nil {
+		return err
+	}
+	modeSelection := permissionMode
+	useSettingsMode := !flagChanged("permission-mode", permissionMode != "") && !skipPermissions
+	if useSettingsMode {
+		modeSelection = flagSettings.Permissions.DefaultMode
+	}
+	resolvedPermissionMode, err := resolveCLIPermissionMode(modeSelection, skipPermissions)
+	if err != nil {
+		return err
+	}
+	if useSettingsMode && resolvedPermissionMode == cliPermissionBypass && !allowSDKBypass {
+		return fmt.Errorf("settings permissions.defaultMode bypassPermissions requires explicit bypass authority")
+	}
+	explicitModel := flagChanged("model", model != "")
+	explicitEffort := flagChanged("effort", reasoningEffort != "")
+	settingSources, err := launchClaudeSettingSources(cmd)
+	if err != nil {
+		return err
+	}
+	applyLaunchConfig := func(cfg *config.Config) (string, error) {
+		nativeModel, nativeProvider := cfg.Model.Name, launchModelProvider(cfg)
+		if err := applyRunConfigOverrides(cfg, version, provider, model, baseURL, noSessionPersistence); err != nil {
+			return "", err
+		}
+		if flagSettings.SandboxEnabled {
+			if err := applyBashIsolationOverrides(cfg, false, true, noSandbox); err != nil {
+				return "", err
+			}
+		}
+		active := launchModelProvider(cfg)
+		if selectedProvider := config.GetProvider(active); selectedProvider != nil &&
+			(provider != "" || active != nativeProvider) {
+			nativeModel = selectedProvider.DefaultModel
+		}
+		if !explicitModel && flagSettings.Model != nil {
+			selected, err := claudesources.ResolveFlagModel(active, cfg.Model.Name, *flagSettings.Model)
+			if err != nil {
+				return "", fmt.Errorf("settings model: %w", err)
+			}
+			cfg.Model.Name, cfg.Model.Preset = selected, ""
+		}
+		effort := reasoningEffort
+		if !explicitEffort && flagSettings.EffortLevel != nil {
+			effort = *flagSettings.EffortLevel
+		} else if !explicitEffort && !bare && !cfg.Bare && settingSources.Includes(claudesources.User) &&
+			active == "glm" && config.GLMAlwaysOnReasoning(cfg.Model.Name) {
+			if dir, err := hooks.ClaudeUserSettingsDir(); err == nil {
+				effort = claudesources.ReadUserModelEffort(dir, cfg.Model.Name)
+			}
+		}
+		return nativeModel, applyRuntimeEffortOverride(cfg, effort)
+	}
+	mainAgent := strings.TrimSpace(claudeMainAgent)
+	if flagChanged("agent", claudeMainAgent != "") && mainAgent == "" {
+		return fmt.Errorf("--agent requires a name")
+	}
+	sessionAgents, err := resolveClaudeSessionAgents(claudeAgentSource, flagChanged("agents", claudeAgentSource != ""), effectiveHeadless)
+	if err != nil {
+		return err
 	}
 	resolvedDebug, err := resolveCLIDebug(cliDebugFlags{
 		debug:        debugCategories,
@@ -325,17 +496,27 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 	if err != nil {
 		return err
 	}
+	cliAllows := append(append([]string(nil), allowedTools...), allowedToolsCompat...)
+	cliDenies := append(append(append([]string(nil), deniedTools...), deniedToolsCompat...), initializeDenies...)
 	resolvedAllowedToolRules, err := resolveCLIAllowedToolRules(append(
-		append([]string(nil), allowedTools...),
-		allowedToolsCompat...,
+		append([]string(nil), cliAllows...),
+		flagSettings.Permissions.Allow...,
 	))
 	if err != nil {
 		return err
 	}
 	resolvedDeniedToolRules, err := resolveCLIDeniedToolRules(append(
-		append([]string(nil), deniedTools...),
-		deniedToolsCompat...,
+		append([]string(nil), cliDenies...),
+		flagSettings.Permissions.Deny...,
 	))
+	if err != nil {
+		return err
+	}
+	launchRules := permission.RunToolRules{
+		Allow: resolvedAllowedToolRules,
+		Ask:   flagSettings.Permissions.Ask,
+	}
+	launchRules, err = permission.CanonicalizeRunToolRules(launchRules)
 	if err != nil {
 		return err
 	}
@@ -349,7 +530,9 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 	hasRunPolicyFlags := flagChanged("tools", toolCeiling != nil) ||
 		flagChanged("disallowed-tools", len(deniedTools) > 0) ||
 		flagChanged("disallowedTools", len(deniedToolsCompat) > 0) ||
-		flagChanged("permission-mode", permissionMode != "") || skipPermissions
+		len(initializeDenies) > 0 ||
+		flagChanged("permission-mode", permissionMode != "") || skipPermissions ||
+		flagSettings.Permissions.DefaultMode != "" || len(flagSettings.Permissions.Deny) > 0
 	resumeID, err := validateResumeSelection(continueLast, resumeSession)
 	if err != nil {
 		if continueLast && resumeSession != "" {
@@ -411,13 +594,6 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 			if inputErr != nil {
 				return inputErr
 			}
-		} else {
-			if strings.TrimSpace(prompt) != "" || strings.TrimSpace(strings.Join(args, " ")) != "" {
-				return fmt.Errorf("--input-format stream-json reads prompts from stdin; do not also pass --prompt or positional input")
-			}
-			if stdinIsTerminal(cmd) {
-				return fmt.Errorf("--input-format stream-json requires redirected stdin")
-			}
 		}
 	} else {
 		resolvedPrompt, err = resolveInteractivePrompt(prompt, args)
@@ -461,11 +637,8 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
 
-	if err := applyRunConfigOverrides(
-		cfg, version, provider, model, baseURL, noSessionPersistence); err != nil {
-		return err
-	}
-	if err := applyRuntimeEffortOverride(cfg, reasoningEffort); err != nil {
+	defaultModel, err := applyLaunchConfig(cfg)
+	if err != nil {
 		return err
 	}
 	applyBareRunConfig(cfg, bare)
@@ -492,11 +665,8 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 			if err != nil {
 				return fmt.Errorf("failed to load config: %w", err)
 			}
-			if err := applyRunConfigOverrides(
-				cfg, version, provider, model, baseURL, noSessionPersistence); err != nil {
-				return err
-			}
-			if err := applyRuntimeEffortOverride(cfg, reasoningEffort); err != nil {
+			defaultModel, err = applyLaunchConfig(cfg)
+			if err != nil {
 				return err
 			}
 			applyBareRunConfig(cfg, bare)
@@ -520,6 +690,48 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 	if err != nil {
 		return fmt.Errorf("failed to get working directory: %w", err)
 	}
+	launchDir := workDir
+	var launchHookBinding *chat.HookWorktreeBinding
+	var launchWorktreeOwner gitexec.CreatedWorktree
+	if backgroundWorker != nil {
+		workDir, err = backgroundWorker.resolveWorkDir(cmd.Context(), launchDir)
+		if err != nil {
+			return err
+		}
+		if resumeID == "" && !continueLast {
+			launchHookBinding = backgroundWorker.hookWorktree
+		}
+	} else if flagChanged("worktree", false) {
+		preserveExisting := cfg.Tools.Bash.Sandbox || cfg.Tools.Bash.RequireSandbox || resumeID != "" || continueLast
+		hookSessionID := requestedSessionID
+		if resumeID != "" {
+			hookSessionID = resumeID
+		}
+		if hookSessionID == "" {
+			hookSessionID = uuid.NewString()
+		}
+		hookCtx := hooks.ContextWithRuntimeInfo(cmd.Context(), hooks.RuntimeInfo{
+			SessionID: hookSessionID, ProjectDir: launchDir, PermissionMode: string(resolvedPermissionMode),
+		})
+		var hookCreated bool
+		var owner *gitexec.CreatedWorktree
+		if !effectiveHeadless && resumeID == "" && !continueLast {
+			owner = &launchWorktreeOwner
+		}
+		workDir, hookCreated, err = launchWorktreeWithHooksAndOwnership(hookCtx, launchDir, launchWorktreeName, settingSources, flagSettings, flagHooks, cfg, preserveExisting, false, owner)
+		if err != nil {
+			return err
+		}
+		if hookCreated && resumeID == "" && !continueLast {
+			requestedSessionID = hookSessionID
+			if cfg.Session.Enabled || !effectiveHeadless {
+				launchHookBinding, err = chat.NewHookWorktreeBinding(launchDir, workDir)
+				if err != nil {
+					return fmt.Errorf("bind hook-created worktree: %w", err)
+				}
+			}
+		}
+	}
 	requestedPermissionMode := resolvedPermissionMode
 	if requestedPermissionMode == cliPermissionInherit {
 		requestedPermissionMode = configuredPermissionMode(cfg)
@@ -529,16 +741,24 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 		PermissionMode: string(requestedPermissionMode),
 	}
 	failureKind = "resume_failed"
-	policySession, err := loadRunPolicySession(resumeID, continueLast, workDir)
+	workDir, policySession, err := loadLaunchWorkspacePolicy(cmd.Context(), workDir, resumeID, continueLast,
+		backgroundWorker == nil && !flagChanged("worktree", false),
+		!flagChanged("worktree", false) && (backgroundWorker == nil || backgroundWorker.launchDir == ""),
+		!flagChanged("worktree", false) && (backgroundWorker == nil || backgroundWorker.launchDir == ""))
 	if err != nil {
 		failureKind = sessionPreparationErrorKind(err, true)
 		return err
+	}
+	if backgroundWorker == nil && !flagChanged("worktree", false) {
+		if err := preserveForegroundWorktree(workDir); err != nil {
+			return err
+		}
 	}
 	var storedPolicy *chat.SessionRunPolicy
 	preparedResumeID, preparedContinue := resumeID, continueLast
 	if policySession != nil {
 		storedPolicy = policySession.RunPolicy
-		// Pin --continue's selected identity through app construction.
+		// Pin the selected identity through app construction and writer ownership.
 		preparedResumeID, preparedContinue = policySession.ID, false
 		failureSessionID = policySession.ID
 	}
@@ -548,8 +768,24 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 		return err
 	}
 	if resolvedPermissionMode != cliPermissionInherit || storedPolicy != nil && !resetSessionPolicy {
-		if err := applyCLIPermissionMode(cfg, cliPermissionMode(startupPolicy.PermissionMode)); err != nil {
+		bootMode := cliPermissionMode(startupPolicy.PermissionMode)
+		if sdkRuntime && bootMode == cliPermissionAcceptEdits {
+			// SDK mode grants are overlays so switching back removes them.
+			bootMode = cliPermissionDefault
+		}
+		if err := applyCLIPermissionMode(cfg, bootMode); err != nil {
 			return err
+		}
+	}
+	if sdkRuntime {
+		// The SDK manager applies bypass as a permission overlay. Keep native
+		// execution checks enabled even when the launch disabled the sandbox.
+		cfg.Permission.Enabled = true
+		cfg.Plan.RequireApproval = true
+		if sdkThinkingMode == "adaptive" {
+			cfg.Model.ThinkingMode = config.ThinkingModeAuto
+			cfg.Model.ThinkingBudget = 0
+			cfg.Model.EnableThinking = false
 		}
 	}
 	resolvedPermissionMode = cliPermissionMode(startupPolicy.PermissionMode)
@@ -560,19 +796,89 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 	// AllowedDirs to every path-scoping tool and seeds the agent runner at boot.
 	// A refused --add-dir is a bad argument, not a resume problem.
 	failureKind = "validation"
-	if err := applyAddDirFlags(cfg, addDirs); err != nil {
+	additionalAgentDirs, err := applyAddDirFlags(cfg, addDirs)
+	if err != nil {
 		return err
+	}
+	var foregroundCheckout foregroundWorktree
+	var foregroundHookCheckout foregroundHookWorktree
+	var worktreeRuntimeKey string
+	if backgroundWorker == nil {
+		hookBinding := launchHookBinding
+		if hookBinding == nil && policySession != nil && policySession.WorkDir == workDir {
+			hookBinding = policySession.HookWorktree
+		}
+		if hookBinding != nil {
+			foregroundHookCheckout, err = openForegroundHookWorktree(cmd.Context(), workDir, hookBinding)
+		} else {
+			foregroundCheckout, err = openForegroundWorktree(workDir)
+			// A launch from an existing checkout can run without a lease when
+			// the lease file cannot be opened for writing. The empty binding
+			// keeps it ineligible for exit cleanup.
+			var openErr *os.PathError
+			if !flagChanged("worktree", false) && errors.As(err, &openErr) && openErr.Op == "open" &&
+				(errors.Is(openErr, os.ErrPermission) || errors.Is(openErr, syscall.EROFS)) {
+				err = nil
+			}
+		}
+		if err != nil {
+			return err
+		}
+		defer foregroundCheckout.release()
+		defer foregroundHookCheckout.release()
+		if hookBinding != nil {
+			worktreeRuntimeKey = hookBinding.LaunchIdentity + "\x00" + hookBinding.CheckoutIdentity
+		} else if checkout := foregroundCheckout.checkout; checkout.Path != "" {
+			rootID, rootErr := chat.WorktreeDirectoryIdentity(checkout.Path)
+			adminID, adminErr := chat.WorktreeDirectoryIdentity(checkout.AdminDir)
+			if rootErr == nil && adminErr == nil {
+				worktreeRuntimeKey = checkout.Path + "\x00" + rootID + "\x00" + adminID
+			}
+		}
+	}
+	if workDir != launchDir {
+		if err := os.Chdir(workDir); err != nil {
+			return fmt.Errorf("enter worktree: %w", err)
+		}
+		defer func() {
+			if err := os.Chdir(launchDir); err != nil {
+				runErr = errors.Join(runErr, fmt.Errorf("restore launch directory: %w", err))
+			}
+		}()
 	}
 
 	// Create the application
 	startupToolDenies := optionalRuntimeDeniesForCLIRules(startupPolicy.DeniedRules)
 	application, err := app.NewWithOptions(cfg, workDir, app.BuildOptions{
-		Lifecycle:                    trace,
-		NonInteractive:               effectiveHeadless,
-		SyncDeclaredPlugins:          true,
-		Bare:                         bare,
-		NoPlugins:                    noPlugins,
-		PluginDirs:                   pluginDirs,
+		Lifecycle:                 trace,
+		NonInteractive:            effectiveHeadless,
+		SyncDeclaredPlugins:       true,
+		Bare:                      bare,
+		NoPlugins:                 noPlugins,
+		PluginDirs:                pluginDirs,
+		AdditionalAgentDirs:       additionalAgentDirs,
+		ClaudeSessionAgents:       sessionAgents,
+		ClaudeSettingSources:      settingSources,
+		ClaudeFlagHooks:           flagHooks,
+		ClaudeWorktreeBaseRef:     flagSettings.WorktreeBaseRef,
+		ClaudeWorktreeSettingsDir: launchDir,
+		WorktreeRuntimeKey:        worktreeRuntimeKey,
+		IdentifyActiveWorktree:    identifyActiveWorktree,
+		ValidateActiveWorktree:    validateActiveWorktree,
+		BindActiveWorktreeOwner:   bindSessionWorktreeOwner,
+		ResumeActiveWorktree:      policySession != nil && policySession.ActiveWorktree != nil,
+		CreateSessionWorktree: func(ctx context.Context, cwd, name string) (string, gitexec.CreatedWorktree, error) {
+			review, err := parseWorktreeReview(name)
+			if err != nil {
+				return "", gitexec.CreatedWorktree{}, err
+			}
+			if review.number != "" {
+				return "", gitexec.CreatedWorktree{}, fmt.Errorf("EnterWorktree expects a local name")
+			}
+			var created gitexec.CreatedWorktree
+			path, _, err := launchWorktreeWithHooksAndOwnership(ctx, cwd, name, settingSources, flagSettings, flagHooks, cfg, true, false, &created)
+			return path, created, err
+		},
 		StartupToolCapabilityAllowed: startupPolicy.ToolCeiling,
 		StartupToolCapabilityDenied:  startupToolDenies,
 	})
@@ -592,8 +898,8 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 		return err
 	}
 	failureKind = "tool_policy"
-	if err := application.ConfigureRunPermissionRules(
-		resolvedAllowedToolRules, startupPolicy.DeniedRules); err != nil {
+	launchRules.Deny = startupPolicy.DeniedRules
+	if err := application.ConfigureRunPermissionRules(launchRules); err != nil {
 		return err
 	}
 	capabilityDenies, err := capabilityDeniesForCLIRules(
@@ -608,11 +914,62 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 	if err := application.ConfigureToolCapability(startupPolicy.ToolCeiling, capabilityDenies); err != nil {
 		return err
 	}
+	if !bare && !cfg.Bare {
+		sweepCtx, stopSweep := context.WithTimeout(cmd.Context(), 3*time.Second)
+		sweepDone := make(chan struct{})
+		defer func() { <-sweepDone }()
+		go func() {
+			defer close(sweepDone)
+			defer stopSweep()
+			userDir, err := hooks.ClaudeUserSettingsDir()
+			if err != nil {
+				return
+			}
+			days, err := hooks.ClaudeWorktreeRetentionDays(launchDir, userDir, hooks.ClaudeManagedSettingsDir(),
+				settingSources, flagSettings.CleanupPeriodDays)
+			// Nothing on disk can be older than a cutoff before year 1.
+			if err == nil && days <= 365*(time.Now().Year()-1) {
+				cutoff := time.Now().AddDate(0, 0, -days)
+				agent.SweepSubagentWorktrees(sweepCtx, workDir, cutoff)
+				sweepBackgroundWorktrees(sweepCtx, workDir, cutoff)
+			}
+		}()
+	}
 
 	failureKind = "resume_failed"
 	trace.Phase("session_prepare")
+	restoreSession := application.ResumeSession
+	removedWorktree := policySession != nil && filepath.Clean(policySession.WorkDir) != filepath.Clean(workDir)
+	if removedWorktree {
+		restoreSession = func(id string) error {
+			return application.ResumeRemovedWorktreeSession(id, func(saved *chat.SessionState) bool {
+				if policySession.HookWorktree != nil {
+					return saved.WorkDir == policySession.WorkDir && saved.HookWorktree != nil &&
+						*saved.HookWorktree == *policySession.HookWorktree && saved.HookWorktree.MatchesLaunch(workDir) &&
+						missingHookCheckout(saved.WorkDir)
+				}
+				return saved.WorkDir == policySession.WorkDir && saved.WorktreeRepositoryID == policySession.WorktreeRepositoryID &&
+					removedSessionWorktree(cmd.Context(), workDir, saved)
+			})
+		}
+	} else if policySession != nil && policySession.HookWorktree != nil && workDir != launchDir &&
+		backgroundWorker == nil && !flagChanged("worktree", false) {
+		restoreSession = func(id string) error {
+			state, err := loadSavedHookWorktree(launchDir, id)
+			if err != nil {
+				return err
+			}
+			if state.WorkDir != workDir || *state.HookWorktree != *policySession.HookWorktree {
+				return fmt.Errorf("session worktree binding changed during startup")
+			}
+			if err := verifySavedHookCheckout(cmd.Context(), launchDir, workDir); err != nil {
+				return err
+			}
+			return application.ResumeSession(id)
+		}
+	}
 	sessionLease, selectedSessionID, err := prepareSessionForRun(
-		application, cfg.Session.Enabled, preparedResumeID, preparedContinue, requestedSessionID, forkSession)
+		application, cfg.Session.Enabled, preparedResumeID, preparedContinue, requestedSessionID, forkSession, restoreSession)
 	if selectedSessionID != "" {
 		failureSessionID = selectedSessionID
 	}
@@ -625,6 +982,17 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 	if err != nil {
 		failureKind = sessionPreparationErrorKind(err, resumeID != "" || continueLast)
 		return err
+	}
+	if removedWorktree {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Notice: the worktree %s for this session no longer exists. Resuming in %s.\n", policySession.WorkDir, workDir)
+	}
+	if cfg.Session.Enabled {
+		switch {
+		case launchHookBinding != nil:
+			application.GetSession().BindWorkspace(workDir, "", launchHookBinding)
+		case policySession == nil || policySession.HookWorktree == nil || removedWorktree:
+			application.GetSession().BindWorkspace(workDir, sessionWorktreeRepositoryID(cmd.Context(), workDir), nil)
+		}
 	}
 	if backgroundWorker != nil {
 		trace.Phase("background_session_publish")
@@ -672,15 +1040,59 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 	if err := application.ConfigureToolCapability(effectivePolicy.ToolCeiling, capabilityDenies); err != nil {
 		return err
 	}
-	if err := application.ConfigureRunPermissionRules(resolvedAllowedToolRules, effectivePolicy.DeniedRules); err != nil {
+	launchRules.Deny = effectivePolicy.DeniedRules
+	if err := application.ConfigureRunPermissionRules(launchRules); err != nil {
 		return err
 	}
-	if storedPolicy != nil || hasRunPolicyFlags || resetSessionPolicy {
+	if missing, err := application.RestoreActiveWorktree(cmd.Context()); err != nil {
+		failureKind = "resume_failed"
+		return err
+	} else if missing != "" {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Notice: the active worktree %s no longer exists. Resuming in %s.\n", missing, workDir)
+	}
+	if sdkRuntime {
+		inherited := storedPolicy
+		if resetSessionPolicy {
+			inherited = nil
+		}
+		application.ConfigureSDKPermissionModes(effectivePolicy.PermissionMode,
+			sdkAllowedPermissionModes(inherited, allowSDKBypass || effectivePolicy.PermissionMode == "bypassPermissions"))
+		application.ConfigureSDKThinkingBudget(initialThinking)
+		application.ConfigureSDKLaunchSettings(defaultModel, flagSettings)
+		// Both lists were already validated by the permission parser above.
+		allow, _ := permission.SplitToolRuleList(strings.Join(cliAllows, " "))
+		deny, _ := permission.SplitToolRuleList(strings.Join(cliDenies, " "))
+		application.ConfigureSDKPermissionListing(allow, deny, additionalAgentDirs)
+	}
+	savedMainAgent := mainAgent == "" && effectivePolicy.MainAgent != ""
+	if savedMainAgent {
+		mainAgent = effectivePolicy.MainAgent
+	}
+	configuredMainAgent := false
+	if mainAgent == "" {
+		selection, err := application.GetHooksManager().ClaudeMainAgentSettingWithFlag(flagSettings.Agent)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: unable to load default main agent: %v\n", err)
+		} else if selection != "" {
+			mainAgent, configuredMainAgent = selection, true
+		}
+	}
+	if storedPolicy != nil || hasRunPolicyFlags || resetSessionPolicy || mainAgent != "" {
 		application.GetSession().SetRunPolicy(effectivePolicy)
 		if cfg.Session.Enabled {
 			if err := application.PersistRunPolicy(); err != nil {
 				return fmt.Errorf("persist session run policy: %w", err)
 			}
+		}
+	}
+	application.ConfigureMainAgentSelection(app.MainAgentOptions{
+		Name: mainAgent, ExplicitModel: explicitModel || flagSettings.Model != nil,
+		ExplicitEffort: explicitEffort || flagSettings.EffortLevel != nil,
+		Resumed:        preparedResumeID != "" || preparedContinue, FromSession: savedMainAgent, FromSettings: configuredMainAgent,
+	})
+	if !sdkRuntime {
+		if err := application.ActivateMainAgent(cmd.Context()); err != nil {
+			return err
 		}
 	}
 	if narrowed {
@@ -696,23 +1108,29 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 		failureKind = "execution"
 		jsonEnvelopeWritten = isStructuredHeadlessOutput(headlessFormat)
 		opts := app.HeadlessOptions{
-			Lifecycle:         trace,
-			OutputFormat:      headlessFormat,
-			Stdout:            os.Stdout,
-			Stderr:            os.Stderr,
-			JSONSchema:        resolvedJSONSchema,
-			MaxTurns:          headlessTurns,
-			Timeout:           headlessLimit,
-			MaxBudgetUSD:      headlessBudget,
-			StrictPermissions: strictPermissions,
-			PermissionMode:    string(resolvedPermissionMode),
-			Brief:             brief,
-			NoSelfReview:      noSelfReview,
+			SDKProtocol:            verbose && headlessFormat == app.HeadlessOutputStreamJSON,
+			IncludePartialMessages: includePartialMessages,
+			Lifecycle:              trace,
+			OutputFormat:           headlessFormat,
+			Stdout:                 os.Stdout,
+			Stderr:                 os.Stderr,
+			JSONSchema:             resolvedJSONSchema,
+			MaxTurns:               headlessTurns,
+			Timeout:                headlessLimit,
+			MaxBudgetUSD:           headlessBudget,
+			StrictPermissions:      strictPermissions,
+			PermissionMode:         string(resolvedPermissionMode),
+			Brief:                  brief,
+			NoSelfReview:           noSelfReview,
+		}
+		if verbose && headlessFormat == app.HeadlessOutputStreamJSON {
+			cwd, _ := os.Getwd()
+			opts.Stdout = &claudeStreamWriter{out: opts.Stdout, model: application.GetMainClient().GetModel(), cwd: cwd, permission: string(resolvedPermissionMode), tools: application.SDKToolNames()}
 		}
 		if headlessInputFormat == headlessInputStreamJSON {
 			failureKind = "input"
 			return runHeadlessInputStream(
-				cmd.Context(), application, cmd.InOrStdin(), opts, application.GetSession().GetID())
+				cmd.Context(), application, cmd.InOrStdin(), opts, application.GetSession().GetID(), launch)
 		}
 		failureKind = "execution"
 		if backgroundWorker != nil {
@@ -751,7 +1169,44 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 	}
 
 	fmt.Println("\nStarting Gokin...")
-	return application.RunWithInitialPrompt(resolvedPrompt)
+	if err := application.RunWithInitialPrompt(resolvedPrompt); err != nil {
+		return err
+	}
+	cleanupGit := launchWorktreeOwner.Owns(foregroundCheckout.checkout)
+	cleanupHook := launchHookBinding != nil && foregroundHookCheckout.binding == launchHookBinding
+	if application.InteractiveExitIdle() && cmd.Context().Err() == nil &&
+		(cleanupGit || cleanupHook) && stdinIsTerminal(cmd) && term.IsTerminal(int(os.Stderr.Fd())) {
+		if err := os.Chdir(launchDir); err != nil {
+			return fmt.Errorf("leave worktree: %w", err)
+		}
+		session := application.GetSession()
+		var resumeID string
+		hookInfo := hooks.RuntimeInfo{SessionID: session.GetID(), ProjectDir: launchDir, PermissionMode: string(resolvedPermissionMode)}
+		if cfg.Session.Enabled {
+			goal := session.GoalState().Current
+			if session.MessageCount() != 0 || goal != nil && goal.Status == goals.Active {
+				resumeID = hookInfo.SessionID
+			}
+		}
+		if cleanupHook {
+			if cfg.Session.Enabled {
+				hookInfo.TranscriptPath, err = chat.SessionSnapshotPath(hookInfo.SessionID)
+				if err != nil {
+					return err
+				}
+			}
+			manager, err := worktreeHookManager(launchDir, settingSources, flagHooks, cfg)
+			if err != nil {
+				printKeptWorktree(cmd.ErrOrStderr(), workDir, resumeID, fmt.Sprintf("Configure WorktreeRemove: %v", err))
+				return nil
+			}
+			ctx := hooks.ContextWithRuntimeInfo(cmd.Context(), hookInfo)
+			foregroundHookCheckout.finish(ctx, manager, launchWorktreeName, resumeID, cmd.InOrStdin(), cmd.ErrOrStderr())
+		} else {
+			foregroundCheckout.finish(cmd.Context(), launchWorktreeOwner, launchWorktreeName, resumeID, cmd.InOrStdin(), cmd.ErrOrStderr())
+		}
+	}
+	return nil
 }
 
 func resolveCLIJSONSchema(
@@ -942,8 +1397,8 @@ func validateHeadlessExecutionLimits(headless bool, maxTurns int, timeout time.D
 	if timeout < 0 {
 		return fmt.Errorf("--timeout must be zero or greater")
 	}
-	if maxBudgetUSD < 0 {
-		return fmt.Errorf("--max-budget-usd must be zero or greater")
+	if maxBudgetUSD < 0 || math.IsNaN(maxBudgetUSD) || math.IsInf(maxBudgetUSD, 0) {
+		return fmt.Errorf("--max-budget-usd must be finite and zero or greater")
 	}
 	if !headless && maxTurns != 0 {
 		return fmt.Errorf("--max-turns requires --headless or --print")
@@ -1123,7 +1578,9 @@ func capabilityDeniesForCLIRules(available, rules []string) ([]string, error) {
 				matched = true
 			}
 		}
-		if !strings.ContainsRune(rule, '*') && !matched && !availableSet[rule] {
+		// SDK-hosted MCP tools join after the CLI resolves startup policy.
+		// Retain their exact denies for the same runtime permission checks.
+		if !strings.ContainsRune(rule, '*') && !matched && !availableSet[rule] && !strings.HasPrefix(rule, "mcp__") {
 			return nil, fmt.Errorf(
 				"unknown tool in --disallowedTools/--disallowed-tools: %s", rule)
 		}
@@ -1355,10 +1812,19 @@ func validateResumeSelection(continueLast bool, rawID string) (string, error) {
 	if strings.TrimSpace(rawID) != rawID {
 		return "", fmt.Errorf("invalid --resume session ID: leading or trailing whitespace is not allowed")
 	}
-	if err := chat.ValidateSessionID(rawID); err != nil {
+	if err := chat.ValidateSessionID(rawID); err != nil && !validResumeTitle(rawID) {
 		return "", fmt.Errorf("invalid --resume session ID: %w", err)
 	}
 	return rawID, nil
+}
+
+func validResumeTitle(title string) bool {
+	// Keep path-like strings and reserved filename candidates out of the
+	// selector. Multiword titles are used only in the metadata lookup.
+	return strings.Contains(title, " ") && !strings.HasPrefix(title, "-") &&
+		!strings.ContainsAny(title, "/\\") && utf8.ValidString(title) &&
+		utf8.RuneCountInString(strings.Join(strings.Fields(title), " ")) <= 200 &&
+		!strings.ContainsFunc(title, unicode.IsControl)
 }
 
 func validateNewSessionSelection(rawID string, continueLast bool, resumeID string, fork bool) (string, error) {
@@ -1402,6 +1868,13 @@ func loadConfiguredConfig(path string) (*config.Config, error) {
 	// no credentials.
 	config.SetExplicitConfigPath(path)
 	return config.LoadFrom(path)
+}
+
+func launchModelProvider(cfg *config.Config) string {
+	if cfg.Model.Provider != "" && cfg.Model.Provider != "auto" {
+		return cfg.Model.Provider
+	}
+	return cfg.API.GetActiveProvider()
 }
 
 func applyRunConfigOverrides(
@@ -1663,6 +2136,7 @@ func prepareSessionForRun(
 	continueLast bool,
 	requestedNewID string,
 	fork bool,
+	restore func(string) error,
 ) (*chat.SessionWriterLease, string, error) {
 	if application == nil || application.GetSession() == nil {
 		return nil, exactID, fmt.Errorf("session runtime is not initialized")
@@ -1717,7 +2191,10 @@ func prepareSessionForRun(
 		return nil, selectedID, fmt.Errorf("acquire writer lease for session %q: %w", selectedID, err)
 	}
 
-	if err := application.ResumeSession(selectedID); err != nil {
+	if restore == nil {
+		restore = application.ResumeSession
+	}
+	if err := restore(selectedID); err != nil {
 		_ = sourceLease.Release()
 		return nil, selectedID, fmt.Errorf("resume session %q: %w", selectedID, err)
 	}
@@ -1840,7 +2317,8 @@ func writeHeadlessFailure(w io.Writer, sessionID, kind string, failure error, ti
 // cfg.Tools.AllowedDirs IN MEMORY ONLY (never saved). The builder propagates
 // AllowedDirs to every path-scoping tool and seeds the agent runner at boot, so
 // these grants are live before the first prompt — interactive, headless, or eval.
-func applyAddDirFlags(cfg *config.Config, dirs []string) error {
+func applyAddDirFlags(cfg *config.Config, dirs []string) ([]string, error) {
+	var resolvedDirs []string
 	for _, raw := range dirs {
 		d := strings.TrimSpace(raw)
 		if d == "" {
@@ -1857,24 +2335,25 @@ func applyAddDirFlags(cfg *config.Config, dirs []string) error {
 		}
 		abs, err := filepath.Abs(d)
 		if err != nil {
-			return fmt.Errorf("--add-dir %q: %w", raw, err)
+			return nil, fmt.Errorf("--add-dir %q: %w", raw, err)
 		}
 		info, statErr := os.Stat(abs)
 		if statErr != nil {
-			return fmt.Errorf("--add-dir %q: %v", raw, statErr)
+			return nil, fmt.Errorf("--add-dir %q: %v", raw, statErr)
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("--add-dir %q: not a directory", raw)
+			return nil, fmt.Errorf("--add-dir %q: not a directory", raw)
 		}
 		if resolved, rErr := filepath.EvalSymlinks(abs); rErr == nil {
 			abs = resolved
 		}
 		if err := security.IsGrantableDir(abs); err != nil {
-			return fmt.Errorf("--add-dir %q: %v", raw, err)
+			return nil, fmt.Errorf("--add-dir %q: %v", raw, err)
 		}
 		cfg.AddAllowedDir(abs) // dedups; in-memory only (no Save)
+		resolvedDirs = append(resolvedDirs, abs)
 	}
-	return nil
+	return resolvedDirs, nil
 }
 
 func applyRuntimeOverrides(cfg *config.Config, providerOverride, modelOverride string) error {

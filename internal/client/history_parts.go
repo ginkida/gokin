@@ -6,6 +6,28 @@ import (
 	"google.golang.org/genai"
 )
 
+// InterruptedAssistantContent retains the visible text from an incomplete
+// round without carrying forward its unfinished reasoning or proposed tools.
+func InterruptedAssistantContent(resp *Response) *genai.Content {
+	if resp == nil {
+		return nil
+	}
+	text := resp.Text
+	if text == "" {
+		var visible strings.Builder
+		for _, part := range resp.Parts {
+			if part != nil && !part.Thought {
+				visible.WriteString(part.Text)
+			}
+		}
+		text = visible.String()
+	}
+	if text == "" {
+		return nil
+	}
+	return genai.NewContentFromText(text, genai.RoleModel)
+}
+
 // ResponsePartsForHistory returns a complete assistant turn suitable for
 // appending to conversation history.
 //

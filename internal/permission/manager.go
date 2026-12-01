@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"gokin/internal/gitexec"
 
 	"gokin/internal/cache"
 )
@@ -19,10 +22,14 @@ type PromptHandler func(ctx context.Context, req *Request) (Decision, error)
 
 // Manager handles permission checks and session caching.
 type Manager struct {
-	rules    *Rules
-	enabled  bool
-	dontAsk  bool
-	revision uint64
+	rules           *Rules
+	enabled         bool
+	dontAsk         bool
+	revision        uint64
+	sdkMode         string
+	sdkModeRevision uint64
+	sdkModeContext  context.Context
+	cancelSDKMode   context.CancelFunc
 
 	// parent/overrides turn this manager into a bounded invocation capability
 	// (approved plan step). The parent remains the revocation authority: policy
@@ -30,13 +37,15 @@ type Manager struct {
 	// session-allow decisions are deliberately not inherited.
 	parent         *Manager
 	overrides      map[string]Level
+	skillOverrides bool
 	parentRevision uint64
 
-	// runAllows/runDenies are process-scoped CLI permission rules. They are
-	// separate from config policies and session decisions: run denies are a
-	// hard invocation boundary, while run allows only suppress prompts.
-	runAllows []string
-	runDenies []string
+	// All lists are immutable once installed. Scoped managers inherit the
+	// effective policy and refresh it whenever the parent changes.
+	launchRules RunToolRules
+	sdkRules    RunToolRules
+	runRules    RunToolRules
+	filePolicy  FileToolPolicy
 
 	// Session cache for "allow for session" and "deny for session" decisions
 	sessionCache *cache.LRUCache[string, cachedDecision]
@@ -83,36 +92,46 @@ func (m *Manager) SetPromptHandler(handler PromptHandler) {
 // This is suitable for bounded capabilities such as one approved plan step
 // without turning approval into global session authority.
 func (m *Manager) WithPolicyOverrides(overrides map[string]Level) *Manager {
+	return m.withPolicyOverrides(overrides, false)
+}
+
+func (m *Manager) withPolicyOverrides(overrides map[string]Level, skillOverrides bool) *Manager {
 	if m == nil {
 		return nil
 	}
 	m.mu.RLock()
-	rules := cloneRules(m.rules)
+	rules := m.rules
 	enabled := m.enabled
 	dontAsk := m.dontAsk
+	sdkMode := m.sdkMode
 	handler := m.promptHandler
 	parentRevision := m.revision
-	runAllows := append([]string(nil), m.runAllows...)
-	runDenies := append([]string(nil), m.runDenies...)
+	runRules := m.runRules
+	filePolicy := m.filePolicy
 	m.mu.RUnlock()
-	if rules == nil {
-		rules = DefaultRules()
-	}
-	for tool, level := range overrides {
-		if rules.GetPolicy(tool) == LevelDeny {
-			continue
-		}
-		rules.SetPolicy(tool, level)
-	}
 	scoped := NewManager(rules, enabled)
 	scoped.parent = m
 	scoped.overrides = clonePolicyOverrides(overrides)
+	scoped.skillOverrides = skillOverrides
+	scoped.applyPolicyOverrides(scoped.rules, filePolicy.ManagedOnly)
 	scoped.parentRevision = parentRevision
-	scoped.runAllows = runAllows
-	scoped.runDenies = runDenies
+	scoped.runRules = runRules
+	scoped.filePolicy = filePolicy
 	scoped.dontAsk = dontAsk
+	scoped.sdkMode = sdkMode
 	scoped.SetPromptHandler(handler)
 	return scoped
+}
+
+func (m *Manager) applyPolicyOverrides(rules *Rules, managedOnly bool) {
+	if managedOnly && m.skillOverrides {
+		return
+	}
+	for tool, level := range m.overrides {
+		if rules.GetPolicy(tool) != LevelDeny {
+			rules.SetPolicy(tool, level)
+		}
+	}
 }
 
 // adoptSessionAuthorityFrom makes a scoped manager write and read the parent's
@@ -167,15 +186,18 @@ func (m *Manager) refreshFromParent(ctx context.Context, toolName string, args m
 		return nil
 	}
 	parent := m.parent
+	// Temporary grants can wrap a plan or skill scope. Refresh every ancestor
+	// so a nested grant never revives older permissions from its parent.
+	ancestorDeny := parent.refreshFromParent(ctx, toolName, args, workDir)
 	parent.mu.RLock()
 	rules := cloneRules(parent.rules)
 	enabled := parent.enabled
 	dontAsk := parent.dontAsk
+	sdkMode := parent.sdkMode
 	handler := parent.promptHandler
 	parentRevision := parent.revision
-	runAllows := append([]string(nil), parent.runAllows...)
-	runDenies := append([]string(nil), parent.runDenies...)
-	parent.mu.RUnlock()
+	runRules := parent.runRules
+	filePolicy := parent.filePolicy
 	if rules == nil {
 		rules = DefaultRules()
 	}
@@ -189,25 +211,26 @@ func (m *Manager) refreshFromParent(ctx context.Context, toolName string, args m
 		m.dontAsk != dontAsk
 	if changed {
 		effective := cloneRules(rules)
-		for tool, level := range m.overrides {
-			if effective.GetPolicy(tool) != LevelDeny {
-				effective.SetPolicy(tool, level)
-			}
-		}
+		m.applyPolicyOverrides(effective, filePolicy.ManagedOnly)
 		m.rules = effective
 		m.enabled = enabled
 		m.dontAsk = dontAsk
-		m.runAllows = runAllows
-		m.runDenies = runDenies
+		m.sdkMode = sdkMode
+		m.runRules = runRules
+		m.filePolicy = filePolicy
 		m.parentRevision = parentRevision
 		m.revision++
 	}
 	m.promptHandler = handler
 	m.mu.Unlock()
+	parent.mu.RUnlock()
 	if changed {
 		m.sessionCache.Clear()
 	}
 
+	if ancestorDeny != nil {
+		return ancestorDeny
+	}
 	if !enabled {
 		return nil
 	}
@@ -269,6 +292,11 @@ func (m *Manager) cacheKeyWithWorkDir(toolName string, args map[string]any, work
 // Check checks if a tool is allowed to execute.
 // Returns a Response indicating whether execution is allowed.
 func (m *Manager) Check(ctx context.Context, toolName string, args map[string]any) (*Response, error) {
+	requirement := toolRequirementFor(ctx, toolName, args)
+	if !requirement.Valid() || requirement != nil && requirement.Decision == "deny" {
+		return &Response{Allowed: false, Decision: DecisionDeny, Reason: "Tool is denied by its server policy or that policy changed"}, nil
+	}
+	mandatoryAsk := requirement != nil && requirement.Decision == "ask"
 	workDir := WorkDirFromContext(ctx)
 	if denied := m.refreshFromParent(ctx, toolName, args, workDir); denied != nil {
 		return denied, nil
@@ -278,34 +306,69 @@ func (m *Manager) Check(ctx context.Context, toolName string, args map[string]an
 	enabled := m.enabled
 	dontAsk := m.dontAsk
 	rules := m.rules
+	sdkMode := m.sdkMode
 	revision := m.revision
-	runAllows := append([]string(nil), m.runAllows...)
-	runDenies := append([]string(nil), m.runDenies...)
+	runRules := m.runRules
+	filePolicy := m.filePolicy
 	m.mu.RUnlock()
+
+	if sdkMode != "" {
+		enabled = true
+		dontAsk = sdkMode == "dontAsk"
+	}
 
 	// Explicit run deny rules remain authoritative even in bypassPermissions:
 	// the user supplied both flags for this invocation, and the narrower rule
 	// must win. Bare/wildcard denies are also removed from model schemas by the
 	// CLI wiring; this runtime check blocks hallucinated and late-added tools.
-	if TemporaryToolRulesDenyWithIdentity(ctx, runDenies, toolName, args, workDir) {
+	if TemporaryToolRulesDenyWithIdentity(ctx, runRules.Deny, toolName, args, workDir) {
 		return &Response{
 			Allowed:  false,
 			Decision: DecisionDeny,
 			Reason:   "Tool is denied by a run-scoped CLI rule",
 		}, nil
 	}
+	if filePolicy.matches(ctx, LevelDeny, toolName, args, workDir) {
+		return &Response{Allowed: false, Decision: DecisionDeny, Reason: "Tool is denied by a settings-file permission rule"}, nil
+	}
+	if toolName == "notebook_edit" {
+		readArgs := map[string]any{"file_path": args["notebook_path"]}
+		if rules.GetPolicy("read") == LevelDeny ||
+			TemporaryToolRulesDenyWithIdentity(ctx, runRules.Deny, "read", readArgs, workDir) ||
+			filePolicy.matches(ctx, LevelDeny, "read", readArgs, workDir) {
+			return &Response{Allowed: false, Decision: DecisionDeny, Reason: "Notebook content is denied by Read policy"}, nil
+		}
+	}
+	var bashTargets []bashFileTarget
+	if toolName == "bash" && hasBashFileRules(runRules, filePolicy) {
+		bashTargets = bashFileTargets(args, workDir)
+		if bashTargetsMatch(ctx, bashTargets, LevelDeny, runRules.Deny, filePolicy, workDir) {
+			return &Response{Allowed: false, Decision: DecisionDeny, Reason: "Bash file access is denied by a permission rule"}, nil
+		}
+	}
+	runAsk := TemporaryToolRulesDenyWithIdentity(ctx, runRules.Ask, toolName, args, workDir) ||
+		filePolicy.matches(ctx, LevelAsk, toolName, args, workDir) ||
+		bashTargetsMatch(ctx, bashTargets, LevelAsk, runRules.Ask, filePolicy, workDir)
 
 	sensitivePaths := sensitiveReadPaths(canonicalInvocationTool(ctx, toolName), args, workDir)
 	credentialRead := len(sensitivePaths) > 0
 	// The credential confirmation floor also applies in bypass mode.
-	if !enabled && !credentialRead {
+	if !enabled && !credentialRead && !mandatoryAsk && !runAsk {
 		return &Response{Allowed: true, Decision: DecisionAllow}, nil
 	}
 
 	// Get policy from rules
-	policy := invocationToolPolicy(ctx, rules, toolName)
+	policy := sdkModeToolPolicy(ctx, sdkMode, rules, toolName)
 	if !enabled {
 		policy = LevelAllow
+	}
+	if direct, _ := ctx.Value(directHostReadKey{}).(bool); direct {
+		allowed := policy == LevelAllow && !credentialRead && !mandatoryAsk && !runAsk
+		decision := DecisionDeny
+		if allowed {
+			decision = DecisionAllow
+		}
+		return &Response{Allowed: allowed, Decision: decision}, nil
 	}
 	// Explicit deny is the hard policy boundary and always wins over a cached
 	// decision made under an earlier/more-permissive configuration.
@@ -316,15 +379,49 @@ func (m *Manager) Check(ctx context.Context, toolName string, args map[string]an
 			Reason:   "Tool is not permitted by configuration",
 		}, nil
 	}
+	if sdkMode == "plan" && IsSDKPlanFileTool(toolName) {
+		if !SDKPlanFileReviewAvailable(ctx) {
+			return &Response{Allowed: false, Decision: DecisionDeny, Reason: "File edits in SDK plan mode require a local host callback"}, nil
+		}
+		return m.askUser(ctx, toolName, args, workDir, revision)
+	}
+	if sdkMode == "plan" && toolName == "bash" {
+		targets := sdkPlanBashTargets(ctx, args, workDir)
+		if targets == nil || mandatoryAsk || runAsk || hookDecisionFor(ctx, toolName, args) == "ask" ||
+			slices.ContainsFunc(targets, func(target bashFileTarget) bool {
+				return sdkPlanReadDenied(ctx, target, workDir, rules, runRules, filePolicy)
+			}) {
+			return &Response{Allowed: false, Decision: DecisionDeny, Reason: "SDK plan mode permits only eligible read-only Bash commands"}, nil
+		}
+		return &Response{Allowed: true, Decision: DecisionAllow, bashCurrent: func(execution context.Context) bool {
+			ctx := gitexec.WithPlanDirectory(ctx, gitexec.PlanDirectory(execution))
+			current := sdkPlanBashTargets(ctx, args, workDir)
+			return current != nil && slices.Equal(targets, current)
+		}}, nil
+	}
 
 	// Run-scoped allows are pre-approvals, not capability grants. Config deny
 	// above still wins, and elevated Bash calls still reach the confirmation
 	// floor below.
-	runAllowed := invocationToolAllowed(ctx, runAllows, toolName, args, workDir)
+	runAllowed := invocationToolAllowed(ctx, runRules.Allow, toolName, args, workDir) ||
+		filePolicy.matches(ctx, LevelAllow, toolName, args, workDir)
 	if credentialRead {
-		runAllowed = sensitiveReadRunAllowed(runAllows, canonicalInvocationTool(ctx, toolName), sensitivePaths, workDir)
+		runAllowed = sensitiveReadRunAllowed(runRules.Allow, canonicalInvocationTool(ctx, toolName), sensitivePaths, workDir)
 	}
-	forceAsk := hookDecisionFor(ctx, toolName, args) == "ask"
+	forceAsk := runAsk || mandatoryAsk || hookDecisionFor(ctx, toolName, args) == "ask" ||
+		sdkMode == "bypassPermissions" && policy == LevelAsk
+	if sdkMode == "acceptEdits" && toolName == "bash" && policy == LevelAsk && !forceAsk && !credentialRead &&
+		!filePolicy.ManagedOnly && !isElevatedBash(toolName, args) {
+		targets := approvedBashEditTargets(ctx, args, workDir)
+		if len(targets) > 0 && !bashTargetsMatch(ctx, targets, LevelAsk, runRules.Ask, filePolicy, workDir) {
+			if bashTargetsMatch(ctx, targets, LevelDeny, runRules.Deny, filePolicy, workDir) {
+				return &Response{Allowed: false, Decision: DecisionDeny, Reason: "Bash file access is denied by a permission rule"}, nil
+			}
+			return &Response{Allowed: true, Decision: DecisionAllow, bashCurrent: func(context.Context) bool {
+				return slices.Equal(targets, approvedBashEditTargets(ctx, args, workDir))
+			}}, nil
+		}
+	}
 
 	// A normal LevelAllow is authoritative except at the elevated-bash and
 	// credential-read floors. Exact session approvals may satisfy those floors.
@@ -394,18 +491,60 @@ func (m *Manager) Check(ctx context.Context, toolName string, args map[string]an
 	return m.askUser(ctx, toolName, args, workDir, revision)
 }
 
-// SetRunToolRules atomically replaces process-scoped CLI allow/deny rules.
-// Inputs must already be canonicalized by the shared parser.
+// RunToolRules are process-scoped rules, independent of saved decisions.
+type RunToolRules struct {
+	Allow []string `json:"allow,omitempty"`
+	Ask   []string `json:"ask,omitempty"`
+	Deny  []string `json:"deny,omitempty"`
+}
+
 func (m *Manager) SetRunToolRules(allows, denies []string) {
+	m.SetLaunchToolRules(RunToolRules{Allow: allows, Deny: denies})
+}
+
+// SetLaunchToolRules installs canonical launch rules beneath the SDK layer.
+func (m *Manager) SetLaunchToolRules(rules RunToolRules) {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
-	m.runAllows = append([]string(nil), allows...)
-	m.runDenies = append([]string(nil), denies...)
+	defer m.mu.Unlock()
+	m.launchRules = cloneRunToolRules(rules)
+	m.refreshRunToolRulesLocked(m.sdkMode != "")
+}
+
+// SetSDKToolRules replaces the live settings layer while preserving launch
+// rules, including denies inherited from a saved session.
+func (m *Manager) SetSDKToolRules(rules RunToolRules) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sdkRules = cloneRunToolRules(rules)
+	m.refreshRunToolRulesLocked(true)
+}
+
+func cloneRunToolRules(rules RunToolRules) RunToolRules {
+	return RunToolRules{Allow: slices.Clone(rules.Allow), Ask: slices.Clone(rules.Ask), Deny: slices.Clone(rules.Deny)}
+}
+
+func (m *Manager) refreshRunToolRulesLocked(invalidateSDK bool) {
+	rules := RunToolRules{
+		Allow: slices.Concat(m.launchRules.Allow, m.sdkRules.Allow),
+		Ask:   slices.Concat(m.launchRules.Ask, m.sdkRules.Ask),
+		Deny:  slices.Concat(m.launchRules.Deny, m.sdkRules.Deny),
+	}
+	if m.filePolicy.ManagedOnly {
+		rules.Allow = nil
+	}
+	if slices.Equal(m.runRules.Allow, rules.Allow) && slices.Equal(m.runRules.Ask, rules.Ask) && slices.Equal(m.runRules.Deny, rules.Deny) {
+		return
+	}
+	m.runRules = rules
+	if invalidateSDK {
+		m.invalidateSDKAuthorityLocked()
+		return
+	}
 	m.revision++
 	m.sessionCache.Clear()
-	m.mu.Unlock()
 }
 
 // SetDontAsk controls fail-closed non-interactive permission behavior. When
@@ -432,20 +571,27 @@ func (m *Manager) IsDontAsk() bool {
 	}
 	m.mu.RLock()
 	enabled := m.dontAsk
+	if m.sdkMode != "" {
+		enabled = m.sdkMode == "dontAsk"
+	}
 	m.mu.RUnlock()
 	return enabled
 }
 
 // GetRunToolRules returns defensive snapshots for diagnostics and tests.
 func (m *Manager) GetRunToolRules() (allows, denies []string) {
+	rules := m.RunToolRulesSnapshot()
+	return rules.Allow, rules.Deny
+}
+
+// RunToolRulesSnapshot reports the committed rules for the current turn.
+func (m *Manager) RunToolRulesSnapshot() RunToolRules {
 	if m == nil {
-		return nil, nil
+		return RunToolRules{}
 	}
 	m.mu.RLock()
-	allows = append([]string(nil), m.runAllows...)
-	denies = append([]string(nil), m.runDenies...)
-	m.mu.RUnlock()
-	return allows, denies
+	defer m.mu.RUnlock()
+	return cloneRunToolRules(m.runRules)
 }
 
 // isElevatedBash reports whether a call is a bash command that must be
@@ -482,7 +628,15 @@ func (m *Manager) askUser(
 	}
 	m.mu.RLock()
 	handler := m.promptHandler
+	currentRevision := m.revision
+	review := m.sdkMode == "plan" && IsSDKPlanFileTool(toolName)
 	m.mu.RUnlock()
+	if review {
+		handler = PromptHandlerFromContext(ctx)
+	}
+	if currentRevision != revision {
+		return &Response{Allowed: false, Decision: DecisionDeny, Reason: "Permission policy changed before approval"}, nil
+	}
 
 	hint := sensitiveReadHint(sensitiveReadPaths(canonicalInvocationTool(ctx, toolName), args, workDir), workDir)
 	if handler == nil {
@@ -496,12 +650,27 @@ func (m *Manager) askUser(
 
 	// Create permission request
 	req := NewRequest(toolName, args)
+	req.PlanFileReview = review
+	if review {
+		req.Reason = "Approve this file operation once during SDK plan mode"
+	}
 	if hint != "" {
 		req.Reason = hint
 	}
 
 	// Ask the user
-	decision, err := handler(ctx, req)
+	promptCtx := ctx
+	if modeContext := m.currentSDKModeContext(); modeContext != nil {
+		var cancel context.CancelFunc
+		promptCtx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(modeContext, cancel)
+		defer stop()
+	}
+	decision, err := handler(promptCtx, req)
+	if err == nil {
+		err = promptCtx.Err()
+	}
 	if err != nil {
 		if hint != "" {
 			err = fmt.Errorf("%s", hint)
@@ -512,17 +681,27 @@ func (m *Manager) askUser(
 			Reason:   err.Error(),
 		}, err
 	}
+	if !toolRequirementFor(ctx, toolName, args).Valid() {
+		err := fmt.Errorf("tool server policy changed while approval was pending")
+		return &Response{Allowed: false, Decision: DecisionDeny, Reason: err.Error()}, err
+	}
 
 	// A decision made against stale rules is not authority under the new rules.
 	// In particular, a concurrent ask→deny update must beat a late Allow click.
 	m.mu.RLock()
-	currentRevision := m.revision
+	currentRevision = m.revision
 	m.mu.RUnlock()
 	if currentRevision != revision {
 		err := fmt.Errorf("permission policy changed while approval for %s was pending; retry the operation under the current policy", toolName)
 		return &Response{Allowed: false, Decision: DecisionDeny, Reason: err.Error()}, err
 	}
 
+	if review && (decision != DecisionAllow || req.PermissionUpdate != nil || req.RestrictPermissions != nil) {
+		return &Response{Allowed: false, Decision: DecisionDeny, Reason: "SDK plan mode requires one-shot approval of the file operation"}, nil
+	}
+	if (req.UpdatedInput != nil || req.PermissionUpdate != nil || req.RestrictPermissions != nil) && decision != DecisionAllow {
+		return &Response{Allowed: false, Decision: DecisionDeny, Reason: "permission updates require one-shot approval"}, nil
+	}
 	// Generate cache key for session decisions
 	key := m.cacheKeyWithWorkDir(invocationCacheTool(ctx, toolName), args, workDir)
 
@@ -531,7 +710,27 @@ func (m *Manager) askUser(
 	case DecisionAllow:
 		// "Allow" is deliberately one-shot. Only DecisionAllowSession creates
 		// reusable authority.
-		return &Response{Allowed: true, Decision: decision}, nil
+		response := &Response{
+			Allowed: true, Decision: decision, UpdatedInput: req.UpdatedInput,
+			permissionUpdate: req.PermissionUpdate, PermissionUpdateBeforeExecution: req.PermissionUpdateBeforeExecution,
+		}
+		if review || req.UpdatedInput != nil || req.PermissionUpdate != nil || req.RestrictPermissions != nil {
+			response.approvalCurrent = func(current context.Context) bool {
+				if current.Err() != nil || !toolRequirementFor(ctx, toolName, args).Valid() || m.refreshFromParent(current, toolName, args, workDir) != nil {
+					return false
+				}
+				m.mu.RLock()
+				defer m.mu.RUnlock()
+				return m.revision == revision
+			}
+		}
+		if req.RestrictPermissions != nil {
+			current := func() bool { return response.ApprovalCurrent(ctx) }
+			if err := req.RestrictPermissions(ctx, current); err != nil {
+				return &Response{Allowed: false, Decision: DecisionDeny, Reason: err.Error()}, err
+			}
+		}
+		return response, nil
 
 	case DecisionAllowSession:
 		if !m.rememberKeyIfCurrent(key, decision, revision) {
@@ -612,11 +811,13 @@ func (m *Manager) ForgetWithArgs(toolName string, args map[string]any) {
 	m.mu.Unlock()
 }
 
-// ClearSession clears all session-level decisions.
+// ClearSession clears session decisions and conversation-scoped SDK approvals.
 func (m *Manager) ClearSession() {
 	m.mu.Lock()
-	m.revision++
-	m.sessionCache.Clear()
+	m.filePolicy.Rules = slices.DeleteFunc(slices.Clone(m.filePolicy.Rules), func(rule FileToolRule) bool {
+		return rule.Source == "session" && rule.Behavior == LevelAllow
+	})
+	m.invalidateSDKAuthorityLocked()
 	m.mu.Unlock()
 }
 
@@ -624,6 +825,9 @@ func (m *Manager) ClearSession() {
 func (m *Manager) IsEnabled() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if m.sdkMode != "" {
+		return m.sdkMode != "bypassPermissions"
+	}
 	return m.enabled
 }
 

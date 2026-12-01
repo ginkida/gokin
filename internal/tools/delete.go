@@ -24,7 +24,7 @@ type DeleteTool struct {
 func NewDeleteTool(workDir string) *DeleteTool {
 	return &DeleteTool{
 		workDir:       workDir,
-		pathValidator: security.NewPathValidator([]string{workDir}, false),
+		pathValidator: security.NewWorkspacePathValidator(workDir, []string{workDir}, false),
 	}
 }
 
@@ -37,7 +37,7 @@ func (t *DeleteTool) SetUndoManager(manager *undo.Manager) {
 func (t *DeleteTool) SetAllowedDirs(dirs []string) {
 	allDirs := append([]string{t.workDir}, dirs...)
 	if t.pathValidator == nil {
-		t.pathValidator = security.NewPathValidator(allDirs, false)
+		t.pathValidator = security.NewWorkspacePathValidator(t.workDir, allDirs, false)
 		return
 	}
 	t.pathValidator.SetAllowedDirs(allDirs)

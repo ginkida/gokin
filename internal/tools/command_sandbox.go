@@ -104,4 +104,6 @@ func PrepareVerificationCommand(ctx context.Context, cmd *exec.Cmd, reg ToolRegi
 	return policy.Prepare(ctx, cmd, scope)
 }
 
-func (e *Executor) SetSandboxPolicy(policy *security.SandboxPolicy) { e.sandboxPolicy = policy }
+func (e *Executor) SetSandboxPolicy(policy *security.SandboxPolicy) {
+	e.updateWorkspace(func(binding *ExecutorWorkspace) { binding.SandboxPolicy = policy })
+}

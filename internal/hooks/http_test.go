@@ -215,6 +215,98 @@ func TestHTTPHookRedirectCancellationAndTrust(t *testing.T) {
 	}
 }
 
+func TestHTTPWorktreeHandlers(t *testing.T) {
+	work := t.TempDir()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var input map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || r.Method != http.MethodPost || input["cwd"] != work ||
+			input["session_id"] != "worktree-session" {
+			t.Errorf("unexpected request: %+v, %v", input, err)
+		}
+		if strings.HasPrefix(r.URL.Path, "/create/") {
+			if input["hook_event_name"] != "WorktreeCreate" || input["name"] != "fixture/name" {
+				t.Errorf("create payload: %+v", input)
+			}
+		} else if input["hook_event_name"] != "WorktreeRemove" || input["worktree_path"] != "/fixture/checkout" {
+			t.Errorf("remove payload: %+v", input)
+		}
+		switch r.URL.Path {
+		case "/create/valid":
+			fmt.Fprint(w, `{"continue":false,"systemMessage":"discard","hookSpecificOutput":{"hookEventName":"WorktreeCreate","worktreePath":"../custom checkout"}}`)
+		case "/create/wrong-event":
+			fmt.Fprint(w, `{"hookSpecificOutput":{"hookEventName":"WorktreeRemove","worktreePath":"/fixture"}}`)
+		case "/create/bad-path":
+			fmt.Fprint(w, `{"hookSpecificOutput":{"hookEventName":"WorktreeCreate","worktreePath":"bad\u0000path"}}`)
+		case "/create/plain", "/remove/plain":
+			fmt.Fprint(w, "/fixture")
+		case "/create/empty", "/remove/empty":
+			w.WriteHeader(http.StatusNoContent)
+		case "/create/duplicate":
+			fmt.Fprint(w, `{"hookSpecificOutput":{"hookEventName":"WorktreeCreate","worktreePath":"/fixture","worktreePath":"/other"}}`)
+		case "/create/redirect":
+			http.Redirect(w, r, "/create/valid", http.StatusTemporaryRedirect)
+		case "/remove/json":
+			fmt.Fprint(w, `{"continue":false,"decision":"block","systemMessage":"discard"}`)
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer server.Close()
+	ctx := ContextWithRuntimeInfo(t.Context(), RuntimeInfo{SessionID: "worktree-session"})
+	manager := NewManager(true, work)
+	managed := t.TempDir()
+	manager.ConfigureClaudeManagedSettings(managed)
+	manager.ConfigureClaudeSettings(work, "", false)
+	configure := func(event, endpoint string) {
+		t.Helper()
+		settings := fmt.Sprintf(`{%q:[{"matcher":"never","hooks":[{"type":"http","url":%q}]}]}`, event, server.URL+endpoint)
+		prepared, err := PrepareClaudeFlagHooks([]byte(settings))
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager.ConfigureClaudeFlagHooks(prepared)
+	}
+	for _, mode := range []string{"valid", "wrong-event", "bad-path", "plain", "empty", "duplicate", "redirect", "status"} {
+		configure("WorktreeCreate", "/create/"+mode)
+		before := requests.Load()
+		path, err := manager.CreateWorktree(ctx, work, "fixture/name")
+		if mode == "valid" {
+			if err != nil || path != "../custom checkout" {
+				t.Fatalf("create %s = %q, %v", mode, path, err)
+			}
+		} else if err == nil || path != "" {
+			t.Fatalf("create %s accepted: %q, %v", mode, path, err)
+		}
+		if requests.Load() != before+1 {
+			t.Fatalf("create %s issued an unexpected number of requests", mode)
+		}
+	}
+	for _, mode := range []string{"empty", "json", "plain", "status"} {
+		configure("WorktreeRemove", "/remove/"+mode)
+		ran, err := manager.RemoveWorktree(ctx, work, "/fixture/checkout")
+		if !ran || (err != nil) != (mode == "plain" || mode == "status") {
+			t.Fatalf("remove %s = %t, %v", mode, ran, err)
+		}
+	}
+	writeClaudeSettingsTestFile(t, filepath.Join(managed, "managed-settings.json"), map[string]any{
+		"allowedHttpHookUrls": []string{},
+	})
+	before := requests.Load()
+	configure("WorktreeCreate", "/create/valid")
+	if path, err := manager.CreateWorktree(ctx, work, "fixture/name"); path != "" || err != nil {
+		t.Fatalf("skipped creation = %q, %v", path, err)
+	}
+	configure("WorktreeRemove", "/remove/empty")
+	if ran, err := manager.RemoveWorktree(ctx, work, "/fixture/checkout"); ran || err != nil {
+		t.Fatalf("skipped removal counted as success: %t, %v", ran, err)
+	}
+	if requests.Load() != before {
+		t.Fatal("empty managed URL allowlist allowed a worktree hook request")
+	}
+}
+
 func TestHTTPHookManagedAllowlistAndFailureStopSemantics(t *testing.T) {
 	m, _, user, managed := managedTestManager(t, true, true)
 	var calls atomic.Int32

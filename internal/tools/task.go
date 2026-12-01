@@ -2,7 +2,9 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -48,7 +50,16 @@ type AgentResult struct {
 	Duration      time.Duration
 	Completed     bool
 	OutputFile    string // Path to file-backed output stream (for incremental reads)
+	WorktreePath  string
 	PolicyBlock   *PolicyBlock
+}
+
+type taskWorktreeKey struct{}
+
+// TaskWorktreeRequested reports an explicit isolation request on this Task call.
+func TaskWorktreeRequested(ctx context.Context) bool {
+	requested, _ := ctx.Value(taskWorktreeKey{}).(bool)
+	return requested
 }
 
 // AgentTypeDefinition is the model-facing portion of an agent type. Tool
@@ -80,6 +91,7 @@ type TaskTool struct {
 	mu                       sync.RWMutex
 	runner                   AgentRunner
 	agentTypes               AgentTypeProvider
+	agentTypeCeiling         []string
 	toolCapabilityCeiling    []string
 	toolCapabilityRestricted bool
 	backgroundAllowed        bool
@@ -183,6 +195,17 @@ func (t *TaskTool) SetAgentTypeProvider(provider AgentTypeProvider) {
 	t.mu.Unlock()
 }
 
+// SetAgentTypeCeiling limits the types available to this task tool. Nil
+// inherits the entire catalog; an empty slice allows no types.
+func (t *TaskTool) SetAgentTypeCeiling(names []string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if (t.agentTypeCeiling == nil) != (names == nil) || !slices.Equal(t.agentTypeCeiling, names) {
+		t.agentTypeCeiling = slices.Clone(names)
+		t.schemaRevision++
+	}
+}
+
 // SetToolCapabilityCeiling binds a cloned task tool to its parent agent's
 // actual toolkit. A child receives the intersection of this ceiling and its
 // own type allowlist; delegation can never recover authority filtered out of
@@ -213,7 +236,7 @@ func (t *TaskTool) Name() string {
 func (*TaskTool) runtimeDynamicDeclaration() {}
 
 func (t *TaskTool) Description() string {
-	return taskToolDescription(t.agentTypeSnapshot())
+	return taskToolDescription(t.snapshot().agentTypeSnapshot())
 }
 
 func (t *TaskTool) Declaration() *genai.FunctionDeclaration {
@@ -234,7 +257,7 @@ func (t *TaskTool) Declaration() *genai.FunctionDeclaration {
 			return cached
 		}
 	}
-	agentTypes := agentTypeSnapshot(state.agentTypes)
+	agentTypes := state.agentTypeSnapshot()
 	typeNames := agentTypeNames(agentTypes)
 	declaration := &genai.FunctionDeclaration{
 		Name:        t.Name(),
@@ -250,6 +273,11 @@ func (t *TaskTool) Declaration() *genai.FunctionDeclaration {
 					Type:        genai.TypeString,
 					Description: "Registered agent type to spawn. See the task tool description for each type's specialization.",
 					Enum:        typeNames,
+				},
+				"isolation": {
+					Type:        genai.TypeString,
+					Enum:        []string{"worktree"},
+					Description: "Run the subagent in a separate Git worktree and retain it if it contains changes.",
 				},
 				"description": {
 					Type:        genai.TypeString,
@@ -289,6 +317,10 @@ func (t *TaskTool) Declaration() *genai.FunctionDeclaration {
 	if !state.backgroundAllowed {
 		delete(declaration.Parameters.Properties, "run_in_background")
 	}
+	if len(typeNames) == 0 {
+		delete(declaration.Parameters.Properties, "subagent_type")
+		declaration.Parameters.Required = append(declaration.Parameters.Required, "resume")
+	}
 	if cacheable {
 		// Do not retain a mixed provider snapshot if a concurrent registration
 		// changed its revision while the declaration was being built.
@@ -311,7 +343,7 @@ func (t *TaskTool) Declaration() *genai.FunctionDeclaration {
 
 func (t *TaskTool) Validate(args map[string]any) error {
 	state := t.snapshot()
-	return validateTaskArgs(args, agentTypeSnapshot(state.agentTypes), state.backgroundAllowed)
+	return validateTaskArgs(args, state.agentTypeSnapshot(), state.backgroundAllowed)
 }
 
 func validateTaskArgs(args map[string]any, agentTypes []AgentTypeDefinition, backgroundAllowed bool) error {
@@ -325,6 +357,14 @@ func validateTaskArgs(args map[string]any, agentTypes []AgentTypeDefinition, bac
 
 	// If resuming, we don't need subagent_type
 	resume, _ := GetString(args, "resume")
+	if value, specified := args["isolation"]; specified {
+		if isolation, ok := value.(string); !ok || isolation != "worktree" {
+			return NewValidationError("isolation", "must be worktree")
+		}
+		if resume != "" {
+			return NewValidationError("isolation", "cannot be set when resuming an agent")
+		}
+	}
 	if resume != "" {
 		return nil
 	}
@@ -347,7 +387,7 @@ func validateTaskArgs(args map[string]any, agentTypes []AgentTypeDefinition, bac
 
 func (t *TaskTool) Execute(ctx context.Context, args map[string]any) (ToolResult, error) {
 	state := t.snapshot()
-	agentTypes := agentTypeSnapshot(state.agentTypes)
+	agentTypes := state.agentTypeSnapshot()
 	if err := validateTaskArgs(args, agentTypes, state.backgroundAllowed); err != nil {
 		return NewErrorResult("validation error: " + err.Error()), nil
 	}
@@ -367,11 +407,15 @@ func (t *TaskTool) Execute(ctx context.Context, args map[string]any) (ToolResult
 	if effectiveRestricted {
 		ctx = ContextWithAgentToolCapabilityCeiling(ctx, effectiveCeiling)
 	}
+	ctx = context.WithValue(ctx, taskWorktreeKey{}, GetStringDefault(args, "isolation", "") == "worktree")
 
 	prompt, _ := GetString(args, "prompt")
 	agentType, _ := GetString(args, "subagent_type")
 	description := GetStringDefault(args, "description", "")
 	runInBackground := GetBoolDefault(args, "run_in_background", false)
+	if state.backgroundAllowed {
+		ctx = context.WithValue(ctx, backgroundTaskDescriptionKey{}, description)
+	}
 	maxTurns := GetIntDefault(args, "max_turns", 30)
 	model := GetStringDefault(args, "model", "")
 	definitionModel := ""
@@ -409,6 +453,9 @@ func (t *TaskTool) Execute(ctx context.Context, args map[string]any) (ToolResult
 
 	// If resuming an existing agent
 	if resume != "" {
+		if state.agentTypeCeiling != nil {
+			ctx = context.WithValue(ctx, taskResumeTypeCeilingKey{}, state.agentTypeCeiling)
+		}
 		if runInBackground {
 			return t.executeResumeBackground(ctx, state.runner, resume, prompt, description)
 		}
@@ -422,9 +469,34 @@ func (t *TaskTool) Execute(ctx context.Context, args map[string]any) (ToolResult
 	return t.executeForeground(ctx, state.runner, agentType, prompt, description, maxTurns, model)
 }
 
+type taskResumeTypeCeilingKey struct{}
+
+type backgroundTaskDescriptionKey struct{}
+
+func BackgroundTaskDescription(ctx context.Context) string {
+	description, _ := ctx.Value(backgroundTaskDescriptionKey{}).(string)
+	return description
+}
+
+func HasBackgroundTaskInvocation(ctx context.Context) bool {
+	_, ok := ctx.Value(backgroundTaskDescriptionKey{}).(string)
+	return ok
+}
+
+// ErrTaskBackgrounded means the host released the foreground waiter while the
+// admitted agent kept running under its existing identity.
+var ErrTaskBackgrounded = errors.New("agent task moved to the background")
+
+// TaskAllowsResumeType checks the stored agent type against the calling task tool.
+func TaskAllowsResumeType(ctx context.Context, name string) bool {
+	ceiling, _ := ctx.Value(taskResumeTypeCeilingKey{}).([]string)
+	return ceiling == nil || slices.Contains(ceiling, name)
+}
+
 type taskToolState struct {
 	runner                   AgentRunner
 	agentTypes               AgentTypeProvider
+	agentTypeCeiling         []string
 	toolCapabilityCeiling    []string
 	toolCapabilityRestricted bool
 	backgroundAllowed        bool
@@ -437,6 +509,7 @@ func (t *TaskTool) snapshot() taskToolState {
 	return taskToolState{
 		runner:                   t.runner,
 		agentTypes:               t.agentTypes,
+		agentTypeCeiling:         t.agentTypeCeiling,
 		toolCapabilityCeiling:    cloneTaskToolNames(t.toolCapabilityCeiling),
 		toolCapabilityRestricted: t.toolCapabilityRestricted,
 		backgroundAllowed:        t.backgroundAllowed,
@@ -458,26 +531,20 @@ func (t *TaskTool) clone() *TaskTool {
 	clone := NewTaskTool()
 	clone.runner = state.runner
 	clone.agentTypes = state.agentTypes
+	clone.agentTypeCeiling = state.agentTypeCeiling
 	clone.toolCapabilityCeiling = state.toolCapabilityCeiling
 	clone.toolCapabilityRestricted = state.toolCapabilityRestricted
 	clone.backgroundAllowed = state.backgroundAllowed
 	return clone
 }
 
-func (t *TaskTool) agentTypeSnapshot() []AgentTypeDefinition {
-	t.mu.RLock()
-	provider := t.agentTypes
-	t.mu.RUnlock()
-	return agentTypeSnapshot(provider)
-}
-
-func agentTypeSnapshot(provider AgentTypeProvider) []AgentTypeDefinition {
+func (state taskToolState) agentTypeSnapshot() []AgentTypeDefinition {
 	byName := make(map[string]AgentTypeDefinition)
 	for _, definition := range builtinAgentTypeDefinitions() {
 		byName[definition.Name] = definition
 	}
-	if provider != nil {
-		for _, definition := range provider.SnapshotAgentTypes() {
+	if state.agentTypes != nil {
+		for _, definition := range state.agentTypes.SnapshotAgentTypes() {
 			definition.Name = strings.TrimSpace(definition.Name)
 			definition.Description = strings.Join(strings.Fields(definition.Description), " ")
 			if definition.Name == "" {
@@ -493,7 +560,9 @@ func agentTypeSnapshot(provider AgentTypeProvider) []AgentTypeDefinition {
 
 	types := make([]AgentTypeDefinition, 0, len(byName))
 	for _, definition := range byName {
-		types = append(types, definition)
+		if state.agentTypeCeiling == nil || slices.Contains(state.agentTypeCeiling, definition.Name) {
+			types = append(types, definition)
+		}
 	}
 	sort.Slice(types, func(i, j int) bool { return types[i].Name < types[j].Name })
 	return types
@@ -518,6 +587,9 @@ func agentTypeNames(agentTypes []AgentTypeDefinition) []string {
 }
 
 func taskToolDescription(agentTypes []AgentTypeDefinition) string {
+	if len(agentTypes) == 0 {
+		return "No registered subagent types are available to spawn."
+	}
 	var description strings.Builder
 	description.WriteString("Spawns a specialized subagent to handle complex tasks autonomously.\nAgent types:\n")
 	for _, definition := range agentTypes {
@@ -580,6 +652,9 @@ func failureReason(resultErr string, spawnErr error) string {
 
 func (t *TaskTool) executeForeground(ctx context.Context, runner AgentRunner, agentType, prompt, description string, maxTurns int, model string) (ToolResult, error) {
 	agentID, err := runner.Spawn(ctx, agentType, prompt, maxTurns, model)
+	if errors.Is(err, ErrTaskBackgrounded) {
+		return backgroundAgentResult(agentID, agentType, description, false), nil
+	}
 	// Spawn is synchronous and stores the agent's PARTIAL result (output + reason)
 	// before returning a non-nil err — agent.Run sets result.Error only on the
 	// err!=nil path, so the real failure shape is err!=nil. The old early-return
@@ -612,6 +687,9 @@ func (t *TaskTool) executeForeground(ctx context.Context, runner AgentRunner, ag
 		fmt.Fprintf(&output, "**Error:** %s\n\n", reason)
 	}
 
+	if result.WorktreePath != "" {
+		fmt.Fprintf(&output, "Worktree: %s\n\n", result.WorktreePath)
+	}
 	writeSubAgentOutput(&output, result.Output, result.OutputFile)
 
 	toolResult := NewSuccessResultWithData(output.String(), map[string]any{
@@ -620,6 +698,7 @@ func (t *TaskTool) executeForeground(ctx context.Context, runner AgentRunner, ag
 		"status":   result.Status,
 		"duration": result.Duration.String(),
 	})
+	addAgentWorktreeData(&toolResult, result.WorktreePath)
 	return withAgentPolicyBlock(toolResult, result.PolicyBlock), nil
 }
 
@@ -646,8 +725,6 @@ func (t *TaskTool) executeBackground(ctx context.Context, runner AgentRunner, ag
 		agentID = runner.SpawnAsync(ctx, agentType, prompt, maxTurns, model)
 	}
 
-	var output strings.Builder
-	output.WriteString("Agent spawned in background.\n\n")
 	if agentID == "" {
 		// SpawnAsync's only failure signal is an empty id (it logs and returns
 		// when the run lease cannot be acquired). Without this the tool
@@ -656,13 +733,18 @@ func (t *TaskTool) executeBackground(ctx context.Context, runner AgentRunner, ag
 		// sibling spawn path already carries this guard.
 		return NewErrorResult("agent failed to start in background: the runner could not acquire a run lease (see logs) — retry, or run the task in the foreground"), nil
 	}
+	return backgroundAgentResult(agentID, agentType, description, onText != nil), nil
+}
 
+func backgroundAgentResult(agentID, agentType, description string, streaming bool) ToolResult {
+	var output strings.Builder
+	output.WriteString("Agent spawned in background.\n\n")
 	fmt.Fprintf(&output, "Agent ID: %s\n", agentID)
 	fmt.Fprintf(&output, "Type: %s\n", agentType)
 	if description != "" {
 		fmt.Fprintf(&output, "Task: %s\n", description)
 	}
-	if onText != nil {
+	if streaming {
 		output.WriteString("Streaming: enabled\n")
 	}
 	output.WriteString("\nUse task_output with this agent_id to check status and results.")
@@ -671,12 +753,19 @@ func (t *TaskTool) executeBackground(ctx context.Context, runner AgentRunner, ag
 		"agent_id":   agentID,
 		"type":       agentType,
 		"background": true,
-		"streaming":  onText != nil,
-	}), nil
+		"streaming":  streaming,
+	})
 }
 
 func (t *TaskTool) executeResumeForeground(ctx context.Context, runner AgentRunner, agentID, prompt, description string) (ToolResult, error) {
 	resumedID, err := runner.Resume(ctx, agentID, prompt)
+	if errors.Is(err, ErrTaskBackgrounded) {
+		agentType := ""
+		if result, ok := runner.GetResult(resumedID); ok {
+			agentType = result.Type
+		}
+		return backgroundAgentResult(resumedID, agentType, description, false), nil
+	}
 	// Resume stores the partial result before returning a non-nil err (same shape
 	// as Spawn); only a true load/restore failure returns an empty resumedID. When
 	// the agent actually resumed, surface its partial work instead of dropping it.
@@ -706,6 +795,9 @@ func (t *TaskTool) executeResumeForeground(ctx context.Context, runner AgentRunn
 		fmt.Fprintf(&output, "**Error:** %s\n\n", reason)
 	}
 
+	if result.WorktreePath != "" {
+		fmt.Fprintf(&output, "Worktree: %s\n\n", result.WorktreePath)
+	}
 	writeSubAgentOutput(&output, result.Output, result.OutputFile)
 
 	toolResult := NewSuccessResultWithData(output.String(), map[string]any{
@@ -715,7 +807,14 @@ func (t *TaskTool) executeResumeForeground(ctx context.Context, runner AgentRunn
 		"duration": result.Duration.String(),
 		"resumed":  true,
 	})
+	addAgentWorktreeData(&toolResult, result.WorktreePath)
 	return withAgentPolicyBlock(toolResult, result.PolicyBlock), nil
+}
+
+func addAgentWorktreeData(result *ToolResult, path string) {
+	if path != "" {
+		result.Data.(map[string]any)["worktree_path"] = path
+	}
 }
 
 func withAgentPolicyBlock(result ToolResult, block *PolicyBlock) ToolResult {

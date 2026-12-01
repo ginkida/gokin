@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"gokin/internal/claudesources"
 	"gokin/internal/logging"
 	"gokin/internal/pluginpolicy"
 )
@@ -121,11 +122,14 @@ type Result struct {
 	Elapsed                                                        time.Duration
 	BlockReason, StopReason, AdditionalContext, PermissionDecision string
 	UpdatedInput                                                   map[string]any
+	UpdatedMCPToolOutput                                           json.RawMessage
 	SessionTitle, SystemMessage                                    string
 	SuppressOriginalPrompt                                         bool
 	InitialUserMessage                                             string
 	ReloadSkills                                                   bool
 	WatchPaths                                                     []string
+	CompactionInstructions                                         string
+	WorktreePath                                                   string
 	skipped                                                        bool
 	asyncJob                                                       *asyncJob
 }
@@ -144,7 +148,10 @@ type Manager struct {
 	mu sync.RWMutex
 
 	claudeMu                                                                            sync.Mutex
+	claudeLaunchFlagHooks, claudeLiveFlagHooks                                          *ClaudeFlagHooks // guarded by claudeMu
+	claudePolicyFingerprint                                                             string           // guarded by claudeMu
 	claudeConfigured, claudeTrusted, claudeDisabled                                     bool
+	claudeSettingSources                                                                claudesources.Selection
 	claudeProjectDir, claudeUserDir, claudeFingerprint                                  string
 	claudeScope                                                                         *Scope
 	claudeHTTPPolicy                                                                    httpHookPolicy // guarded by mu
@@ -341,11 +348,17 @@ func (m *Manager) run(ctx context.Context, hookType Type, hctx *Context, include
 
 	if includeClaude {
 		results = append(results, settings.run(ctx, m, hookType, hctx, handler)...)
+		results = append(results, runSDKHooks(ctx, m, hookType, hctx, handler)...)
 		if scope := ScopeFromContext(ctx); scope != nil {
 			results = append(results, scope.run(ctx, m, hookType, hctx, handler)...)
 		}
 	}
 	return results
+}
+
+// WorkingDirectory returns the manager's default directory for hook calls.
+func (m *Manager) WorkingDirectory() string {
+	return m.workDir
 }
 
 // RunPreTool runs pre-tool hooks.
@@ -374,6 +387,7 @@ func (m *Manager) RunScoped(ctx context.Context, kind Type, hctx *Context) []Res
 	handler, settings := m.handler, m.claudeScope
 	m.mu.RUnlock()
 	results := settings.run(ctx, m, kind, hctx, handler)
+	results = append(results, runSDKHooks(ctx, m, kind, hctx, handler)...)
 	results = append(results, ScopeFromContext(ctx).run(ctx, m, kind, hctx, handler)...)
 	return results
 }
@@ -405,8 +419,21 @@ func (m *Manager) RunPostTool(ctx context.Context, toolName string, args map[str
 }
 
 func (m *Manager) RunPostToolInDir(ctx context.Context, workDir, toolName string, args map[string]any, result string) []Result {
+	return m.runPostToolResponse(ctx, workDir, toolName, args, result, nil)
+}
+
+func (m *Manager) RunPostToolResponse(ctx context.Context, toolName string, args map[string]any, result string, response json.RawMessage) []Result {
+	return m.RunPostToolResponseInDir(ctx, m.workDir, toolName, args, result, response)
+}
+
+func (m *Manager) RunPostToolResponseInDir(ctx context.Context, workDir, toolName string, args map[string]any, result string, response json.RawMessage) []Result {
+	return m.runPostToolResponse(ctx, workDir, toolName, args, result, response)
+}
+
+func (m *Manager) runPostToolResponse(ctx context.Context, workDir, toolName string, args map[string]any, result string, response any) []Result {
 	hctx := NewContext(toolName, args, workDir)
 	hctx.SetResult(result)
+	hctx.toolResponse = response
 	return m.Run(ctx, PostTool, hctx)
 }
 
@@ -508,7 +535,7 @@ func (m *Manager) executeHook(ctx context.Context, hook *Hook, hctx *Context, ti
 			return result
 		}
 		message := "Hook failed; blocking because onFailure is block: " + result.Error.Error()
-		if hook.Type == PreTool || hook.Type == UserPromptSubmit {
+		if hook.Type == PreTool || hook.Type == UserPromptSubmit || hook.Type == PreCompact {
 			result.BlockReason = message
 		}
 		if hook.Type == PostTool || hook.Type == OnError {
@@ -519,6 +546,9 @@ func (m *Manager) executeHook(ctx context.Context, hook *Hook, hctx *Context, ti
 }
 
 func (m *Manager) executeHandler(ctx context.Context, hook *Hook, hctx *Context, timeout time.Duration) Result {
+	if hook.sdk != nil {
+		return m.executeSDKHook(ctx, hook, hctx, timeout)
+	}
 	if hook.Claude != nil && (hook.Claude.Async || hook.Claude.AsyncRewake) && asyncWorkerFromContext(ctx) == nil {
 		return m.launchAsyncHook(ctx, hook, hctx)
 	}

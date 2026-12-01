@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"google.golang.org/genai"
@@ -38,9 +39,29 @@ func (a *App) enforceDoneGate(ctx context.Context, userMessage string) bool {
 	}
 
 	toolsUsed := a.snapshotResponseToolsUsed()
+	workDir := a.workDir
+	var registry donegate.ToolGetter = a.registry
+	if a.executor != nil {
+		binding := a.executor.WorkspaceBinding()
+		if binding.WorkDir != "" {
+			workDir, registry = binding.WorkDir, binding.Registry
+		}
+	}
 	a.mu.Lock()
 	partial := a.responseEvidence.PartialWrites
+	inactiveWrites := false
+	for root := range a.responseEvidence.MutationRoots {
+		inactiveWrites = inactiveWrites || root != workDir
+	}
 	a.mu.Unlock()
+	if inactiveWrites {
+		reason := "Verification is unavailable for changes in an inactive checkout."
+		if policy.FailClosed {
+			return a.blockDoneGate(reason)
+		}
+		a.currentPresenter().Warning(reason)
+		return true
+	}
 	if a.executor != nil {
 		partial = partial || a.executor.WorkspaceWritesPartial()
 	}
@@ -50,11 +71,12 @@ func (a *App) enforceDoneGate(ctx context.Context, userMessage string) bool {
 
 	var profile donegate.Profile
 	if partial {
-		profile = donegate.DetectFullProfile(a.workDir)
+		profile = donegate.DetectFullProfile(workDir)
 	} else {
-		profile = donegate.DetectProfileWithTouchedPaths(a.workDir, a.snapshotResponseTouchedPaths())
+		paths := pathsFromToolWorkspace(a.workDir, a.snapshotResponseTouchedPaths())
+		profile = donegate.DetectProfileWithTouchedPaths(workDir, donegate.NormalizeTouchedPaths(workDir, paths))
 	}
-	checks := donegate.BuildChecks(donegate.WithToolInvoker(ctx, a.registry, a.executor.InvokeTool, a.executor.PreflightToolPermission), a.workDir, userMessage, toolsUsed, profile, policy)
+	checks := donegate.BuildChecks(donegate.WithToolInvoker(ctx, registry, a.executor.InvokeTool, a.executor.PreflightToolPermission), workDir, userMessage, toolsUsed, profile, policy)
 	if len(checks) == 0 {
 		if policy.FailClosed {
 			return a.blockDoneGate("done-gate blocked finalization: no verification checks are available for this project/stack")
@@ -174,33 +196,73 @@ func (a *App) recordResponseTouchedPaths(toolName string, args map[string]any, r
 	if isMutation {
 		mutated = tools.MutationPathsFromResult(toolName, args, result)
 	}
+	workDir := result.WorkDir()
+	if workDir == "" {
+		workDir = a.workDir
+	}
+	mutated = pathsFromToolWorkspace(workDir, mutated)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.responseEvidence.PartialWrites = a.responseEvidence.PartialWrites || tools.FilesChangedPartial(result)
+	if len(mutated) > 0 || tools.FilesChangedPartial(result) {
+		if a.responseEvidence.MutationRoots == nil {
+			a.responseEvidence.MutationRoots = make(map[string]struct{})
+		}
+		a.responseEvidence.MutationRoots[workDir] = struct{}{}
+	}
 	if a.headlessRunActive && tools.FilesChangedPartial(result) {
 		a.headlessFilesChangedPartial = true
 	}
 	if len(mutated) > 0 {
 		if a.headlessRunActive {
-			a.headlessFilesChanged = donegate.NormalizeTouchedPaths(a.workDir, append(a.headlessFilesChanged, mutated...))
+			a.headlessFilesChanged = mergeToolWorkspacePaths(a.workDir, workDir, a.headlessFilesChanged, mutated)
 		}
 		a.responseMutationCount++
 		a.responseTrivialEdit = isSingleLineEdit(toolName, result)
 	}
 	// Confirmed writes in granted external directories are mutation evidence,
 	// even though workspace-relative completion checks cannot target them.
-	mutated = donegate.NormalizeTouchedPaths(a.workDir, mutated)
-	a.responseEvidence.MutatedPaths = donegate.NormalizeTouchedPaths(a.workDir, append(a.responseEvidence.MutatedPaths, mutated...))
+	a.responseEvidence.MutatedPaths = mergeToolWorkspacePaths(a.workDir, workDir, a.responseEvidence.MutatedPaths, mutated)
 	// Observed process writes also arm the gate. Multi-file previews have no
 	// targets, and other declared writes retain their existing tool boundary.
 	if !isMutation && !observed || (observed || toolName == "batch" || toolName == "refactor") && len(mutated) == 0 {
 		return
 	}
-	raw := append(donegate.ExtractTouchedPaths(args), tools.WrittenPathsFromResult(result)...)
-	if observed {
+	raw := pathsFromToolWorkspace(workDir, append(donegate.ExtractTouchedPaths(args), tools.WrittenPathsFromResult(result)...))
+	if observed || workDir != a.workDir {
 		raw = mutated
 	}
-	a.responseTouchedPaths = donegate.NormalizeTouchedPaths(a.workDir, append(a.responseTouchedPaths, raw...))
+	a.responseTouchedPaths = mergeToolWorkspacePaths(a.workDir, workDir, a.responseTouchedPaths, raw)
+}
+
+func mergeToolWorkspacePaths(launchDir, toolDir string, existing, absolutePaths []string) []string {
+	paths := append(existing, donegate.NormalizeTouchedPaths(launchDir, absolutePaths)...)
+	if toolDir != "" && toolDir != launchDir {
+		for _, path := range absolutePaths {
+			if rel, err := filepath.Rel(toolDir, path); err == nil && rel != "." && filepath.IsLocal(rel) {
+				if rel, err := filepath.Rel(launchDir, path); err != nil || !filepath.IsLocal(rel) {
+					paths = append(paths, filepath.Clean(path))
+				}
+			}
+		}
+	}
+	slices.Sort(paths)
+	return slices.Compact(paths)
+}
+
+func pathsFromToolWorkspace(workDir string, paths []string) []string {
+	if workDir == "" {
+		return paths
+	}
+	resolved := make([]string, len(paths))
+	for i, path := range paths {
+		path = strings.TrimSpace(path)
+		if path != "" && !filepath.IsAbs(path) {
+			path = filepath.Join(workDir, path)
+		}
+		resolved[i] = path
+	}
+	return resolved
 }
 
 func (a *App) doneGatePolicy() donegate.Policy {

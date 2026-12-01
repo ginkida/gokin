@@ -87,6 +87,8 @@ var claudeEventTypes = map[string]Type{
 	"SessionEnd": SessionEnd, "SessionStart": SessionStart,
 	"FileChanged": FileChanged, "CwdChanged": CwdChanged,
 	"DirectoryAdded": DirectoryAdded,
+	"WorktreeCreate": WorktreeCreate, "WorktreeRemove": WorktreeRemove,
+	"PreCompact": PreCompact, "PostCompact": PostCompact,
 }
 
 func ParseClaudeHooks(node yaml.Node) ([]ClaudeCommand, error) {
@@ -149,7 +151,7 @@ func parseClaudeHooks(node yaml.Node, limit int, settings bool) ([]ClaudeCommand
 			if len(rule.Matcher) > 512 {
 				return nil, fmt.Errorf("hooks matcher exceeds 512 bytes")
 			}
-			if event == "UserPromptSubmit" || event == "CwdChanged" {
+			if event == "UserPromptSubmit" || event == "CwdChanged" || event == "WorktreeCreate" || event == "WorktreeRemove" {
 				rule.Matcher = "" // This event always runs; Claude ignores its matcher.
 			}
 			if rule.Matcher != "" && rule.Matcher != "*" {
@@ -164,10 +166,14 @@ func parseClaudeHooks(node yaml.Node, limit int, settings bool) ([]ClaudeCommand
 				return nil, fmt.Errorf("hooks.%s has no handlers", event)
 			}
 			for _, handler := range rule.Hooks {
+				if (event == "WorktreeCreate" || event == "WorktreeRemove") && (!settings || (handler.Type != "command" && handler.Type != "http") ||
+					(handler.Async != nil && *handler.Async) || (handler.AsyncRewake != nil && *handler.AsyncRewake)) {
+					return nil, fmt.Errorf("%s requires a synchronous command or HTTP handler from settings or a plugin", event)
+				}
 				if event == "SessionStart" && handler.Type != "command" && handler.Type != "mcp_tool" {
 					return nil, fmt.Errorf("SessionStart supports command and MCP tool handlers")
 				}
-				if (event == "SubagentStart" || event == "SessionEnd" || event == "FileChanged" || event == "CwdChanged" || event == "DirectoryAdded") && (handler.Type == "prompt" || handler.Type == "agent") {
+				if (event == "SubagentStart" || event == "SessionEnd" || event == "FileChanged" || event == "CwdChanged" || event == "DirectoryAdded" || event == "PreCompact" || event == "PostCompact") && (handler.Type == "prompt" || handler.Type == "agent") {
 					return nil, fmt.Errorf("%s supports command, HTTP and MCP tool handlers", event)
 				}
 				if handler.Type != "command" && handler.Type != "prompt" && handler.Type != "http" && handler.Type != "mcp_tool" && handler.Type != "agent" {
@@ -411,6 +417,7 @@ func ClaudeToolName(name string) string {
 		"grep": "Grep", "glob": "Glob", "notebook_edit": "NotebookEdit",
 		"task": "Agent", "web_fetch": "WebFetch", "web_search": "WebSearch",
 		"ask_user": "AskUserQuestion", "todo": "TodoWrite", "lsp": "LSP",
+		"enter_worktree": "EnterWorktree", "exit_worktree": "ExitWorktree",
 	}[name]; canonical != "" {
 		return canonical
 	}
@@ -447,7 +454,15 @@ func claudeInput(ctx context.Context, hook *Hook, hctx *Context) ([]byte, Runtim
 	if info.SessionTitle != "" {
 		input["session_title"] = info.SessionTitle
 	}
-	if hook.Type == DirectoryAdded {
+	if hook.Type == PreCompact {
+		input["trigger"], input["custom_instructions"] = hctx.Trigger, hctx.CustomInstructions
+	} else if hook.Type == PostCompact {
+		input["trigger"], input["compact_summary"] = hctx.Trigger, hctx.CompactSummary
+	} else if hook.Type == WorktreeCreate {
+		input["name"] = hctx.WorktreeName
+	} else if hook.Type == WorktreeRemove {
+		input["worktree_path"] = hctx.WorktreePath
+	} else if hook.Type == DirectoryAdded {
 		input["directory"], input["source"] = hctx.Directory, hctx.Source
 	} else if hook.Type == CwdChanged {
 		input["old_cwd"], input["new_cwd"] = hctx.OldCwd, hctx.NewCwd
@@ -474,6 +489,9 @@ func claudeInput(ctx context.Context, hook *Hook, hctx *Context) ([]byte, Runtim
 		input["tool_name"], input["tool_input"], input["tool_use_id"] = toolName, hctx.ToolArgs, info.ToolUseID
 		if hook.Type == PostTool {
 			input["tool_response"] = hctx.ToolResult
+			if hctx.toolResponse != nil {
+				input["tool_response"] = hctx.toolResponse
+			}
 		}
 		if hook.Type == OnError {
 			input["error"], input["is_interrupt"] = hctx.ToolError, ctx.Err() != nil
@@ -491,15 +509,27 @@ func claudePathVariables(value string, info RuntimeInfo) string {
 
 func interpretClaudeResult(input Result, stdout, stderr string, exitCode int) (result Result) {
 	result = input
-	if result.Hook.Type == SessionEnd {
+	if result.Hook.Type == WorktreeCreate {
+		return interpretWorktreeCreate(result, stdout, exitCode)
+	}
+	if result.Hook.Type == SessionEnd || result.Hook.Type == WorktreeRemove {
 		result.Output = ""
 		return result
 	}
 	defer func() {
-		if exitCode == 2 && (result.Hook.Type == PreTool || result.Hook.Type == Stop || result.Hook.Type == UserPromptSubmit) {
+		if exitCode == 2 && (result.Hook.Type == PreTool || result.Hook.Type == Stop || result.Hook.Type == UserPromptSubmit || result.Hook.Type == PreCompact) {
 			result.BlockReason = strings.TrimSpace(stderr)
 			if result.BlockReason == "" {
 				result.BlockReason = "Hook exited with blocking status 2"
+			}
+		}
+		if result.Hook.Type == PreCompact || result.Hook.Type == PostCompact {
+			result.StopReason, result.SystemMessage, result.AdditionalContext = "", "", ""
+			if result.Hook.Type == PreCompact && exitCode == 0 && result.Error == nil && result.BlockReason == "" {
+				result.CompactionInstructions = compactHookInstructions(stdout)
+			}
+			if result.Hook.Type == PostCompact {
+				result.BlockReason, result.Output = "", ""
 			}
 		}
 		if result.BlockReason != "" {
@@ -514,16 +544,17 @@ func interpretClaudeResult(input Result, stdout, stderr string, exitCode int) (r
 		Reason             string `json:"reason"`
 		SystemMessage      string `json:"systemMessage"`
 		HookSpecificOutput *struct {
-			HookEventName            string         `json:"hookEventName"`
-			PermissionDecision       string         `json:"permissionDecision"`
-			PermissionDecisionReason string         `json:"permissionDecisionReason"`
-			UpdatedInput             map[string]any `json:"updatedInput"`
-			AdditionalContext        string         `json:"additionalContext"`
-			SessionTitle             string         `json:"sessionTitle"`
-			SuppressOriginalPrompt   bool           `json:"suppressOriginalPrompt"`
-			InitialUserMessage       string         `json:"initialUserMessage"`
-			ReloadSkills             bool           `json:"reloadSkills"`
-			WatchPaths               []string       `json:"watchPaths"`
+			HookEventName            string          `json:"hookEventName"`
+			PermissionDecision       string          `json:"permissionDecision"`
+			PermissionDecisionReason string          `json:"permissionDecisionReason"`
+			UpdatedInput             map[string]any  `json:"updatedInput"`
+			UpdatedMCPToolOutput     json.RawMessage `json:"updatedMCPToolOutput"`
+			AdditionalContext        string          `json:"additionalContext"`
+			SessionTitle             string          `json:"sessionTitle"`
+			SuppressOriginalPrompt   bool            `json:"suppressOriginalPrompt"`
+			InitialUserMessage       string          `json:"initialUserMessage"`
+			ReloadSkills             bool            `json:"reloadSkills"`
+			WatchPaths               []string        `json:"watchPaths"`
 		} `json:"hookSpecificOutput"`
 	}
 	trimmed := strings.TrimSpace(stdout)
@@ -544,6 +575,9 @@ func interpretClaudeResult(input Result, stdout, stderr string, exitCode int) (r
 				return result
 			}
 			result.AdditionalContext = specific.AdditionalContext
+			if result.Hook.Type == PostTool {
+				result.UpdatedMCPToolOutput = specific.UpdatedMCPToolOutput
+			}
 			if result.Hook.Type == UserPromptSubmit {
 				result.SessionTitle = specific.SessionTitle
 				result.SuppressOriginalPrompt = specific.SuppressOriginalPrompt
@@ -577,7 +611,7 @@ func interpretClaudeResult(input Result, stdout, stderr string, exitCode int) (r
 				}
 			}
 		}
-		if output.Decision == "block" && (result.Hook.Type == Stop || result.Hook.Type == PreTool || result.Hook.Type == UserPromptSubmit) {
+		if output.Decision == "block" && (result.Hook.Type == Stop || result.Hook.Type == PreTool || result.Hook.Type == UserPromptSubmit || result.Hook.Type == PreCompact) {
 			result.BlockReason = output.Reason
 			if result.BlockReason == "" {
 				result.BlockReason = "Hook requested continuation or denied the action"

@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"gokin/internal/logging"
+	"gokin/internal/mcp"
 	"gokin/internal/permission"
 	"gokin/internal/security"
 	"gokin/internal/tools"
@@ -74,7 +76,10 @@ func (a *App) grantAllowedDirLocked(path string, persist bool) (string, error) {
 	if err := security.IsGrantableDir(resolved); err != nil {
 		return "", err
 	}
+	return a.grantResolvedDirLocked(resolved, persist, nil)
+}
 
+func (a *App) grantResolvedDirLocked(resolved string, persist bool, identity os.FileInfo) (string, error) {
 	// Add to the session grant list (dedup).
 	a.grantedDirsMu.Lock()
 	already := false
@@ -86,6 +91,14 @@ func (a *App) grantAllowedDirLocked(path string, persist bool) (string, error) {
 	}
 	if !already {
 		a.grantedDirs = append(a.grantedDirs, resolved)
+	}
+	if identity != nil {
+		if a.sdkGrantedDirIdentities == nil {
+			a.sdkGrantedDirIdentities = make(map[string]os.FileInfo)
+		}
+		a.sdkGrantedDirIdentities[resolved] = identity
+	} else {
+		delete(a.sdkGrantedDirIdentities, resolved)
 	}
 	a.grantedDirsMu.Unlock()
 
@@ -124,25 +137,31 @@ func (a *App) RevokeGrantedDir(path string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	a.grantedDirsMu.Lock()
-	removed := false
-	kept := make([]string, 0, len(a.grantedDirs))
-	for _, d := range a.grantedDirs {
-		if d == resolved {
-			removed = true
-			continue
-		}
-		kept = append(kept, d)
+	removed := a.removeSessionGrantedDirsLocked([]string{resolved})
+	if removed {
+		logging.Info("directory access revoked", "dir", resolved)
 	}
-	a.grantedDirs = kept
+	return removed, nil
+}
+
+func (a *App) removeSessionGrantedDirsLocked(dirs []string) bool {
+	a.grantedDirsMu.Lock()
+	count := len(a.grantedDirs)
+	a.grantedDirs = slices.DeleteFunc(a.grantedDirs, func(dir string) bool {
+		if !slices.Contains(dirs, dir) {
+			return false
+		}
+		delete(a.sdkGrantedDirIdentities, dir)
+		return true
+	})
+	removed := len(a.grantedDirs) < count
 	a.grantedDirsMu.Unlock()
 
 	if removed {
 		a.applyGrantedDirsToTools()
 		a.pushTurnContext() // refresh the model's turn-context dir list
-		logging.Info("directory access revoked", "dir", resolved)
 	}
-	return removed, nil
+	return removed
 }
 
 // applyGrantedDirsToTools is the single propagation chokepoint: it rebuilds the
@@ -150,9 +169,7 @@ func (a *App) RevokeGrantedDir(path string) (bool, error) {
 // to every path-scoping tool. Snapshots under grantedDirsMu, releases, then
 // reads a.mu — never holds both at once (see lock ordering).
 func (a *App) applyGrantedDirsToTools() {
-	a.grantedDirsMu.Lock()
-	granted := append([]string(nil), a.grantedDirs...)
-	a.grantedDirsMu.Unlock()
+	granted := a.activeSessionGrantedDirs()
 
 	a.mu.Lock()
 	effective := append([]string(nil), a.config.Tools.AllowedDirs...)
@@ -174,6 +191,29 @@ func (a *App) applyGrantedDirsToTools() {
 	a.grantedDirsMu.Unlock()
 }
 
+func (a *App) activeSessionGrantedDirs() []string {
+	a.grantedDirsMu.Lock()
+	dirs := slices.Clone(a.grantedDirs)
+	pins := make(map[string]os.FileInfo, len(a.sdkGrantedDirIdentities))
+	for dir, pin := range a.sdkGrantedDirIdentities {
+		pins[dir] = pin
+	}
+	a.grantedDirsMu.Unlock()
+	return slices.DeleteFunc(dirs, func(dir string) bool {
+		pin := pins[dir]
+		return pin != nil && !sameSDKDirectory(dir, pin)
+	})
+}
+
+func sameSDKDirectory(dir string, original os.FileInfo) bool {
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil || resolved != dir {
+		return false
+	}
+	info, err := os.Stat(dir)
+	return err == nil && os.SameFile(original, info)
+}
+
 // isDirAccessAllowed reports whether path is already inside the workspace or an
 // allowed/granted directory (so the access gate need not prompt). It uses the
 // SAME containment + normalization as real enforcement (security.IsPathWithinAny).
@@ -185,9 +225,7 @@ func (a *App) isDirAccessAllowed(path string) bool {
 	secretPaths := append([]string(nil), a.config.Tools.AllowSecretPaths...)
 	a.mu.Unlock()
 
-	a.grantedDirsMu.Lock()
-	dirs = append(dirs, a.grantedDirs...)
-	a.grantedDirsMu.Unlock()
+	dirs = append(dirs, a.activeSessionGrantedDirs()...)
 
 	ok, err := security.IsPathWithinAny(path, dirs, secretPaths)
 	return err == nil && ok
@@ -200,9 +238,7 @@ func (a *App) ListAllowedDirs() []string {
 	a.mu.Lock()
 	persisted := append([]string(nil), a.config.Tools.AllowedDirs...)
 	a.mu.Unlock()
-	a.grantedDirsMu.Lock()
-	session := append([]string(nil), a.grantedDirs...)
-	a.grantedDirsMu.Unlock()
+	session := a.activeSessionGrantedDirs()
 
 	out := make([]string, 0, len(persisted)+len(session))
 	seen := make(map[string]bool)
@@ -249,6 +285,9 @@ func (a *App) dirGrantPrompt(ctx context.Context, toolName, path string) (bool, 
 	// authority. Unattended callers must opt in explicitly with --add-dir (or a
 	// persisted allowed-dir setting), which is both deterministic and auditable.
 	if !a.hasProgram() {
+		if mcp.IsLocalSDKMCPControl(ctx) && permission.PromptHandlerFromContext(ctx) != nil {
+			return a.promptSDKDirectoryGrant(ctx, toolName, path, dir)
+		}
 		return false, fmt.Errorf("access to %s requires approval, but interactive approval is unavailable in headless mode; grant it explicitly with --add-dir", dir)
 	}
 
@@ -285,6 +324,7 @@ func (a *App) resetGrantedDirs() {
 	a.grantedDirsMu.Lock()
 	had := len(a.grantedDirs) > 0
 	a.grantedDirs = nil
+	a.sdkGrantedDirIdentities = nil
 	a.grantedDirsMu.Unlock()
 	if had {
 		a.applyGrantedDirsToTools()

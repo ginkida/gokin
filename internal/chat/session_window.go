@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 
 	"gokin/internal/skills"
@@ -70,6 +71,8 @@ func cloneHistoryWindows(windows []HistoryWindowArchive) []HistoryWindowArchive 
 func cloneWindowContents(contents []SerializedContent) []SerializedContent {
 	cloned := append([]SerializedContent(nil), contents...)
 	for i := range cloned {
+		cloned[i].SDKIdentity = cloneTranscriptIdentity(cloned[i].SDKIdentity)
+		cloned[i].SDKResultFrames = slices.Clone(cloned[i].SDKResultFrames)
 		cloned[i].Parts = append([]SerializedPart(nil), contents[i].Parts...)
 		for j := range cloned[i].Parts {
 			part := &cloned[i].Parts[j]
@@ -138,7 +141,7 @@ func (s *Session) captureHistoryWindowLocked(history, committed []*genai.Content
 	}
 	after = append([]*genai.Content(nil), after...)
 	after[0] = &first
-	s.windowArchives = append(s.windowArchives, HistoryWindowArchive{ID: id, Before: cloneWindowContents(serializeWindowHistory(before)), After: cloneWindowContents(serializeWindowHistory(after))})
+	s.windowArchives = append(s.windowArchives, HistoryWindowArchive{ID: id, Before: cloneWindowContents(s.serializeTranscriptLocked(before)), After: cloneWindowContents(s.serializeTranscriptLocked(after))})
 	return committed
 }
 

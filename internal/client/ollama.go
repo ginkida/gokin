@@ -236,6 +236,9 @@ func (c *OllamaClient) SendFunctionResponse(ctx context.Context, history []*gena
 
 // streamChat performs a streaming chat request with retry logic.
 func (c *OllamaClient) streamChat(ctx context.Context, req *api.ChatRequest) (*StreamingResponse, error) {
+	if budget, ok := ThinkingBudgetFromContext(ctx); ok {
+		req.Think = &api.ThinkValue{Value: budget > 0}
+	}
 	// Acquire rate limiter if configured
 	var estimatedTokens int64 = 500 // Rough estimate for Ollama requests
 	c.mu.RLock()

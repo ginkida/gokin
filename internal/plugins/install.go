@@ -195,18 +195,9 @@ func (m *Manager) installOne(ctx context.Context, input string, opts InstallOpti
 	if err != nil {
 		return Result{}, err
 	}
-	oldIndex := -1
-	var old InstallRecord
-	for i, raw := range installs[id] {
-		var record InstallRecord
-		if json.Unmarshal(raw, &record) != nil {
-			return Result{}, fmt.Errorf("invalid install record")
-		}
-		if m.scopeMatches(record, opts.Scope) {
-			oldIndex = i
-			old = record
-			break
-		}
+	oldIndex, old, err := m.scopedInstallRecord(installs[id], opts.Scope)
+	if err != nil {
+		return Result{}, err
 	}
 	if opts.Update && oldIndex < 0 {
 		return Result{}, fmt.Errorf("plugin is not installed at this scope")
@@ -426,7 +417,7 @@ func (m *Manager) installOne(ctx context.Context, input string, opts InstallOpti
 		}
 	}
 	if opts.Scope != "user" {
-		record.ProjectPath = m.opts.WorkDir
+		record.ProjectPath = m.scopeProjectPath(opts.Scope)
 	}
 	if oldIndex >= 0 {
 		record.InstalledAt = old.InstalledAt
@@ -469,7 +460,7 @@ func (m *Manager) installOne(ctx context.Context, input string, opts InstallOpti
 	}
 	scopeSettings["enabledPlugins"], _ = json.Marshal(enabled)
 	doc["plugins"], _ = json.Marshal(installs)
-	if err := forgetRemoval(doc, id, opts.Scope, m.opts.WorkDir); err != nil {
+	if err := forgetRemoval(doc, id, opts.Scope, m.scopeProjectPath(opts.Scope)); err != nil {
 		return Result{}, err
 	}
 	documents := map[string]any{filepath.Join(m.pluginDir, "installed_plugins.json"): doc}
@@ -618,6 +609,24 @@ func (m *Manager) Uninstall(ctx context.Context, input string, opts RemoveOption
 	}
 	doc["plugins"], _ = json.Marshal(installs)
 	documents := map[string]any{path: settings, filepath.Join(m.pluginDir, "installed_plugins.json"): doc}
+	// Remove stale lower-precedence enablement for the same local plugin.
+	// Leave the other fields in the legacy settings document intact.
+	if opts.Scope == "local" && len(m.localSettings) > 1 {
+		legacyPath := m.localSettings[0]
+		legacy, err := m.readObject(legacyPath)
+		if err != nil {
+			return Result{}, err
+		}
+		legacyEnabled, err := rawEnabledEntries(legacy)
+		if err != nil {
+			return Result{}, err
+		}
+		if _, present := legacyEnabled[id]; present {
+			delete(legacyEnabled, id)
+			legacy["enabledPlugins"], _ = json.Marshal(legacyEnabled)
+			documents[legacyPath] = legacy
+		}
+	}
 	if len(keep) == 0 {
 		userPath, user, err := m.settings("user")
 		if err != nil {

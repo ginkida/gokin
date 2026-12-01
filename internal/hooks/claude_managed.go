@@ -28,6 +28,46 @@ func ClaudeManagedSettingsDir() string {
 	}
 }
 
+type ClaudeManagedAgentPolicy struct {
+	OnlyManagedFiles bool
+	DisableSideloads bool
+}
+
+// ReadClaudeManagedAgentPolicy reads only the local managed policy sources.
+func ReadClaudeManagedAgentPolicy(directory string) (ClaudeManagedAgentPolicy, error) {
+	restricted := ClaudeManagedAgentPolicy{OnlyManagedFiles: true, DisableSideloads: true}
+	sources, _, err := managedSettingsSources(directory)
+	if err != nil {
+		return restricted, err
+	}
+	var policy ClaudeManagedAgentPolicy
+	totalBytes := 0
+	for _, source := range sources {
+		data, err := readClaudeSettings(source.path)
+		if err != nil {
+			return restricted, err
+		}
+		totalBytes += len(data)
+		if totalBytes > maxManagedSettingsBytes {
+			return restricted, fmt.Errorf("Claude managed settings exceed 16 MiB in total")
+		}
+		if len(data) == 0 {
+			continue
+		}
+		fields, err := settingsFields(data, true)
+		if err != nil {
+			return restricted, fmt.Errorf("Claude settings %s: %w", source.path, err)
+		}
+		if fields.pluginOnlyAgents != nil {
+			policy.OnlyManagedFiles = *fields.pluginOnlyAgents
+		}
+		if fields.sideloadSet {
+			policy.DisableSideloads = fields.sideloadDisabled != nil && *fields.sideloadDisabled
+		}
+	}
+	return policy, nil
+}
+
 func (m *Manager) ConfigureClaudeManagedSettings(directory string) {
 	m.claudeMu.Lock()
 	defer m.claudeMu.Unlock()
@@ -192,6 +232,10 @@ func (m *Manager) ManagedHooksOnly() bool {
 func (m *Manager) HookEnabled(hook *Hook) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.hookEnabledLocked(hook)
+}
+
+func (m *Manager) hookEnabledLocked(hook *Hook) bool {
 	if !hook.Enabled {
 		return false
 	}

@@ -53,24 +53,27 @@ func PreflightToolPermission(ctx context.Context, manager *permission.Manager, r
 		return true
 	}
 	args = PermissionArgsForTool(tool, args)
+	var serverRestricted bool
+	ctx, serverRestricted = ContextWithToolRequirement(ctx, tool, args)
 	grants, denies := SkillPermissionRules(ctx, registry)
 	if manager == nil {
-		return !permission.TemporaryToolRulesDenyWithIdentity(ctx, denies, tool.Name(), args, workDir)
+		return !serverRestricted && !permission.TemporaryToolRulesDenyWithIdentity(ctx, denies, tool.Name(), args, workDir)
 	}
-	response, err := manager.Preflight(ctx, tool.Name(), ClonePermissionArgs(args), grants, denies, !isHeadless(ctx))
+	response, err := manager.Preflight(ctx, tool.Name(), ClonePermissionArgs(args), grants, denies, !isHeadless(ctx) || permission.PromptHandlerFromContext(ctx) != nil)
 	return err == nil && response.Allowed
 }
 
 func (e *Executor) PreflightToolPermission(ctx context.Context, name string, args map[string]any) bool {
-	tool, ok := e.registry.Get(name)
-	return ok && PreflightToolPermission(ctx, e.permissions, e.registry, e.hooks, tool, args, e.workDir)
+	workspace := e.workspaceFor(ctx)
+	tool, ok := workspace.Registry.Get(name)
+	return ok && PreflightToolPermission(ctx, e.permissions, workspace.Registry, e.hooks, tool, args, workspace.WorkDir)
 }
 
 // ContextWithHeadlessToolPolicy freezes schema omissions once per invocation.
 // It changes advertisement only; hallucinated calls still reach normal policy
 // and strict-permissions handling, rather than becoming capability violations.
 func (e *Executor) ContextWithHeadlessToolPolicy(ctx context.Context) context.Context {
-	return ContextWithHeadlessToolPolicy(ctx, e.registry, e.permissions, e.hooks)
+	return ContextWithHeadlessToolPolicy(ctx, e.workspaceFor(ctx).Registry, e.permissions, e.hooks)
 }
 
 func potentialSkillPermissionGrants(registry ToolRegistry) []string {
@@ -105,8 +108,9 @@ func ContextWithHeadlessToolPolicy(ctx context.Context, registry ToolRegistry, m
 			continue
 		}
 		toolCtx := permission.ContextWithToolIdentity(ctx, name, PermissionToolIdentity(tool))
+		withoutApproval := permission.PromptHandlerFromContext(ctx) == nil || manager != nil && manager.IsDontAsk()
 		hardDeny := manager.UnconditionallyDenied(toolCtx, name, false)
-		hide := hardDeny || len(grants) == 0 && !hasPermissionPreHooks(ctx, registry, hookManager, name) && manager.UnconditionallyDenied(toolCtx, name, true)
+		hide := hardDeny || len(grants) == 0 && !hasPermissionPreHooks(ctx, registry, hookManager, name) && manager.UnconditionallyDenied(toolCtx, name, withoutApproval)
 		for _, deny := range denies {
 			hide = hide || permission.ToolDenyRuleMatchesName(deny, name) || permission.ToolDenyRuleMatchesName(deny, PermissionToolIdentity(tool))
 		}
@@ -115,8 +119,16 @@ func ContextWithHeadlessToolPolicy(ctx context.Context, registry ToolRegistry, m
 		for _, grant := range potentialGrants {
 			grantName, _, _ := strings.Cut(grant, "(")
 			if permission.ToolDenyRuleMatchesName(grantName, name) || permission.ToolDenyRuleMatchesName(grantName, PermissionToolIdentity(tool)) {
-				hide = false
+				hide = manager.RunRulesHideTool(toolCtx, name, withoutApproval)
 				break
+			}
+		}
+		if source, ok := tool.(interface{ ServerPermissionDecision() string }); ok {
+			switch source.ServerPermissionDecision() {
+			case "deny":
+				hide = true
+			case "ask":
+				hide = hide || manager == nil || manager.IsDontAsk() || permission.PromptHandlerFromContext(ctx) == nil
 			}
 		}
 		if hide {

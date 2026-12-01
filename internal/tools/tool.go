@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -75,6 +76,12 @@ type PolicyBlock struct {
 
 // ToolResult represents the result of a tool execution.
 type ToolResult struct {
+	accessedFile string
+	workDir      string
+	// completedBashProcess distinguishes a real shell exit from a refusal
+	// before the shell ran. It is private execution provenance.
+	completedBashProcess bool
+	detachedBashProcess  bool
 	// mutation is runtime provenance captured before result redaction and
 	// compaction. It is immutable and never exposed by ToMap or JSON encoding.
 	mutation *goMutationSnapshot
@@ -111,10 +118,18 @@ type ToolResult struct {
 	PolicyBlock *PolicyBlock
 	// HookUpdatedInput is internal execution provenance; ToMap never exposes it.
 	HookUpdatedInput map[string]any
+	// HostToolResponse stays outside model serialization. HookToolResponse
+	// is the content seen by PostToolUse, without the transport envelope.
+	HostToolResponse      json.RawMessage `json:"-"`
+	HookToolResponse      json.RawMessage `json:"-"`
+	HookUpdatedToolOutput json.RawMessage `json:"-"`
 	// HookStopReason is trusted execution control, separate from arbitrary tool Data.
 	HookStopReason string
 	HookStopKind   string
 }
+
+// WorkDir identifies the executor's workspace at the time of the call.
+func (r ToolResult) WorkDir() string { return r.workDir }
 
 // NewSuccessResult creates a successful tool result.
 func NewSuccessResult(content string) ToolResult {

@@ -16,7 +16,7 @@ var readRuleTools = map[string]bool{
 }
 
 var editRuleTools = map[string]bool{
-	"edit": true, "write": true, "batch": true,
+	"edit": true, "write": true, "notebook_edit": true, "batch": true,
 	"refactor": true, "copy": true, "move": true, "delete": true, "mkdir": true,
 }
 
@@ -140,6 +140,10 @@ func scopedToolRuleMatches(
 	workDir string,
 	deny bool,
 ) bool {
+	return scopedToolRuleMatchesAt(ruleName, pattern, runtimeName, args, workDir, workDir, deny)
+}
+
+func scopedToolRuleMatchesAt(ruleName, pattern, runtimeName string, args map[string]any, workDir, patternDir string, deny bool) bool {
 	runtimeName = canonicalGrantToolName(runtimeName)
 	switch ruleName {
 	case "bash":
@@ -159,7 +163,7 @@ func scopedToolRuleMatches(
 		if !isPathRuleName(ruleName) {
 			return false
 		}
-		return pathRuleMatches(pattern, runtimeName, args, workDir, deny)
+		return pathRuleMatches(pattern, runtimeName, args, workDir, patternDir, deny)
 	}
 }
 
@@ -313,9 +317,15 @@ func pathRuleMatches(
 	runtimeName string,
 	args map[string]any,
 	workDir string,
+	patternDir string,
 	deny bool,
 ) bool {
-	targets, complete := permissionPathTargets(runtimeName, args, workDir)
+	targets, complete, padded := permissionPathTargets(runtimeName, args, workDir)
+	// Keep the conservative trimmed deny match without reusing it as an allow
+	// for tools that pass whitespace through to the filesystem.
+	if padded && !deny {
+		return false
+	}
 	if !complete || len(targets) == 0 {
 		// Refactor-like tools that cannot declare their affected files before
 		// execution never receive a scoped allow. A scoped deny remains a
@@ -324,11 +334,11 @@ func pathRuleMatches(
 	}
 	for _, target := range targets {
 		if deny && permissionOperationMayReachPattern(
-			pattern, target, workDir, runtimeName,
+			pattern, target, workDir, patternDir, runtimeName,
 		) {
 			return true
 		}
-		matched := permissionPathPatternMatches(pattern, target, workDir, deny)
+		matched := permissionPathPatternMatchesAt(pattern, target, workDir, patternDir, deny)
 		if deny && matched {
 			return true
 		}
@@ -339,14 +349,14 @@ func pathRuleMatches(
 	return !deny
 }
 
-func permissionOperationMayReachPattern(pattern, target, workDir, runtimeName string) bool {
+func permissionOperationMayReachPattern(pattern, target, workDir, patternDir, runtimeName string) bool {
 	if runtimeName == "read" {
 		return false
 	}
 	if !readRuleTools[runtimeName] && !editRuleTools[runtimeName] {
 		return false
 	}
-	absolutePattern, ok := absolutePermissionPattern(pattern, workDir)
+	absolutePattern, ok := absolutePermissionPattern(pattern, patternDir)
 	if !ok {
 		return false
 	}
@@ -400,79 +410,78 @@ func permissionPathWithin(path, root string) bool {
 		(relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)))
 }
 
-func permissionPathTargets(runtimeName string, args map[string]any, workDir string) ([]string, bool) {
-	stringArg := func(key string) (string, bool) {
-		value, ok := args[key].(string)
-		value = strings.TrimSpace(value)
-		return value, ok && value != ""
+func permissionPathTargets(runtimeName string, args map[string]any, workDir string) ([]string, bool, bool) {
+	padded := false
+	stringArg := func(arg any) (string, bool) {
+		value, ok := arg.(string)
+		trimmed := strings.TrimSpace(value)
+		padded = padded || value != trimmed
+		return trimmed, ok && trimmed != ""
 	}
 	switch runtimeName {
 	case "diff":
-		first, firstOK := stringArg("file1")
-		if second, ok := stringArg("file2"); ok {
-			return []string{first, second}, firstOK
+		first, firstOK := stringArg(args["file1"])
+		if second, ok := stringArg(args["file2"]); ok {
+			return []string{first, second}, firstOK, padded
 		}
-		return []string{first}, firstOK
+		return []string{first}, firstOK, padded
 	case "git_diff", "git_blame", "go_to_definition", "find_references", "go_search":
-		value, ok := stringArg("file")
-		return []string{value}, ok
+		value, ok := stringArg(args["file"])
+		return []string{value}, ok, padded
 	case "lsp":
-		value, ok := stringArg("filePath")
-		return []string{value}, ok
+		value, ok := stringArg(args["filePath"])
+		return []string{value}, ok, padded
 	case "read", "write", "edit":
-		value, ok := stringArg("file_path")
-		return []string{value}, ok
+		value, ok := stringArg(args["file_path"])
+		return []string{value}, ok, padded
+	case "notebook_edit":
+		value, ok := stringArg(args["notebook_path"])
+		return []string{value}, ok, padded
 	case "grep", "glob", "list_dir", "tree":
-		if value, ok := stringArg("path"); ok {
-			return []string{value}, true
+		if value, ok := stringArg(args["path"]); ok {
+			return []string{value}, true, padded
 		}
 		if runtimeName == "glob" {
-			if value, ok := stringArg("pattern"); ok {
+			if value, ok := stringArg(args["pattern"]); ok {
 				prefix := permissionGlobStaticPrefix(filepath.FromSlash(value))
 				if prefix != "." && prefix != string(filepath.Separator) {
-					return []string{filepath.Join(workDir, prefix)}, true
+					return []string{filepath.Join(workDir, prefix)}, true, padded
 				}
 			}
 		}
 		if strings.TrimSpace(workDir) != "" {
-			return []string{workDir}, true
+			return []string{workDir}, true, padded
 		}
-		return nil, false
+		return nil, false, padded
 	case "delete", "mkdir":
-		value, ok := stringArg("path")
-		return []string{value}, ok
+		value, ok := stringArg(args["path"])
+		return []string{value}, ok, padded
 	case "copy", "move":
-		source, sourceOK := stringArg("source")
-		destination, destinationOK := stringArg("destination")
-		return []string{source, destination}, sourceOK && destinationOK
+		source, sourceOK := stringArg(args["source"])
+		destination, destinationOK := stringArg(args["destination"])
+		return []string{source, destination}, sourceOK && destinationOK, padded
 	case "batch":
-		rawOperations, ok := args["operations"].([]any)
-		if !ok || len(rawOperations) == 0 {
-			return nil, false
-		}
-		targets := make([]string, 0, len(rawOperations))
-		for _, raw := range rawOperations {
-			operation, ok := raw.(map[string]any)
-			if !ok {
-				return nil, false
-			}
-			value, ok := operation["file_path"].(string)
-			value = strings.TrimSpace(value)
-			if !ok || value == "" {
-				return nil, false
-			}
-			targets = append(targets, value)
-		}
-		return targets, true
-	case "refactor":
-		return nil, false
+		// Batch acts on `files` and a glob `pattern`, whose matches are only
+		// known at execution. A model-supplied `operations` list is not what
+		// runs, so it can neither earn a scoped allow nor dodge a scoped deny:
+		// report the targets as unknown, like refactor.
+		return nil, false, padded
 	default:
-		return nil, false
+		return nil, false, padded
 	}
 }
 
 func permissionPathPatternMatches(pattern, target, workDir string, deny bool) bool {
-	absolutePattern, ok := absolutePermissionPattern(pattern, workDir)
+	return permissionPathPatternMatchesAt(pattern, target, workDir, workDir, deny)
+}
+
+func permissionPathPatternMatchesAt(pattern, target, workDir, patternDir string, deny bool) bool {
+	if !deny {
+		if matched, handled := matchesWorkspaceLiteralApproval(pattern, target, workDir, patternDir); handled {
+			return matched
+		}
+	}
+	absolutePattern, ok := absolutePermissionPattern(pattern, patternDir)
 	if !ok {
 		return false
 	}

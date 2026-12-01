@@ -101,7 +101,7 @@ func TestHTTPTransportSnapshotsHeaders(t *testing.T) {
 	}
 }
 
-func TestHTTPTransportRejectsOversizedSSEBatchWithoutPartialDelivery(t *testing.T) {
+func TestHTTPTransportBoundsStreamingNotificationQueue(t *testing.T) {
 	var body strings.Builder
 	for i := 0; i < maxHTTPQueuedMessages+1; i++ {
 		body.WriteString("data: {\"jsonrpc\":\"2.0\",\"method\":\"notify\"}\n\n")
@@ -131,8 +131,8 @@ func TestHTTPTransportRejectsOversizedSSEBatchWithoutPartialDelivery(t *testing.
 		_ = transport.Close()
 		t.Fatal("oversized SSE batch blocked Send")
 	}
-	if got := len(transport.recvChan); got != 0 {
-		t.Fatalf("oversized SSE batch partially dispatched %d messages", got)
+	if got := len(transport.recvChan); got != maxHTTPQueuedMessages {
+		t.Fatalf("streaming queue retained %d messages, want bounded %d", got, maxHTTPQueuedMessages)
 	}
 }
 
@@ -153,7 +153,7 @@ func TestHTTPTransportQueuesMaximumSSEBatch(t *testing.T) {
 	}
 	defer transport.Close()
 
-	if err := transport.Send(&JSONRPCMessage{ID: 1, Method: "tools/list"}); err != nil {
+	if err := transport.Send(&JSONRPCMessage{Method: "notifications/test"}); err != nil {
 		t.Fatalf("Send exact-capacity batch: %v", err)
 	}
 	if got := len(transport.recvChan); got != maxHTTPQueuedMessages {

@@ -369,8 +369,8 @@ func TestHTTPTransportAuth(t *testing.T) {
 
 // TestProtocolVersion tests protocol version constants
 func TestProtocolVersion(t *testing.T) {
-	if ProtocolVersion != "2024-11-05" {
-		t.Errorf("ProtocolVersion = %q, want %q", ProtocolVersion, "2024-11-05")
+	if ProtocolVersion != "2025-11-25" {
+		t.Errorf("ProtocolVersion = %q, want %q", ProtocolVersion, "2025-11-25")
 	}
 
 	// Verify JSON-RPC version in messages

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"gokin/internal/claudesources"
 	"gokin/internal/hooks"
 	"gokin/internal/permission"
 
@@ -41,10 +42,11 @@ var (
 
 // Root is one skill-discovery directory. Earlier roots have higher priority.
 type Root struct {
-	Path     string
-	Source   string
-	Boundary string // Optional trusted ancestor; Path may not resolve outside it.
-	Commands bool   // Legacy Claude command files rather than SKILL.md folders.
+	Path                string
+	Source              string
+	Boundary            string // Optional trusted ancestor; Path may not resolve outside it.
+	Commands            bool   // Legacy Claude command files rather than SKILL.md folders.
+	worktreeReadThrough bool
 }
 
 // Skill is one validated, immutable workflow loaded from SKILL.md.
@@ -123,6 +125,7 @@ type Catalog struct {
 	reloadMu         sync.Mutex
 	roots            []Root
 	additionalRoots  []Root // reloadMu; explicit registered repository roots
+	claudeSources    claudesources.Selection
 	skills           map[string]Skill
 	warnings         []string
 	metadata         [sha256.Size]byte
@@ -133,9 +136,14 @@ type Catalog struct {
 
 // NewCatalog creates and initially loads a catalog.
 func NewCatalog(roots []Root) *Catalog {
+	return NewCatalogWithClaudeSources(roots, 0)
+}
+
+func NewCatalogWithClaudeSources(roots []Root, sources claudesources.Selection) *Catalog {
 	c := &Catalog{
-		roots:  append([]Root(nil), roots...),
-		skills: make(map[string]Skill),
+		roots:         append([]Root(nil), roots...),
+		skills:        make(map[string]Skill),
+		claudeSources: sources,
 	}
 	c.Reload()
 	return c
@@ -145,30 +153,49 @@ func NewCatalog(roots []Root) *Catalog {
 // over project roots, matching Claude Code's user-over-project precedence;
 // native Gokin roots win over Claude-compatible roots at the same scope.
 func DefaultRoots(workDir string) []Root {
-	projectRoots := []Root{
-		{Path: filepath.Join(workDir, ".gokin", "skills"), Source: "project", Boundary: workDir},
-		{Path: filepath.Join(workDir, ".claude", "skills"), Source: "claude-project", Boundary: workDir},
-	}
+	return DefaultRootsWithClaudeSources(workDir, 0)
+}
 
+func DefaultRootsWithClaudeSources(workDir string, sources claudesources.Selection, additionalDirs ...string) []Root {
+	var roots, commandRoots []Root
 	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
-		return append(projectRoots, Root{Path: filepath.Join(workDir, ".claude", "commands"), Source: "claude-project", Boundary: workDir, Commands: true})
+	if err == nil && strings.TrimSpace(home) != "" {
+		configBase := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
+		if configBase == "" {
+			configBase = filepath.Join(home, ".config")
+		}
+		dir := filepath.Join(configBase, "gokin")
+		roots = append(roots, Root{Path: filepath.Join(dir, "skills"), Source: "global", Boundary: dir})
 	}
-	configBase := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
-	if configBase == "" {
-		configBase = filepath.Join(home, ".config")
+	if sources.Includes(claudesources.User) {
+		if dir, err := hooks.ClaudeUserSettingsDir(); err == nil {
+			roots = append(roots, Root{Path: filepath.Join(dir, "skills"), Source: "claude-global", Boundary: dir})
+			commandRoots = append(commandRoots, Root{Path: filepath.Join(dir, "commands"), Source: "claude-global", Boundary: dir, Commands: true})
+		}
 	}
-	claudeUserDir, claudeErr := hooks.ClaudeUserSettingsDir()
-	if claudeErr != nil {
-		claudeUserDir = filepath.Join(home, ".claude")
+	roots = append(roots, Root{Path: filepath.Join(workDir, ".gokin", "skills"), Source: "project", Boundary: workDir})
+	if sources.Includes(claudesources.Project) {
+		projectDirs := claudesources.RepositoryRoots(workDir)
+		if len(projectDirs) == 0 && workDir != "" {
+			projectDirs = []string{workDir}
+		}
+		for index, dir := range append(projectDirs, additionalDirs...) {
+			project := filepath.Join(dir, ".claude")
+			readThrough := index == len(projectDirs)-1
+			roots = append(roots, Root{Path: filepath.Join(project, "skills"), Source: "claude-project", Boundary: dir, worktreeReadThrough: readThrough})
+			commandRoots = append(commandRoots, Root{Path: filepath.Join(project, "commands"), Source: "claude-project", Boundary: dir, Commands: true, worktreeReadThrough: readThrough})
+		}
 	}
-	roots := append([]Root{
-		Root{Path: filepath.Join(configBase, "gokin", "skills"), Source: "global", Boundary: filepath.Join(configBase, "gokin")},
-		Root{Path: filepath.Join(claudeUserDir, "skills"), Source: "claude-global", Boundary: claudeUserDir},
-	}, projectRoots...)
-	return append(roots,
-		Root{Path: filepath.Join(claudeUserDir, "commands"), Source: "claude-global", Boundary: claudeUserDir, Commands: true},
-		Root{Path: filepath.Join(workDir, ".claude", "commands"), Source: "claude-project", Boundary: workDir, Commands: true})
+	return append(roots, commandRoots...)
+}
+
+func (root Root) discoveryRoot() Root {
+	if root.worktreeReadThrough {
+		kind := filepath.Base(root.Path)
+		root.Boundary = claudesources.WorktreeProjectRoot(root.Boundary, kind)
+		root.Path = filepath.Join(root.Boundary, ".claude", kind)
+	}
+	return root
 }
 
 // Reload rescans every root and atomically publishes a fresh snapshot. Broken
@@ -185,10 +212,12 @@ func (c *Catalog) SetAdditionalProjectRoots(directories []string) []string {
 	defer c.reloadMu.Unlock()
 	c.additionalRoots = nil
 	for _, directory := range directories {
-		c.additionalRoots = append(c.additionalRoots,
-			Root{Path: filepath.Join(directory, ".gokin", "skills"), Source: "project", Boundary: directory},
-			Root{Path: filepath.Join(directory, ".claude", "skills"), Source: "claude-project", Boundary: directory},
-			Root{Path: filepath.Join(directory, ".claude", "commands"), Source: "claude-project", Boundary: directory, Commands: true})
+		c.additionalRoots = append(c.additionalRoots, Root{Path: filepath.Join(directory, ".gokin", "skills"), Source: "project", Boundary: directory})
+		if c.claudeSources.Includes(claudesources.Project) {
+			c.additionalRoots = append(c.additionalRoots,
+				Root{Path: filepath.Join(directory, ".claude", "skills"), Source: "claude-project", Boundary: directory},
+				Root{Path: filepath.Join(directory, ".claude", "commands"), Source: "claude-project", Boundary: directory, Commands: true})
+		}
 	}
 	return c.reloadLocked()
 }
@@ -227,6 +256,7 @@ func (c *Catalog) reloadLocked() []string {
 	totalBytes := 0
 
 	for _, root := range append(append([]Root(nil), c.roots...), c.additionalRoots...) {
+		root = root.discoveryRoot()
 		root.Path = filepath.Clean(strings.TrimSpace(root.Path))
 		if root.Path == "." || seenRoots[root.Path] {
 			continue
@@ -378,6 +408,7 @@ func (c *Catalog) metadataFingerprint() [sha256.Size]byte {
 	var inline [4096]byte
 	metadata := inline[:0]
 	for _, root := range append(append([]Root(nil), c.roots...), c.additionalRoots...) {
+		root = root.discoveryRoot()
 		root.Path = filepath.Clean(strings.TrimSpace(root.Path))
 		metadata = appendFingerprintString(metadata, root.Path)
 		metadata = appendFingerprintString(metadata, root.Source)

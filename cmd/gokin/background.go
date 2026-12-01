@@ -19,6 +19,9 @@ import (
 	"gokin/internal/app"
 	backgroundstore "gokin/internal/background"
 	"gokin/internal/chat"
+	"gokin/internal/claudesources"
+	"gokin/internal/gitexec"
+	"gokin/internal/hooks"
 	"gokin/internal/lifecycle"
 	"gokin/internal/tools"
 
@@ -30,10 +33,16 @@ import (
 const backgroundJobEnv = "GOKIN_BACKGROUND_JOB_ID"
 
 type backgroundWorkerContext struct {
-	id    string
-	store *backgroundstore.Store
-	lease *backgroundstore.WorkerLease
-	trace *lifecycle.Trace
+	id                string
+	workDir           string
+	launchDir         string
+	hookWorktree      *chat.HookWorktreeBinding
+	managedWorktreeID string
+	store             *backgroundstore.Store
+	lease             *backgroundstore.WorkerLease
+	trace             *lifecycle.Trace
+	unlockWorktree    func() error
+	worktreeLease     *backgroundstore.WorkerLease
 }
 
 type steerableHeadlessRunner interface {
@@ -73,7 +82,51 @@ func beginBackgroundWorker(traces ...*lifecycle.Trace) (*backgroundWorkerContext
 		return nil, fmt.Errorf("publish background worker state: %w", err)
 	}
 	trace.IncludeLaunch(running.StartedAt)
-	return &backgroundWorkerContext{id: id, store: store, lease: lease, trace: trace}, nil
+	worker := &backgroundWorkerContext{
+		id: id, workDir: running.WorkDir, launchDir: running.LaunchDir, hookWorktree: running.HookWorktree,
+		managedWorktreeID: running.ManagedWorktreeID,
+		store:             store, lease: lease, trace: trace,
+	}
+	if running.LaunchDir != "" {
+		cwd, err := os.Getwd()
+		if err == nil {
+			err = worker.claimWorktree(cwd)
+		}
+		if err != nil {
+			worker.finish(err)
+			return nil, err
+		}
+	}
+	return worker, nil
+}
+
+func (w *backgroundWorkerContext) resolveWorkDir(ctx context.Context, cwd string) (string, error) {
+	if w.hookWorktree != nil {
+		if w.launchDir != w.hookWorktree.LaunchDir || (cwd != w.workDir && !w.hookWorktree.MatchesLaunch(cwd)) ||
+			!w.hookWorktree.MatchesCheckout(w.workDir) {
+			return "", fmt.Errorf("hook-created background worktree binding changed")
+		}
+		return w.workDir, nil
+	}
+	if cwd == w.workDir && w.launchDir == "" {
+		return cwd, nil
+	}
+	if w.launchDir == "" || (cwd != w.launchDir && cwd != w.workDir) {
+		return "", fmt.Errorf("background worker started from an unexpected directory")
+	}
+	gitCtx, cancel := worktreeGitContext(ctx)
+	defer cancel()
+	_, common, err := gitexec.WorktreeRepository(gitCtx, w.launchDir)
+	if err != nil || filepath.Dir(w.workDir) != managedWorktreeDir(common) || verifyManagedWorktree(w.workDir, common) != nil {
+		return "", fmt.Errorf("background checkout is no longer registered in the launch repository")
+	}
+	if w.managedWorktreeID != "" {
+		admin, _, err := gitexec.LinkedWorktreeDirectories(w.workDir)
+		if err != nil || readWorktreeIdentifier(admin, backgroundWorktreeIDFile) != w.managedWorktreeID {
+			return "", fmt.Errorf("managed background worktree identity changed")
+		}
+	}
+	return w.workDir, nil
 }
 
 func (w *backgroundWorkerContext) setSessionID(sessionID string) error {
@@ -93,6 +146,7 @@ func (w *backgroundWorkerContext) finish(runErr error) {
 		state, exitCode = backgroundstore.StateFailed, 1
 	}
 	w.trace.Phase("background_finalize")
+	w.releaseWorktree()
 	var timing func() lifecycle.Timing
 	if w.trace != nil {
 		timing = w.trace.Finish
@@ -306,29 +360,19 @@ func launchBackgroundSession(cmd *cobra.Command, args []string) error {
 	// deterministically invalid invocation still printed "Started …" and exited
 	// 0, and the failure only surfaced later inside the job's log — the
 	// launcher reported success for a run that could never happen.
-	if err := preflightBackgroundLaunch(cmd); err != nil {
+	launchDir, job, err := preflightBackgroundLaunch(cmd)
+	if err != nil {
 		return err
-	}
-
-	workDir, err := os.Getwd()
-	if err != nil {
-		return fmt.Errorf("resolve background work directory: %w", err)
-	}
-	workDir, err = filepath.Abs(workDir)
-	if err != nil {
-		return fmt.Errorf("resolve absolute background work directory: %w", err)
 	}
 	store, err := backgroundstore.NewStore()
 	if err != nil {
 		return fmt.Errorf("open background job store: %w", err)
 	}
-	initialSessionID := strings.TrimSpace(sessionID)
 	childArgs := backgroundChildArgs(rootInvocationArgs)
-	if initialSessionID == "" && resumeSession == "" && !continueLast {
-		initialSessionID = uuid.NewString()
-		childArgs = appendRootFlags(childArgs, "--session-id", initialSessionID)
+	if strings.TrimSpace(sessionID) == "" && job.SessionID != "" {
+		childArgs = appendRootFlags(childArgs, "--session-id", job.SessionID)
 	}
-	job, err := startDetachedBackgroundJob(store, workDir, initialSessionID, "", childArgs)
+	job, err = startDetachedBackgroundJob(store, launchDir, job, childArgs)
 	if err != nil {
 		return err
 	}
@@ -341,9 +385,9 @@ func launchBackgroundSession(cmd *cobra.Command, args []string) error {
 // worker will run, so a typo fails at the launcher instead of becoming a
 // "Started" job that immediately dies. It deliberately reuses runApp's own
 // validators rather than restating the rules, so the two paths cannot drift.
-// Anything environment-dependent (credentials, config load, app construction)
-// stays the child's job — it may legitimately differ by the time it runs.
-func preflightBackgroundLaunch(cmd *cobra.Command) error {
+// Resolve the worktree before detaching so launch and respawn share the same
+// durable workspace. Provider configuration and app construction stay in the worker.
+func preflightBackgroundLaunch(cmd *cobra.Command) (string, backgroundstore.Job, error) {
 	flagChanged := func(name string, nonEmptyFallback bool) bool {
 		if cmd == nil {
 			return nonEmptyFallback
@@ -351,15 +395,15 @@ func preflightBackgroundLaunch(cmd *cobra.Command) error {
 		return cmd.Flags().Changed(name)
 	}
 	if err := validateHeadlessExecutionLimits(true, headlessTurns, headlessLimit, headlessBudget); err != nil {
-		return err
+		return "", backgroundstore.Job{}, err
 	}
 	mode, err := resolveCLIPermissionMode(permissionMode, skipPermissions)
 	if err != nil {
-		return err
+		return "", backgroundstore.Job{}, err
 	}
 	ceiling, err := tools.ExpandToolPresets(toolCeiling)
 	if err != nil {
-		return err
+		return "", backgroundstore.Job{}, err
 	}
 	if _, err := resolveCLIDebug(cliDebugFlags{
 		debug:        debugCategories,
@@ -367,14 +411,14 @@ func preflightBackgroundLaunch(cmd *cobra.Command) error {
 		file:         debugFile,
 		debugFileSet: flagChanged("debug-file", debugFile != ""),
 	}); err != nil {
-		return err
+		return "", backgroundstore.Job{}, err
 	}
 	// A detached worker always emits stream-json, so validate the schema
 	// against the format the child will actually run with.
 	if _, err := resolveCLIJSONSchema(
 		true, app.HeadlessOutputStreamJSON, jsonSchema, flagChanged("json-schema", jsonSchema != ""),
 	); err != nil {
-		return err
+		return "", backgroundstore.Job{}, err
 	}
 	if _, err := resolveCLISystemPrompt(cliSystemPromptFlags{
 		replacement:     systemPrompt,
@@ -386,38 +430,101 @@ func preflightBackgroundLaunch(cmd *cobra.Command) error {
 		appendFile:      appendSystemFile,
 		appendFileSet:   flagChanged("append-system-prompt-file", appendSystemFile != ""),
 	}); err != nil {
-		return err
+		return "", backgroundstore.Job{}, err
 	}
 	if _, err := resolveCLIAllowedToolRules(append(
 		append([]string(nil), allowedTools...), allowedToolsCompat...,
 	)); err != nil {
-		return err
+		return "", backgroundstore.Job{}, err
 	}
 	denies, err := resolveCLIDeniedToolRules(append(
 		append([]string(nil), deniedTools...), deniedToolsCompat...,
 	))
 	if err != nil {
-		return err
+		return "", backgroundstore.Job{}, err
 	}
 	resumeID, err := validateResumeSelection(continueLast, resumeSession)
 	if err != nil {
-		return err
+		return "", backgroundstore.Job{}, err
 	}
-	if _, err := validateNewSessionSelection(sessionID, continueLast, resumeID, forkSession); err != nil {
-		return err
+	initialSessionID, err := validateNewSessionSelection(sessionID, continueLast, resumeID, forkSession)
+	if err != nil {
+		return "", backgroundstore.Job{}, err
 	}
 	if err := validateSessionPersistenceFlags(noSessionPersistence, continueLast, resumeID, forkSession); err != nil {
-		return err
+		return "", backgroundstore.Job{}, err
 	}
-	workDir, err := os.Getwd()
+	launchDir, err := os.Getwd()
 	if err != nil {
-		return err
+		return "", backgroundstore.Job{}, err
 	}
-	state, err := loadRunPolicySession(resumeID, continueLast, workDir)
+	workDir := launchDir
+	job := backgroundstore.Job{SessionID: initialSessionID}
+	if job.SessionID == "" && resumeID == "" && !continueLast {
+		job.SessionID = uuid.NewString()
+	}
+	ctx := context.Background()
+	if cmd != nil && cmd.Context() != nil {
+		ctx = cmd.Context()
+	}
+	explicitWorktree := flagChanged("worktree", false)
+	if explicitWorktree {
+		sources, err := launchClaudeSettingSources(cmd)
+		if err != nil {
+			return "", backgroundstore.Job{}, err
+		}
+		var settings claudesources.FlagSettings
+		if flagChanged("settings", claudeFlagSettings != "") {
+			settings, err = claudesources.LoadFlagSettings(claudeFlagSettings)
+			if err != nil {
+				return "", backgroundstore.Job{}, err
+			}
+		}
+		cfg, err := loadConfiguredConfig(cfgFile)
+		if err != nil {
+			return "", backgroundstore.Job{}, err
+		}
+		if err := applyBashIsolationOverrides(cfg, allowNetwork, requireSandbox || settings.SandboxEnabled, noSandbox); err != nil {
+			return "", backgroundstore.Job{}, err
+		}
+		preserveExisting := cfg.Tools.Bash.Sandbox || cfg.Tools.Bash.RequireSandbox || resumeID != "" || continueLast
+		flagHooks, err := hooks.PrepareClaudeFlagHooks(settings.Hooks)
+		if err != nil {
+			return "", backgroundstore.Job{}, err
+		}
+		applyBareRunConfig(cfg, bare)
+		hookSessionID := job.SessionID
+		if hookSessionID == "" {
+			hookSessionID = resumeID
+		}
+		if hookSessionID == "" {
+			hookSessionID = uuid.NewString()
+		}
+		hookCtx := hooks.ContextWithRuntimeInfo(ctx, hooks.RuntimeInfo{
+			SessionID: hookSessionID, ProjectDir: launchDir, PermissionMode: string(mode),
+		})
+		var hookCreated bool
+		workDir, hookCreated, err = launchWorktreeWithHooks(hookCtx, launchDir, launchWorktreeName, sources, settings, flagHooks, cfg, preserveExisting, true)
+		if err != nil {
+			return "", backgroundstore.Job{}, err
+		}
+		if hookCreated {
+			job.HookWorktree, err = chat.NewHookWorktreeBinding(launchDir, workDir)
+			if err != nil {
+				return "", backgroundstore.Job{}, fmt.Errorf("bind hook-created background worktree: %w", err)
+			}
+			job.LaunchDir = job.HookWorktree.LaunchDir
+		}
+	}
+	workDir, state, err := loadLaunchWorkspacePolicy(ctx, workDir, resumeID, continueLast, !explicitWorktree, !explicitWorktree, !explicitWorktree)
 	if err != nil {
-		return err
+		return "", backgroundstore.Job{}, err
 	}
 	if state != nil {
+		if state.HookWorktree != nil && state.WorkDir == workDir {
+			job.HookWorktree = state.HookWorktree
+			job.LaunchDir = state.HookWorktree.LaunchDir
+		}
 		if mode == cliPermissionInherit {
 			// Preflight validates saved policy; the worker resolves inherited
 			// mode against its loaded config before constructing the app.
@@ -427,35 +534,34 @@ func preflightBackgroundLaunch(cmd *cobra.Command) error {
 			ToolCeiling: ceiling, DeniedRules: denies, PermissionMode: string(mode),
 		}, resetSessionPolicy)
 	}
-	return err
+	job.WorkDir = workDir
+	return launchDir, job, err
 }
 
 func startDetachedBackgroundJob(
 	store *backgroundstore.Store,
-	workDir, initialSessionID, parentJobID string,
-	childArgs []string,
+	launchDir string, job backgroundstore.Job, childArgs []string,
 ) (backgroundstore.Job, error) {
 	if store == nil {
 		return backgroundstore.Job{}, fmt.Errorf("background store is not initialized")
 	}
-	info, err := os.Stat(workDir)
+	info, err := os.Stat(job.WorkDir)
 	if err != nil {
 		return backgroundstore.Job{}, fmt.Errorf("inspect background work directory: %w", err)
 	}
 	if !info.IsDir() {
-		return backgroundstore.Job{}, fmt.Errorf("background work directory %q is not a directory", workDir)
+		return backgroundstore.Job{}, fmt.Errorf("background work directory %q is not a directory", job.WorkDir)
 	}
 	if len(childArgs) == 0 {
 		return backgroundstore.Job{}, fmt.Errorf("background worker arguments are empty")
 	}
 	jobID := backgroundstore.NewJobID()
-	job := backgroundstore.Job{
-		ID:          jobID,
-		ParentJobID: parentJobID,
-		SessionID:   initialSessionID,
-		State:       backgroundstore.StateStarting,
-		WorkDir:     workDir,
-		StartedAt:   time.Now(),
+	job.ID, job.State, job.StartedAt = jobID, backgroundstore.StateStarting, time.Now()
+	if job.LaunchDir == "" && launchDir != job.WorkDir {
+		job.LaunchDir = launchDir
+	}
+	if err := reserveBackgroundJobWorktree(store, launchDir, &job); err != nil {
+		return backgroundstore.Job{}, fmt.Errorf("reserve background worktree: %w", err)
 	}
 	if err := store.Create(job); err != nil {
 		return backgroundstore.Job{}, fmt.Errorf("create background job: %w", err)
@@ -490,11 +596,15 @@ func startDetachedBackgroundJob(
 		return backgroundstore.Job{}, fmt.Errorf("resolve current executable: %w", err)
 	}
 	child := exec.Command(executable, childArgs...)
-	child.Dir = workDir
+	child.Dir = launchDir
 	child.Stdin = devNull
 	child.Stdout = stdout
 	child.Stderr = stderr
-	child.Env = replaceEnvironmentValue(os.Environ(), backgroundJobEnv, jobID)
+	// os/exec only rewrites PWD when Env is nil. Without this the worker
+	// inherits the launcher's PWD, os.Getwd falls back to the physical path, and
+	// a job recorded under a symlinked directory (macOS /tmp) no longer matches
+	// its own recorded directory when respawned from elsewhere.
+	child.Env = replaceEnvironmentValue(replaceEnvironmentValue(os.Environ(), "PWD", launchDir), backgroundJobEnv, jobID)
 	configureDetachedProcess(child)
 	startErr := child.Start()
 	_ = devNull.Close()
@@ -797,7 +907,11 @@ func newBackgroundRespawnCmd() *cobra.Command {
 				initialSessionID = ""
 			}
 			job, err := startDetachedBackgroundJob(
-				store, source.WorkDir, initialSessionID, source.ID, childArgs)
+				store, source.WorkDir, backgroundstore.Job{
+					WorkDir: source.WorkDir, LaunchDir: source.LaunchDir, HookWorktree: source.HookWorktree,
+					ManagedWorktreeID: source.ManagedWorktreeID,
+					SessionID:         initialSessionID, ParentJobID: source.ID,
+				}, childArgs)
 			if err != nil {
 				return err
 			}

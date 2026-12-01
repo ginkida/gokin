@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 
@@ -11,18 +12,22 @@ import (
 
 // DynamicAgentType represents a user-defined agent type.
 type DynamicAgentType struct {
-	Name            string   `json:"name"`
-	Description     string   `json:"description"`
-	AllowedTools    []string `json:"allowed_tools"`
-	SystemPrompt    string   `json:"system_prompt"`
-	Priority        int      `json:"priority"` // Higher = evaluated first
-	Model           string   `json:"model,omitempty"`
-	Effort          string   `json:"effort,omitempty"`
-	MaxTurns        int      `json:"max_turns,omitempty"`
-	DisallowedTools []string `json:"disallowed_tools,omitempty"`
-	ToolsSpecified  bool     `json:"tools_specified,omitempty"`
-	plugin          *hooks.ClaudePlugin
-	pluginManager   *hooks.Manager
+	Name              string   `json:"name"`
+	Description       string   `json:"description"`
+	AllowedTools      []string `json:"allowed_tools"`
+	AllowedAgentTypes []string `json:"allowed_agent_types,omitempty"`
+	SystemPrompt      string   `json:"system_prompt"`
+	InitialPrompt     string   `json:"initial_prompt,omitempty"`
+	Priority          int      `json:"priority"` // Higher = evaluated first
+	Model             string   `json:"model,omitempty"`
+	Effort            string   `json:"effort,omitempty"`
+	MaxTurns          int      `json:"max_turns,omitempty"`
+	Isolation         string   `json:"isolation,omitempty"`
+	DisallowedTools   []string `json:"disallowed_tools,omitempty"`
+	ToolsSpecified    bool     `json:"tools_specified,omitempty"`
+	claudeDefinition  bool
+	plugin            *hooks.ClaudePlugin
+	pluginManager     *hooks.Manager
 
 	// Source records where the type was defined: "runtime"
 	// (/register-agent-type), "project" (<workDir>/.gokin/agents/*.md) or
@@ -32,15 +37,22 @@ type DynamicAgentType struct {
 
 // AgentTypeRegistry manages both built-in and dynamic agent types.
 type AgentTypeRegistry struct {
-	builtin           map[AgentType]bool
-	dynamic           map[string]*DynamicAgentType
-	revision          uint64
-	mu                sync.RWMutex
-	pluginMu          sync.Mutex
-	pluginManager     *hooks.Manager
-	pluginTypes       map[string]*DynamicAgentType
-	pluginFingerprint string
-	pluginWarnings    []string
+	builtin               map[AgentType]bool
+	dynamic               map[string]*DynamicAgentType
+	revision              uint64
+	mu                    sync.RWMutex
+	pluginMu              sync.Mutex
+	pluginManager         *hooks.Manager
+	pluginTypes           map[string]*DynamicAgentType
+	pluginFingerprint     string
+	pluginWarnings        []string
+	claudeFilesMu         sync.Mutex
+	claudeFiles           *claudeAgentFiles
+	claudeFileTypes       map[string]*DynamicAgentType
+	hiddenClaudeTypes     map[string]bool
+	claudeCLITypes        map[string]*DynamicAgentType
+	claudeSDKTypes        map[string]*DynamicAgentType
+	claudeSideloadBlocked bool
 }
 
 // NewAgentTypeRegistry creates a new registry with built-in types.
@@ -101,18 +113,63 @@ func (r *AgentTypeRegistry) UnregisterDynamic(name string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if _, ok := r.dynamic[name]; !ok {
+	claudeType := r.claudeFileTypes[name] != nil || (!r.claudeSideloadBlocked && (r.claudeCLITypes[name] != nil || r.claudeSDKTypes[name] != nil))
+	if r.dynamic[name] == nil && (!claudeType || r.hiddenClaudeTypes[name]) {
 		return fmt.Errorf("dynamic type not found: %s", name)
 	}
-
 	delete(r.dynamic, name)
+	if claudeType {
+		if r.hiddenClaudeTypes == nil {
+			r.hiddenClaudeTypes = make(map[string]bool)
+		}
+		r.hiddenClaudeTypes[name] = true
+	}
 	r.revision++
 	return nil
 }
 
+func (r *AgentTypeRegistry) refreshAgentTypes() {
+	r.refreshClaudeAgentFiles()
+	r.refreshPluginAgents()
+}
+
+func (r *AgentTypeRegistry) dynamicTypeLocked(name string) *DynamicAgentType {
+	if dt := r.dynamic[name]; dt != nil {
+		return dt
+	}
+	if !r.hiddenClaudeTypes[name] {
+		file := r.claudeFileTypes[name]
+		if file != nil && file.Source == "claude:managed" {
+			return file
+		}
+		if !r.claudeSideloadBlocked {
+			if dt := r.claudeSDKTypes[name]; dt != nil {
+				return dt
+			}
+			if dt := r.claudeCLITypes[name]; dt != nil {
+				return dt
+			}
+		}
+		if file != nil {
+			return file
+		}
+	}
+	return r.pluginTypes[name]
+}
+
+func (r *AgentTypeRegistry) eachDynamicTypeLocked(yield func(*DynamicAgentType)) {
+	for _, layer := range []map[string]*DynamicAgentType{r.dynamic, r.claudeCLITypes, r.claudeSDKTypes, r.claudeFileTypes, r.pluginTypes} {
+		for name, dt := range layer {
+			if !r.builtin[AgentType(name)] && r.dynamicTypeLocked(name) == dt {
+				yield(dt)
+			}
+		}
+	}
+}
+
 // AgentTypeRevision is a cache coherency token for TaskTool declarations.
 func (r *AgentTypeRegistry) AgentTypeRevision() uint64 {
-	r.refreshPluginAgents()
+	r.refreshAgentTypes()
 	r.mu.RLock()
 	revision := r.revision
 	r.mu.RUnlock()
@@ -121,15 +178,15 @@ func (r *AgentTypeRegistry) AgentTypeRevision() uint64 {
 
 // GetDynamic returns a dynamic agent type by name.
 func (r *AgentTypeRegistry) GetDynamic(name string) (*DynamicAgentType, bool) {
-	r.refreshPluginAgents()
+	r.refreshAgentTypes()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	dt, ok := r.dynamic[name]
-	if !ok {
-		dt, ok = r.pluginTypes[name]
+	if r.builtin[AgentType(name)] {
+		return nil, false
 	}
-	return cloneDynamicAgentType(dt), ok
+	dt := r.dynamicTypeLocked(name)
+	return cloneDynamicAgentType(dt), dt != nil
 }
 
 // IsBuiltin checks if a type is a built-in type.
@@ -141,42 +198,37 @@ func (r *AgentTypeRegistry) IsBuiltin(name string) bool {
 
 // IsDynamic checks if a type is a dynamic type.
 func (r *AgentTypeRegistry) IsDynamic(name string) bool {
-	r.refreshPluginAgents()
+	r.refreshAgentTypes()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.dynamic[name] != nil || r.pluginTypes[name] != nil
+	return !r.builtin[AgentType(name)] && r.dynamicTypeLocked(name) != nil
 }
 
 // Exists checks if a type (built-in or dynamic) exists.
 func (r *AgentTypeRegistry) Exists(name string) bool {
-	r.refreshPluginAgents()
+	r.refreshAgentTypes()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.builtin[AgentType(name)] || r.dynamic[name] != nil || r.pluginTypes[name] != nil
+	return r.builtin[AgentType(name)] || r.dynamicTypeLocked(name) != nil
 }
 
 // ListDynamic returns all dynamic agent types.
 func (r *AgentTypeRegistry) ListDynamic() []*DynamicAgentType {
-	r.refreshPluginAgents()
+	r.refreshAgentTypes()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
 	types := make([]*DynamicAgentType, 0, len(r.dynamic))
-	for _, dt := range r.dynamic {
+	r.eachDynamicTypeLocked(func(dt *DynamicAgentType) {
 		types = append(types, cloneDynamicAgentType(dt))
-	}
-	for name, dt := range r.pluginTypes {
-		if r.dynamic[name] == nil {
-			types = append(types, cloneDynamicAgentType(dt))
-		}
-	}
+	})
 	sort.Slice(types, func(i, j int) bool { return types[i].Name < types[j].Name })
 	return types
 }
 
 // ListAll returns all agent type names (both built-in and dynamic).
 func (r *AgentTypeRegistry) ListAll() []string {
-	r.refreshPluginAgents()
+	r.refreshAgentTypes()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -185,14 +237,9 @@ func (r *AgentTypeRegistry) ListAll() []string {
 	for t := range r.builtin {
 		names = append(names, string(t))
 	}
-	for name := range r.dynamic {
-		names = append(names, name)
-	}
-	for name := range r.pluginTypes {
-		if r.dynamic[name] == nil {
-			names = append(names, name)
-		}
-	}
+	r.eachDynamicTypeLocked(func(dt *DynamicAgentType) {
+		names = append(names, dt.Name)
+	})
 
 	sort.Strings(names)
 	return names
@@ -203,7 +250,7 @@ func (r *AgentTypeRegistry) ListAll() []string {
 // and descriptions prevents a concurrent registration from producing a mixed
 // declaration (for example, an enum entry with an empty description).
 func (r *AgentTypeRegistry) SnapshotAgentTypes() []tools.AgentTypeDefinition {
-	r.refreshPluginAgents()
+	r.refreshAgentTypes()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -214,17 +261,9 @@ func (r *AgentTypeRegistry) SnapshotAgentTypes() []tools.AgentTypeDefinition {
 			Description: builtinAgentTypeDescription(agentType),
 		})
 	}
-	for _, dynamicType := range r.dynamic {
-		types = append(types, tools.AgentTypeDefinition{
-			Name:        dynamicType.Name,
-			Description: dynamicType.Description,
-		})
-	}
-	for name, dt := range r.pluginTypes {
-		if r.dynamic[name] == nil {
-			types = append(types, tools.AgentTypeDefinition{Name: dt.Name, Description: dt.Description, Model: dt.Model, MaxTurns: dt.MaxTurns})
-		}
-	}
+	r.eachDynamicTypeLocked(func(dt *DynamicAgentType) {
+		types = append(types, tools.AgentTypeDefinition{Name: dt.Name, Description: dt.Description, Model: dt.Model, MaxTurns: dt.MaxTurns})
+	})
 	sort.Slice(types, func(i, j int) bool { return types[i].Name < types[j].Name })
 	return types
 }
@@ -280,6 +319,7 @@ func cloneDynamicAgentType(dt *DynamicAgentType) *DynamicAgentType {
 	}
 	clone := *dt
 	clone.AllowedTools = append([]string(nil), dt.AllowedTools...)
+	clone.AllowedAgentTypes = slices.Clone(dt.AllowedAgentTypes)
 	clone.DisallowedTools = append([]string(nil), dt.DisallowedTools...)
 	return &clone
 }

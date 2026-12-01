@@ -1,0 +1,283 @@
+{
+  "schema_version": 1,
+  "reference_date": "2026-11-16",
+  "reference": "https://code.claude.com/docs/en/hooks",
+  "scope": "Current documented event names and Gokin parser handler acceptance only. Recognition does not establish payload, decisions, matching, lifecycle or process compatibility.",
+  "parser_evidence": "internal/hooks/claude.go",
+  "documented_events": 33,
+  "recognized_events": 14,
+  "unsupported_events": 19,
+  "caveats": [
+    "SubagentStop is accepted from Claude settings; skill-level definitions reject it.",
+    "Full per-event field, timeout, matching and decision contracts still require audit.",
+    "Real Claude project and live-model acceptance remain open.",
+    "PreCompact/PostCompact have local model-backed full/incremental summary lifecycle tests; hard truncation honors PreCompact and model-backed overflow recovery has local lifecycle/exchange coverage; idle compaction and external/live acceptance remain open."
+  ],
+  "events": [
+    {
+      "event": "SessionStart",
+      "parser_status": "recognized",
+      "accepted_parser_handlers": [
+        "command",
+        "mcp_tool"
+      ],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "Setup",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "UserPromptSubmit",
+      "parser_status": "recognized",
+      "accepted_parser_handlers": [
+        "command",
+        "http",
+        "mcp_tool",
+        "prompt",
+        "agent"
+      ],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "UserPromptExpansion",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "PreToolUse",
+      "parser_status": "recognized",
+      "accepted_parser_handlers": [
+        "command",
+        "http",
+        "mcp_tool",
+        "prompt",
+        "agent"
+      ],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "PermissionRequest",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "PermissionDenied",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "PostToolUse",
+      "parser_status": "recognized",
+      "accepted_parser_handlers": [
+        "command",
+        "http",
+        "mcp_tool",
+        "prompt",
+        "agent"
+      ],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "PostToolUseFailure",
+      "parser_status": "recognized",
+      "accepted_parser_handlers": [
+        "command",
+        "http",
+        "mcp_tool",
+        "prompt",
+        "agent"
+      ],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "PostToolBatch",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "Notification",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "MessageDisplay",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "SubagentStart",
+      "parser_status": "recognized",
+      "accepted_parser_handlers": [
+        "command",
+        "http",
+        "mcp_tool"
+      ],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "SubagentStop",
+      "parser_status": "recognized",
+      "accepted_parser_handlers": [
+        "command",
+        "http",
+        "mcp_tool",
+        "prompt",
+        "agent"
+      ],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "TaskCreated",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "TaskCompleted",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "Stop",
+      "parser_status": "recognized",
+      "accepted_parser_handlers": [
+        "command",
+        "http",
+        "mcp_tool",
+        "prompt",
+        "agent"
+      ],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "StopFailure",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "TeammateIdle",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "InstructionsLoaded",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "ConfigChange",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "CwdChanged",
+      "parser_status": "recognized",
+      "accepted_parser_handlers": [
+        "command",
+        "http",
+        "mcp_tool"
+      ],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "DirectoryAdded",
+      "parser_status": "recognized",
+      "accepted_parser_handlers": [
+        "command",
+        "http",
+        "mcp_tool"
+      ],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "FileChanged",
+      "parser_status": "recognized",
+      "accepted_parser_handlers": [
+        "command",
+        "http",
+        "mcp_tool"
+      ],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "WorktreeCreate",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "WorktreeRemove",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "PreCompact",
+      "parser_status": "recognized",
+      "accepted_parser_handlers": [
+        "command",
+        "http",
+        "mcp_tool"
+      ],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "PostCompact",
+      "parser_status": "recognized",
+      "accepted_parser_handlers": [
+        "command",
+        "http",
+        "mcp_tool"
+      ],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "PreModelSwitch",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "PostModelSwitch",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "Elicitation",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "ElicitationResult",
+      "parser_status": "unsupported",
+      "accepted_parser_handlers": [],
+      "acceptance": "not_claimed_by_inventory"
+    },
+    {
+      "event": "SessionEnd",
+      "parser_status": "recognized",
+      "accepted_parser_handlers": [
+        "command",
+        "http",
+        "mcp_tool"
+      ],
+      "acceptance": "not_claimed_by_inventory"
+    }
+  ]
+}

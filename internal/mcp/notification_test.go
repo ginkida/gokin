@@ -9,40 +9,45 @@ import (
 
 // fakeTransport is an in-memory Transport for tests. Send/Receive use
 // buffered channels so an integration-test server can drive the exchange.
-// Close signals the receive loop to exit with io.EOF.
+// Close signals all operations through done; data channels stay open so a
+// concurrent send cannot race with channel closure.
 type fakeTransport struct {
 	sent     chan *JSONRPCMessage // client → server
 	incoming chan *JSONRPCMessage // server → client
 	closeMu  sync.Mutex
 	closed   bool
+	done     chan struct{}
 }
 
 func newFakeTransport() *fakeTransport {
 	return &fakeTransport{
 		sent:     make(chan *JSONRPCMessage, 32),
 		incoming: make(chan *JSONRPCMessage, 32),
+		done:     make(chan struct{}),
 	}
 }
 
 func (t *fakeTransport) Send(msg *JSONRPCMessage) error {
-	t.closeMu.Lock()
-	if t.closed {
-		t.closeMu.Unlock()
+	select {
+	case <-t.done:
 		return io.ErrClosedPipe
+	default:
 	}
-	t.closeMu.Unlock()
-	// Blocking send — server may take a moment to drain. 32-slot buffer
-	// should handle realistic bursts without ever reaching this path.
-	t.sent <- msg
-	return nil
+	select {
+	case <-t.done:
+		return io.ErrClosedPipe
+	case t.sent <- msg:
+		return nil
+	}
 }
 
 func (t *fakeTransport) Receive() (*JSONRPCMessage, error) {
-	msg, ok := <-t.incoming
-	if !ok {
+	select {
+	case <-t.done:
 		return nil, io.EOF
+	case msg := <-t.incoming:
+		return msg, nil
 	}
-	return msg, nil
 }
 
 func (t *fakeTransport) Close() error {
@@ -50,8 +55,7 @@ func (t *fakeTransport) Close() error {
 	defer t.closeMu.Unlock()
 	if !t.closed {
 		t.closed = true
-		close(t.incoming)
-		close(t.sent)
+		close(t.done)
 	}
 	return nil
 }
@@ -59,13 +63,17 @@ func (t *fakeTransport) Close() error {
 // feed enqueues a message for the client to receive. Safe to call from any
 // goroutine; returns false if the transport is already closed.
 func (t *fakeTransport) feed(msg *JSONRPCMessage) bool {
-	t.closeMu.Lock()
-	defer t.closeMu.Unlock()
-	if t.closed {
+	select {
+	case <-t.done:
 		return false
+	default:
 	}
-	t.incoming <- msg
-	return true
+	select {
+	case <-t.done:
+		return false
+	case t.incoming <- msg:
+		return true
+	}
 }
 
 // ─── SetNotificationHandler fires on incoming notification ──────────────

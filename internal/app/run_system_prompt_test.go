@@ -137,7 +137,7 @@ func TestPrepareHeadlessRuntimeKeepsRunPromptClientOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	application.prepareHeadlessRuntime()
+	application.prepareHeadlessRuntime(false)
 
 	if !strings.Contains(mock.SystemInstruction(), "HEADLESS-RUN-ONLY") {
 		t.Fatalf("headless client prompt = %q", mock.SystemInstruction())

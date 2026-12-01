@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"gokin/internal/fileutil"
@@ -16,8 +17,21 @@ import (
 
 // TaskOutputTool retrieves output from background tasks (both shell and agent tasks).
 type TaskOutputTool struct {
-	manager *tasks.Manager
-	runner  AgentRunner // For agent tasks
+	manager  *tasks.Manager
+	runner   AgentRunner // For agent tasks
+	remote   RemoteTaskRunner
+	remoteMu sync.RWMutex
+}
+
+func (t *TaskOutputTool) SetRemoteRunner(runner RemoteTaskRunner) {
+	t.remoteMu.Lock()
+	t.remote = runner
+	t.remoteMu.Unlock()
+}
+func (t *TaskOutputTool) remoteRunner() RemoteTaskRunner {
+	t.remoteMu.RLock()
+	defer t.remoteMu.RUnlock()
+	return t.remote
 }
 
 // Keep each incremental page below the normal tool-result compaction limit.
@@ -62,7 +76,7 @@ func (t *TaskOutputTool) Declaration() *genai.FunctionDeclaration {
 			Properties: map[string]*genai.Schema{
 				"task_id": {
 					Type:        genai.TypeString,
-					Description: "ID of the task to get output from. If not provided, lists all tasks. Supports both shell task IDs and agent IDs (as returned by the task tool).",
+					Description: "ID of a shell, agent or MCP background task. Use action='list' to see available IDs.",
 				},
 				"action": {
 					Type:        genai.TypeString,
@@ -161,6 +175,10 @@ func taskOutputWaitTimeout(args map[string]any) time.Duration {
 }
 
 func (t *TaskOutputTool) getTaskOutput(ctx context.Context, taskID string, block bool, timeout time.Duration, offset int64, incrementalRead bool) (ToolResult, error) {
+	remote := t.remoteRunner()
+	if remoteOwnsTask(remote, taskID) {
+		return getRemoteTaskOutput(ctx, remote, taskID, block, timeout, offset)
+	}
 	if runnerOwnsAgent(t.runner, taskID) {
 		return t.getAgentOutput(ctx, taskID, block, timeout, offset, incrementalRead)
 	}
@@ -457,6 +475,7 @@ func (t *TaskOutputTool) readAgentOutputFromFile(result AgentResult, offset int6
 			"next_offset": offset,
 			"total_bytes": stat.Size(),
 		})
+		addAgentWorktreeData(&toolResult, result.WorktreePath)
 		return withAgentPolicyBlock(toolResult, result.PolicyBlock), nil
 	}
 
@@ -489,6 +508,7 @@ func (t *TaskOutputTool) readAgentOutputFromFile(result AgentResult, offset int6
 		"total_bytes": stat.Size(),
 		"output":      newOutput,
 	})
+	addAgentWorktreeData(&toolResult, result.WorktreePath)
 	return withAgentPolicyBlock(toolResult, result.PolicyBlock), nil
 }
 
@@ -499,6 +519,9 @@ func (t *TaskOutputTool) formatAgentResult(result AgentResult) ToolResult {
 	fmt.Fprintf(&builder, "Type: %s\n", result.Type)
 	fmt.Fprintf(&builder, "Status: %s\n", result.Status)
 	fmt.Fprintf(&builder, "Duration: %s\n", result.Duration)
+	if result.WorktreePath != "" {
+		fmt.Fprintf(&builder, "Worktree: %s\n", result.WorktreePath)
+	}
 
 	if result.Error != "" {
 		fmt.Fprintf(&builder, "Error: %s\n", result.Error)
@@ -518,6 +541,9 @@ func (t *TaskOutputTool) formatAgentResult(result AgentResult) ToolResult {
 		"duration":  result.Duration.String(),
 		"completed": result.Completed,
 		"running":   result.Status == "running",
+	}
+	if result.WorktreePath != "" {
+		data["worktree_path"] = result.WorktreePath
 	}
 
 	// Include output file info for incremental reading
@@ -554,7 +580,11 @@ func (t *TaskOutputTool) listTasks() (ToolResult, error) {
 		}
 	}
 
-	totalCount = len(shellTasks) + len(agentTasks)
+	var remoteTasks []RemoteTaskInfo
+	if remote := t.remoteRunner(); remote != nil {
+		remoteTasks = remote.ListRemoteTasks()
+	}
+	totalCount = len(shellTasks) + len(agentTasks) + len(remoteTasks)
 
 	if totalCount == 0 {
 		return NewSuccessResult("No background tasks"), nil
@@ -595,6 +625,12 @@ func (t *TaskOutputTool) listTasks() (ToolResult, error) {
 		}
 	}
 
+	if len(remoteTasks) > 0 {
+		builder.WriteString("\n**MCP Tasks:**\n")
+		for _, info := range remoteTasks {
+			fmt.Fprintf(&builder, "  [%s] %s - %s/%s (completed: %t)\n", info.Status, info.ID, info.Server, info.Tool, info.Completed)
+		}
+	}
 	// JSON data for structured access
 	shellData, err := json.Marshal(shellTasks)
 	if err != nil {
@@ -608,11 +644,16 @@ func (t *TaskOutputTool) listTasks() (ToolResult, error) {
 	return NewSuccessResultWithData(builder.String(), map[string]any{
 		"shell_tasks": string(shellData),
 		"agent_tasks": string(agentData),
+		"mcp_tasks":   remoteTasks,
 		"count":       totalCount,
 	}), nil
 }
 
 func (t *TaskOutputTool) cancelTask(ctx context.Context, taskID string) (ToolResult, error) {
+	remote := t.remoteRunner()
+	if remoteOwnsTask(remote, taskID) {
+		return cancelRemoteTask(ctx, remote, taskID)
+	}
 	// Check if this is an agent task
 	if runnerOwnsAgent(t.runner, taskID) {
 		if canceller, ok := t.runner.(AgentCanceller); ok {

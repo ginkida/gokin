@@ -17,19 +17,15 @@ import (
 // deny rules on the shared manager used by foreground and delegated agents.
 // The parser is shared with SKILL.md allowed-tools so pattern behavior cannot
 // drift between the two entry points.
-func (a *App) ConfigureRunPermissionRules(allowed, denied []string) error {
+func (a *App) ConfigureRunPermissionRules(rules permission.RunToolRules) error {
 	if a == nil || a.permManager == nil {
 		return fmt.Errorf("configure run permission rules: permission manager is not initialized")
 	}
-	canonicalAllowed, err := permission.CanonicalizeTemporaryToolGrants(allowed)
+	canonical, err := permission.CanonicalizeRunToolRules(rules)
 	if err != nil {
-		return fmt.Errorf("configure allowedTools: %w", err)
+		return fmt.Errorf("configure run permission rules: %w", err)
 	}
-	canonicalDenied, err := permission.CanonicalizeTemporaryToolDenies(denied)
-	if err != nil {
-		return fmt.Errorf("configure disallowedTools: %w", err)
-	}
-	a.permManager.SetRunToolRules(canonicalAllowed, canonicalDenied)
+	a.permManager.SetLaunchToolRules(canonical)
 	return nil
 }
 
@@ -126,12 +122,20 @@ func (a *App) toolCapabilitySnapshot() ([]string, bool) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !a.toolCapabilityRestricted {
-		return nil, false
+	return a.toolCapabilitySnapshotLocked()
+}
+
+func (a *App) toolCapabilitySnapshotLocked() ([]string, bool) {
+	if a.mainAgentTools != nil {
+		if a.toolCapabilityRestricted {
+			return intersectCapabilityNames(a.mainAgentTools, a.toolCapabilityCeiling), true
+		}
+		return slices.Clone(a.mainAgentTools), true
 	}
-	ceiling := make([]string, len(a.toolCapabilityCeiling))
-	copy(ceiling, a.toolCapabilityCeiling)
-	return ceiling, true
+	if a.toolCapabilityRestricted {
+		return slices.Clone(a.toolCapabilityCeiling), true
+	}
+	return nil, false
 }
 
 func resolveToolCapabilityCeiling(available, allowed, denied []string) ([]string, error) {

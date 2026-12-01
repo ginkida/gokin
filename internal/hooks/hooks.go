@@ -28,11 +28,15 @@ const (
 	UserPromptSubmit Type = "user_prompt_submit"
 	// SubagentStart adds context to a newly started or resumed child run.
 	SubagentStart  Type = "subagent_start"
+	WorktreeCreate Type = "worktree_create"
+	WorktreeRemove Type = "worktree_remove"
 	SessionEnd     Type = "session_end"
 	SessionStart   Type = "session_start"
 	FileChanged    Type = "file_changed"
 	CwdChanged     Type = "cwd_changed"
 	DirectoryAdded Type = "directory_added"
+	PreCompact     Type = "pre_compact"
+	PostCompact    Type = "post_compact"
 )
 
 // Condition represents when a hook should run relative to previous results.
@@ -67,6 +71,7 @@ type Hook struct {
 	claudeSettings bool
 	claudePlugin   *claudePluginRuntime
 	claudeManaged  bool
+	sdk            *sdkHook
 }
 
 // DisplayName identifies the hook in logs and user-facing failure surfaces:
@@ -127,21 +132,27 @@ func (h *Hook) ShouldRun(ctx *Context, completedHooks map[string]bool) bool {
 
 // Context provides data to hooks for variable substitution.
 type Context struct {
-	ToolName        string            // Name of the tool being executed
-	ToolArgs        map[string]any    // Arguments passed to the tool
-	ToolResult      string            // Result from tool (post_tool only)
-	ToolError       string            // Error message (on_error only)
-	WorkDir         string            // Working directory
-	Extra           map[string]string // Additional variables
-	previousSuccess bool              // Whether the previous tool call succeeded
-	CapturedOutput  string            // Stdout+stderr captured from last hook execution
-	Prompt          string            // Original text for UserPromptSubmit
-	Reason          string            // Reason for SessionEnd
-	Source          string            // How SessionStart was initiated
-	FilePath        string            // Absolute path for FileChanged
-	FileEvent       string            // change, add or unlink
-	OldCwd, NewCwd  string            // CwdChanged
-	Directory       string            // Absolute directory for DirectoryAdded
+	ToolName           string            // Name of the tool being executed
+	ToolArgs           map[string]any    // Arguments passed to the tool
+	ToolResult         string            // Result from tool (post_tool only)
+	toolResponse       any               // Structured host-side response for Claude hooks
+	ToolError          string            // Error message (on_error only)
+	WorkDir            string            // Working directory
+	Extra              map[string]string // Additional variables
+	previousSuccess    bool              // Whether the previous tool call succeeded
+	CapturedOutput     string            // Stdout+stderr captured from last hook execution
+	Prompt             string            // Original text for UserPromptSubmit
+	Reason             string            // Reason for SessionEnd
+	Source             string            // How SessionStart was initiated
+	FilePath           string            // Absolute path for FileChanged
+	FileEvent          string            // change, add or unlink
+	OldCwd, NewCwd     string            // CwdChanged
+	Directory          string            // Absolute directory for DirectoryAdded
+	WorktreeName       string
+	WorktreePath       string
+	Trigger            string  // manual or auto compaction
+	CustomInstructions *string // nil is serialized as JSON null
+	CompactSummary     string
 }
 
 // NewContext creates a new hook context.

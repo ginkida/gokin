@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"gokin/internal/hooks"
+	"gokin/internal/mcpauth"
 	"gokin/internal/tools"
 	"gopkg.in/yaml.v3"
 )
@@ -35,6 +36,7 @@ type pluginMCPServer struct {
 	Env     map[string]string `json:"env"`
 	URL     string            `json:"url"`
 	Headers map[string]string `json:"headers"`
+	OAuth   *mcpauth.Config   `json:"oauth"`
 }
 
 // LoadClaudePluginServers performs bounded, read-only component discovery.
@@ -363,16 +365,16 @@ func makePluginMCPConfig(plugin hooks.ClaudePlugin, name string, definition plug
 			transport = "http"
 		}
 	}
-	if transport != "stdio" && transport != "http" {
-		return nil, fmt.Errorf("supported plugin MCP transports are stdio and http")
+	if transport != "stdio" && transport != "http" && transport != "sse" {
+		return nil, fmt.Errorf("supported plugin MCP transports are stdio, http and sse")
 	}
-	if transport == "stdio" && (command == "" || address != "" || len(definition.Headers) > 0) || transport == "http" && (address == "" || command != "" || len(definition.Args) > 0 || len(definition.Env) > 0) {
+	if transport == "stdio" && (command == "" || address != "" || len(definition.Headers) > 0) || transport != "stdio" && (address == "" || command != "" || len(definition.Args) > 0 || len(definition.Env) > 0) {
 		return nil, fmt.Errorf("MCP fields do not match transport")
 	}
 	if strings.ContainsAny(command, "\x00\r\n") {
 		return nil, fmt.Errorf("invalid MCP command")
 	}
-	if transport == "http" {
+	if transport == "http" || transport == "sse" {
 		parsed, err := url.Parse(address)
 		if err != nil || parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" || parsed.Scheme != "https" && parsed.Scheme != "http" {
 			return nil, fmt.Errorf("invalid absolute MCP HTTP URL")
@@ -416,7 +418,34 @@ func makePluginMCPConfig(plugin hooks.ClaudePlugin, name string, definition plug
 		}
 	}
 	dataDir := env["CLAUDE_PLUGIN_DATA"]
-	return &ServerConfig{Name: "plugin:" + plugin.Name + ":" + name, Transport: transport, Command: command, Args: args, Env: env, WorkDir: workDir, URL: address, Headers: headers, AutoConnect: true, ToolPrefix: "mcp__plugin_" + plugin.Name + "_" + name + "_", PermissionLevel: "medium", pluginToolPrefix: "mcp__plugin_" + plugin.Name + "_" + name + "__", literalEnv: true, prepare: func() error { return os.MkdirAll(dataDir, 0o700) }}, nil
+	var oauth *mcpauth.Config
+	if definition.OAuth != nil && transport == "stdio" {
+		return nil, fmt.Errorf("OAuth requires an HTTP or SSE MCP server")
+	}
+	if definition.OAuth != nil && transport != "stdio" {
+		settings := definition.OAuth.Clone()
+		settings.ClientID, err = expand(settings.ClientID)
+		if err != nil {
+			return nil, err
+		}
+		settings.AuthServerMetadataURL, err = expand(settings.AuthServerMetadataURL)
+		if err != nil {
+			return nil, err
+		}
+		if settings.Scopes != nil {
+			value, err := expand(*settings.Scopes)
+			if err != nil {
+				return nil, err
+			}
+			settings.Scopes = &value
+		}
+		probe := &mcpauth.Client{Resource: address, Config: settings}
+		if err := probe.Validate(); err != nil {
+			return nil, err
+		}
+		oauth = &settings
+	}
+	return &ServerConfig{Name: "plugin:" + plugin.Name + ":" + name, Transport: transport, Command: command, Args: args, Env: env, WorkDir: workDir, URL: address, Headers: headers, OAuth: oauth, AutoConnect: true, ToolPrefix: "mcp__plugin_" + plugin.Name + "_" + name + "_", PermissionLevel: "medium", pluginToolPrefix: "mcp__plugin_" + plugin.Name + "_" + name + "__", literalEnv: true, prepare: func() error { return os.MkdirAll(dataDir, 0o700) }}, nil
 }
 
 func validPluginEnvName(value string) bool {

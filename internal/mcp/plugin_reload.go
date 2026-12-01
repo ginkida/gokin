@@ -54,6 +54,14 @@ func (m *Manager) ReconcileClaudePlugins(ctx context.Context, authority *hooks.M
 		return nil, fmt.Errorf("MCP manager is shut down")
 	}
 	for name := range next {
+		if override, ok := m.sdkOverrides[name]; ok && override.owner.ctx.Err() == nil {
+			delete(next, name)
+			continue
+		}
+		if current := m.servers[name]; current != nil && current.IsSDKExternalServer() && current.sdk.managedBySet {
+			delete(next, name)
+			continue
+		}
 		if current := m.servers[name]; current != nil && current.pluginFingerprint == "" {
 			m.mu.Unlock()
 			return nil, fmt.Errorf("plugin MCP server %q conflicts with a native server", name)

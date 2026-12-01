@@ -26,6 +26,10 @@ func TestBuilderPluginMCPAndReloadReplaceActiveWrapper(t *testing.T) {
 			work, plugin, user := t.TempDir(), t.TempDir(), t.TempDir()
 			calls := &atomic.Int32{}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
 				var msg mcp.JSONRPCMessage
 				if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
 					t.Error(err)
@@ -141,6 +145,10 @@ func TestMCPAdminInspectionFollowsManagerCreatedAfterBoot(t *testing.T) {
 		t.Fatalf("initial status=%+v %v", initial, err)
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		var msg mcp.JSONRPCMessage
 		if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
 			t.Error(err)

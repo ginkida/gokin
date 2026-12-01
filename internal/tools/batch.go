@@ -30,9 +30,10 @@ type BatchTool struct {
 
 // NewBatchTool creates a new BatchTool instance.
 func NewBatchTool(workDir string) *BatchTool {
+	workDir = canonicalToolWorkDir(workDir)
 	return &BatchTool{
 		workDir:       workDir,
-		pathValidator: security.NewPathValidator([]string{workDir}, false),
+		pathValidator: security.NewWorkspacePathValidator(workDir, []string{workDir}, false),
 	}
 }
 
@@ -43,7 +44,7 @@ func NewBatchTool(workDir string) *BatchTool {
 func (t *BatchTool) SetAllowedDirs(dirs []string) {
 	allDirs := append([]string{t.workDir}, dirs...)
 	if t.pathValidator == nil {
-		t.pathValidator = security.NewPathValidator(allDirs, false)
+		t.pathValidator = security.NewWorkspacePathValidator(t.workDir, allDirs, false)
 		return
 	}
 	t.pathValidator.SetAllowedDirs(allDirs)

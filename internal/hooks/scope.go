@@ -298,11 +298,11 @@ func (s *Scope) run(ctx context.Context, manager *Manager, kind Type, hctx *Cont
 		if kind == SubagentStart {
 			matchName = ClaudeAgentType(info.AgentType)
 		}
-		if hook.claudeSettings && kind == Stop {
+		if (hook.claudeSettings || hook.sdk != nil) && kind == Stop {
 			matchName = ClaudeAgentType(info.AgentType)
 		}
 		if entry.consumed || entry.claimed || !hook.Matches(kind, matchName) ||
-			hook.claudeSettings && kind == Stop && ((hook.Claude.Event == "SubagentStop") != (info.AgentID != "")) {
+			(hook.claudeSettings || hook.sdk != nil) && kind == Stop && ((hook.Claude.Event == "SubagentStop") != (info.AgentID != "")) {
 			entry.owner.mu.Unlock()
 			continue
 		}

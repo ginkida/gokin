@@ -1,10 +1,12 @@
 package fileutil
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 // ErrAtomicWriteCommitUncertain means the atomic replace already made the new
@@ -37,6 +39,8 @@ type atomicWriteOps struct {
 	syncFile   func(*os.File) error
 	replace    func(string, string) error
 	syncParent func(string) error
+	createTemp func(string) (*os.File, error)
+	removeTemp func(string) error
 }
 
 func systemAtomicWriteOps() atomicWriteOps {
@@ -49,14 +53,51 @@ func systemAtomicWriteOps() atomicWriteOps {
 		},
 		replace:    replaceAtomic,
 		syncParent: syncParentDir,
+		createTemp: func(dir string) (*os.File, error) {
+			return os.CreateTemp(dir, ".gokin-*.tmp")
+		},
+		removeTemp: os.Remove,
 	}
+}
+
+// AtomicWriteInRoot replaces a file relative to an already opened directory.
+// beforeReplace can reject a stale update just before the rename.
+func AtomicWriteInRoot(root *os.Root, name string, data []byte, perm os.FileMode, beforeReplace func() error) error {
+	if name == "." || !filepath.IsLocal(name) || filepath.Base(name) != name {
+		return fmt.Errorf("expected a filename within the open directory")
+	}
+	ops := systemAtomicWriteOps()
+	ops.createTemp = func(string) (*os.File, error) {
+		return root.OpenFile(".gokin-"+rand.Text()+".tmp", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	}
+	ops.removeTemp = func(path string) error {
+		return root.Remove(filepath.Base(path))
+	}
+	ops.replace = func(from, to string) error {
+		if err := beforeReplace(); err != nil {
+			return err
+		}
+		return root.Rename(filepath.Base(from), to)
+	}
+	ops.syncParent = func(dir string) error {
+		if runtime.GOOS == "windows" {
+			return nil
+		}
+		parent, err := root.Open(dir)
+		if err != nil {
+			return err
+		}
+		defer parent.Close()
+		return parent.Sync()
+	}
+	return atomicWrite(name, data, perm, ops)
 }
 
 func atomicWrite(path string, data []byte, perm os.FileMode, ops atomicWriteOps) error {
 	dir := filepath.Dir(path)
 
 	// Create temporary file in the same directory (required for atomic rename)
-	tmp, err := os.CreateTemp(dir, ".gokin-*.tmp")
+	tmp, err := ops.createTemp(dir)
 	if err != nil {
 		return fmt.Errorf("create atomic-write temp file: %w", err)
 	}
@@ -71,7 +112,7 @@ func atomicWrite(path string, data []byte, perm os.FileMode, ops atomicWriteOps)
 			_ = tmp.Close()
 		}
 		if !replaced {
-			_ = os.Remove(tmpPath)
+			_ = ops.removeTemp(tmpPath)
 		}
 	}()
 

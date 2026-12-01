@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"gokin/internal/commands"
+	"gokin/internal/hooks"
+	"gokin/internal/mcp"
 	"gokin/internal/pluginpolicy"
 	"gokin/internal/security"
 	"gokin/internal/tools"
@@ -19,6 +21,10 @@ import (
 type sdkRegisteredRepository struct {
 	directory                     string
 	instructions, skills, plugins bool
+}
+
+type sdkRootDirectory struct {
+	path, canonical string
 }
 
 func (a *App) ensureSDKRootBaseline() {
@@ -30,8 +36,12 @@ func (a *App) ensureSDKRootBaseline() {
 		}
 		a.mu.Unlock()
 		for _, directory := range directories {
+			absolute, err := filepath.Abs(expandHomePath(directory))
+			if err != nil {
+				continue
+			}
 			if resolved, err := resolveGrantTarget(directory); err == nil {
-				a.sdkRootBaseline = append(a.sdkRootBaseline, resolved)
+				a.sdkRootBaseline = append(a.sdkRootBaseline, sdkRootDirectory{path: absolute, canonical: resolved})
 			}
 		}
 	})
@@ -59,24 +69,109 @@ func (a *App) HandleSDKControl(ctx context.Context, data json.RawMessage) (map[s
 		return nil, fmt.Errorf("control request requires subtype")
 	}
 	switch subtype {
+	case "stop_task":
+		return stopSDKBackgroundTask(ctx, fields["task_id"])
+	case "background_tasks":
+		return backgroundSDKTasks(ctx, fields["tool_use_id"])
+	case "get_task_output":
+		return a.getSDKTaskOutput(ctx, fields["task_id"])
+	case "file_suggestions":
+		return a.suggestSDKFiles(ctx, fields["query"])
+	case "read_file":
+		return a.readSDKFile(ctx, data)
+	case "get_context_usage":
+		return a.sdkContextUsage(ctx, fields["detail"])
+	case "get_usage":
+		return a.sdkGetUsage()
+	case "get_hooks_listing":
+		a.mu.Lock()
+		manager, bare, registry := a.hooksManager, a.config != nil && a.config.Bare, a.registry
+		a.mu.Unlock()
+		var skillHooks []*hooks.Hook
+		if registry != nil {
+			skillHooks = tools.SkillHooks(registry)
+		}
+		return manager.SDKListing(bare, skillHooks), nil
+	case "get_settings":
+		return a.sdkGetSettings(ctx)
+	case "list_permission_rules":
+		return a.listSDKPermissionRules(ctx)
+	case "update_settings":
+		return a.sdkUpdateSettings(ctx, fields["source"], fields["settings"])
+	case "reload_output_styles":
+		return a.reloadOutputStyles(ctx)
+	case "set_permission_mode":
+		return a.setSDKPermissionMode(ctx, fields["mode"])
+	case "set_model":
+		return a.setSDKModel(ctx, fields["model"])
+	case "apply_flag_settings":
+		return a.applySDKFlagSettings(ctx, fields["settings"])
+	case "set_max_thinking_tokens":
+		return a.setSDKThinkingBudget(ctx, fields["max_thinking_tokens"], fields["thinking_display"])
+	case "rename_session":
+		return a.renameSDKSession(ctx, data)
 	case "initialize":
-		for _, field := range []string{"hooks", "sdkMcpServers", "sdkMcpServerConfigs", "sdkMcpServerManifests", "agents"} {
-			var value any
-			if len(fields[field]) > 0 {
-				_ = json.Unmarshal(fields[field], &value)
-			}
-			empty := value == nil
-			if values, ok := value.(map[string]any); ok {
-				empty = len(values) == 0
-			}
-			if values, ok := value.([]any); ok {
-				empty = len(values) == 0
-			}
-			if !empty {
-				return nil, fmt.Errorf("initialize.%s is not supported yet", field)
+		a.sdkAgentInitMu.Lock()
+		defer a.sdkAgentInitMu.Unlock()
+		agentDefinitions, err := a.prepareSDKAgents(ctx, fields["agents"])
+		if err != nil {
+			return nil, err
+		}
+		var title string
+		if raw := fields["title"]; len(raw) > 0 {
+			var err error
+			title, err = decodeSDKSessionTitle(raw)
+			if err != nil {
+				return nil, err
 			}
 		}
+
+		registration, err := prepareSDKMCP(ctx, fields)
+		if err != nil {
+			return nil, err
+		}
+		mcpApplied, err := registration.prepareExternal(ctx, a.workDir, fields["mcpServers"])
+		if err != nil {
+			return nil, err
+		}
+		if err := hooks.RegisterSDKHooks(ctx, a.hooksManager, fields["hooks"]); err != nil {
+			return nil, err
+		}
+		failures, err := a.registerSDKMCP(ctx, registration)
+		if err != nil {
+			return nil, err
+		}
+		if title != "" {
+			if err := a.setSDKSessionTitle(ctx, title, "", true); err != nil {
+				return nil, err
+			}
+		}
+		if err := a.publishSDKAgents(ctx, agentDefinitions); err != nil {
+			return nil, err
+		}
+		if err := a.configureSDKMainAgentPrompt(fields["systemPrompt"], fields["appendSystemPrompt"]); err != nil {
+			return nil, err
+		}
+		if err := a.ActivateMainAgent(ctx); err != nil {
+			return nil, err
+		}
+		if registration.recordLaunch != nil {
+			registration.recordLaunch()
+		}
 		result := a.sdkInitialization()
+		if mcp.IsLocalSDKMCPControl(ctx) {
+			result["capabilities"] = sdkMCPCallCapabilities()
+		}
+		if _, present := fields["mcpServers"]; present {
+			result["mcp_servers_applied"] = mcpApplied
+		}
+		if registration.manifests != nil {
+			result["sdk_mcp_manifests_parked"] = registration.manifests
+		}
+		if len(failures) > 0 {
+			result["mcp_errors"] = failures
+		}
+		result["hook_on_failure_supported"] = true
 		if _, present := fields["hooks"]; present {
 			result["hooks_applied"] = true
 		}
@@ -84,6 +179,44 @@ func (a *App) HandleSDKControl(ctx context.Context, data json.RawMessage) (map[s
 			result["plugins_applied"] = false
 		}
 		return result, nil
+	case "mcp_message":
+		return mcp.DeliverSDKMessage(ctx, data)
+	case "mcp_status":
+		return map[string]any{"mcpServers": a.sdkMCPStatus(ctx)}, nil
+	case "mcp_call":
+		return a.callSDKMCPTool(ctx, data)
+	case "mcp_read_resource":
+		var request struct {
+			Server string `json:"serverName"`
+			URI    string `json:"uri"`
+		}
+		if err := json.Unmarshal(data, &request); err != nil {
+			return nil, fmt.Errorf("invalid mcp_read_resource request")
+		}
+		manager := a.GetMCPManager()
+		if manager == nil {
+			return nil, fmt.Errorf("no MCP servers are configured")
+		}
+		contents, err := manager.ReadSDKResource(ctx, request.Server, request.URI)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"contents": contents}, nil
+	case "mcp_reconnect", "mcp_toggle":
+		return a.changeSDKMCPConnection(ctx, data, subtype == "mcp_toggle")
+	case "mcp_set_servers":
+		registration, err := prepareSDKMCPSet(ctx, a.workDir, fields["servers"])
+		if err != nil {
+			return nil, err
+		}
+		failures, err := a.registerSDKMCP(ctx, registration)
+		if err != nil {
+			return nil, err
+		}
+		if failures == nil {
+			failures = map[string]string{}
+		}
+		return map[string]any{"added": registration.added, "removed": registration.removed, "errors": failures}, nil
 	case "get_binary_version":
 		a.mu.Lock()
 		runtimeVersion := a.config.Version
@@ -108,6 +241,8 @@ func (a *App) HandleSDKControl(ctx context.Context, data json.RawMessage) (map[s
 			skill.ReloadCatalog()
 		}
 		return map[string]any{"skills": a.sdkSkillCommands()}, nil
+	case "reload_plugins":
+		return a.reloadSDKPlugins(ctx, data)
 	default:
 		return nil, fmt.Errorf("unsupported control request subtype: %s", subtype)
 	}
@@ -157,7 +292,8 @@ func (a *App) sdkInitialization() map[string]any {
 	if main := a.GetMainClient(); main != nil {
 		models = append(models, map[string]any{"value": main.GetModel(), "displayName": main.GetModel(), "description": "Active model"})
 	}
-	return map[string]any{"commands": cmds, "agents": agents, "models": models, "account": map[string]any{}, "output_style": "default", "available_output_styles": []string{"default"}}
+	style, available := a.outputStyleMetadata()
+	return map[string]any{"commands": cmds, "agents": agents, "models": models, "account": map[string]any{}, "output_style": style, "available_output_styles": available}
 }
 
 func (a *App) registerSDKRepository(ctx context.Context, directory string, instructions, skillReload, pluginReload bool) (map[string]any, error) {
@@ -193,7 +329,8 @@ func (a *App) registerSDKRepository(ctx context.Context, directory string, instr
 		return nil, fmt.Errorf("repository registration belongs to a stale turn")
 	}
 	allowed := false
-	for _, parent := range a.sdkRootBaseline {
+	for _, directory := range a.sdkRootBaseline {
+		parent := directory.canonical
 		if sameShellDirectory(parent, resolved) {
 			return nil, fmt.Errorf("already a registered working directory: %s", resolved)
 		}
@@ -313,4 +450,16 @@ func (a *App) resetSDKRepositoryComponentsLocked() {
 		_ = a.promptBuilder.SetAdditionalInstructionRoots(nil)
 		a.refreshSystemInstruction()
 	}
+}
+
+// SDKToolNames reports the effective capability ceiling rather than every
+// registered implementation, so SDK metadata cannot advertise hidden tools.
+func (a *App) SDKToolNames() []string {
+	if names, bounded := a.toolCapabilitySnapshot(); bounded {
+		return append([]string{}, names...)
+	}
+	if a.registry == nil {
+		return []string{}
+	}
+	return a.registry.Names()
 }

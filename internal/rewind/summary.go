@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"gokin/internal/chat"
-	"gokin/internal/skills"
 
 	"google.golang.org/genai"
 )
@@ -79,18 +78,16 @@ func contentHash(value any) string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 func rawContents(history []chat.SerializedContent) ([]chat.SerializedContent, error) {
-	contents := make([]*genai.Content, len(history))
-	for i, item := range history {
+	raw := make([]chat.SerializedContent, 0, len(history))
+	for _, item := range (&chat.SessionState{History: history}).Transcript() {
 		c, err := chat.DeserializeContent(item)
 		if err != nil {
 			return nil, err
 		}
-		contents[i] = c
-	}
-	contents = skills.ReattachInvocations(contents, nil, 0)
-	raw := make([]chat.SerializedContent, len(contents))
-	for i, c := range contents {
-		raw[i] = chat.SerializeContent(c)
+		normalized := chat.SerializeContent(c)
+		normalized.SDKIdentity = item.SDKIdentity
+		normalized.SDKResultFrames = item.SDKResultFrames
+		raw = append(raw, normalized)
 	}
 	return raw, nil
 }

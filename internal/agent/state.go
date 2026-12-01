@@ -14,7 +14,9 @@ import (
 
 // AgentState represents the serializable state of an agent.
 type AgentState struct {
-	ToolSchemas *toolschema.Snapshot `json:"tool_schemas,omitempty"`
+	ToolSchemas   *toolschema.Snapshot `json:"tool_schemas,omitempty"`
+	Worktree      *agentWorktreeState  `json:"worktree,omitempty"`
+	MessageOrigin *agentMessageOrigin  `json:"message_origin,omitempty"`
 
 	ID            string              `json:"id"`
 	Type          AgentType           `json:"type"`
@@ -28,6 +30,12 @@ type AgentState struct {
 	LastPrompt    string              `json:"last_prompt,omitempty"`
 	ActivePlan    *PlanTree           `json:"active_plan,omitempty"`
 	InvokedSkills []skills.Invocation `json:"invoked_skills,omitempty"`
+}
+
+type agentWorktreeState struct {
+	Path        string `json:"path"`
+	BaseCommit  string `json:"base_commit"`
+	HookCreated bool   `json:"hook_created,omitempty"`
 }
 
 // SerializedContent represents a serializable conversation content.
@@ -65,9 +73,21 @@ func (a *Agent) GetState() *AgentState {
 	if a.invokedSkills != nil {
 		invokedSkills = a.invokedSkills.SnapshotNewestFirst()
 	}
+	var worktree *agentWorktreeState
+	if a.worktreeState != nil {
+		binding := *a.worktreeState
+		worktree = &binding
+	}
+	var origin *agentMessageOrigin
+	if a.messageOrigin.SessionID != "" {
+		copy := a.messageOrigin
+		origin = &copy
+	}
 
 	return &AgentState{
 		ToolSchemas:   a.schemaProfile.Snapshot(),
+		Worktree:      worktree,
+		MessageOrigin: origin,
 		ID:            a.ID,
 		Type:          a.Type,
 		Model:         a.Model,
@@ -139,6 +159,10 @@ func (a *Agent) RestoreHistory(state *AgentState) error {
 	skillReplaceErr := a.invokedSkills.Restore(invokedSkills)
 	a.schemaProfile = profile
 	a.history = history
+	a.messageOrigin = agentMessageOrigin{}
+	if state.MessageOrigin != nil {
+		a.messageOrigin = *state.MessageOrigin
+	}
 	a.status = state.Status
 	a.startTime = state.StartTime
 	a.endTime = state.EndTime

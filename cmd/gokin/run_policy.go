@@ -28,6 +28,8 @@ func effectiveSessionRunPolicy(stored, requested *chat.SessionRunPolicy, reset b
 	if stored == nil || reset {
 		return effective, false, nil
 	}
+	effective.MainAgent = stored.MainAgent
+	effective.SubagentCeiling = slices.Clone(stored.SubagentCeiling)
 	storedRank, err := permissionModeAuthority(stored.PermissionMode)
 	if err != nil {
 		return nil, false, fmt.Errorf("saved session policy: %w", err)
@@ -89,6 +91,24 @@ func permissionModeAuthority(mode string) (int, error) {
 	}
 }
 
+func sdkAllowedPermissionModes(saved *chat.SessionRunPolicy, allowBypass bool) []string {
+	allowed := []string{}
+	for _, mode := range []cliPermissionMode{cliPermissionDefault, cliPermissionDontAsk, cliPermissionAcceptEdits, cliPermissionPlan, cliPermissionBypass} {
+		if mode == cliPermissionBypass && !allowBypass {
+			continue
+		}
+		if saved != nil {
+			requestedRank, _ := permissionModeAuthority(string(mode))
+			savedRank, err := permissionModeAuthority(saved.PermissionMode)
+			if err != nil || requestedRank > savedRank || saved.PermissionMode == "dontAsk" && mode == cliPermissionDefault {
+				continue
+			}
+		}
+		allowed = append(allowed, string(mode))
+	}
+	return allowed
+}
+
 func configuredPermissionMode(cfg *config.Config) cliPermissionMode {
 	if cfg.Plan.Enabled {
 		return cliPermissionPlan
@@ -133,7 +153,7 @@ func loadRunPolicySession(exactID string, latest bool, workDir string) (*chat.Se
 			err = fmt.Errorf("no session available to continue")
 		}
 	} else {
-		state, _, err = manager.LoadSession(exactID)
+		state, err = manager.ResolveSession(exactID)
 	}
 	return state, err
 }

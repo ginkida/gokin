@@ -93,6 +93,7 @@ func (c *HelpCommand) Execute(ctx context.Context, args []string, app AppInterfa
 		{"model", "Switch AI model"},
 		{"clear", "Clear conversation history"},
 		{"save", "Save current session"},
+		{"exit", "Exit the interactive session"},
 		{"commit", "Create a git commit with AI-generated message"},
 		{"plan", "Toggle planning mode"},
 		{"doctor", "Check environment and configuration"},
@@ -110,7 +111,7 @@ func (c *HelpCommand) Execute(ctx context.Context, args []string, app AppInterfa
 		commands []string
 	}{
 		{"Getting Started", []string{"help", "quickstart", "shortcuts"}},
-		{"Session", []string{"model", "thinking", "effort", "clear", "compact", "save", "resume", "sessions", "stats", "tasks", "audit", "cost", "instructions", "memory", "goal", "loop", "undo", "redo", "rewind"}},
+		{"Session", []string{"model", "thinking", "effort", "clear", "compact", "save", "resume", "sessions", "stats", "tasks", "audit", "cost", "instructions", "memory", "goal", "loop", "undo", "redo", "rewind", "exit", "ssh-workspace"}},
 		{"Auth & Setup", []string{"login", "logout", "keys", "provider", "status", "doctor", "config", "set", "settings", "update", "restart", "whats-new", "changelog"}},
 		{"Git", []string{"init", "commit", "pr", "diff", "log", "branches", "grep", "blame", "show"}},
 		{"Planning", []string{"plan", "resume-plan", "checkpoints", "health", "policy", "ledger", "plan-proof", "journal", "recovery", "observability", "insights", "memory-governance", "tree-stats"}},
@@ -295,7 +296,7 @@ type CompactCommand struct{}
 
 func (c *CompactCommand) Name() string        { return "compact" }
 func (c *CompactCommand) Description() string { return "Force context compaction/summarization" }
-func (c *CompactCommand) Usage() string       { return "/compact" }
+func (c *CompactCommand) Usage() string       { return "/compact [instructions]" }
 func (c *CompactCommand) GetMetadata() CommandMetadata {
 	return CommandMetadata{
 		Category:         CategorySession,
@@ -319,7 +320,7 @@ func (c *CompactCommand) Execute(ctx context.Context, args []string, app AppInte
 		tokensBefore = usageBefore.InputTokens
 	}
 
-	err := cm.ForceSummarize(ctx)
+	err := cm.ForceSummarizeWithInstructions(ctx, strings.Join(args, " "))
 	app.RefreshTokenCount()
 	usageAfter := cm.GetTokenUsage()
 	tokensAfter := 0
@@ -337,6 +338,8 @@ func (c *CompactCommand) Execute(ctx context.Context, args []string, app AppInte
 func formatCompactionResult(err error, tokensBefore, tokensAfter int, pctAfter float64) string {
 	if err != nil {
 		switch {
+		case errors.Is(err, appcontext.ErrCompactionBlocked):
+			return "Compaction blocked: " + err.Error()
 		case errors.Is(err, appcontext.ErrSummarizerUnavailable):
 			return "No-op: summarizer is not configured for this provider. /compact has no effect — context will only shrink via /clear."
 		case errors.Is(err, appcontext.ErrHistoryTooShort):

@@ -85,6 +85,8 @@ func (t *WorkspaceWriteTracker) ObserveTool(ctx context.Context, root string, to
 		root = typed.workDir
 	case *VerifyCodeTool:
 		root = typed.workDir
+	case *NotebookEditTool:
+		root = typed.workDir
 	default:
 		if observesWorkspaceWrites(name) {
 			name = ""
@@ -254,7 +256,7 @@ func (t *WorkspaceWriteTracker) Observe(ctx context.Context, root, name string, 
 	}
 
 	detached := name == "bash" && GetBoolDefault(args, "run_in_background", false)
-	if detached {
+	if detached || (name == "bash" && sdkShellTaskEnabled(ctx)) {
 		ctx = tasks.ContextWithWriteCompletion(ctx, func(success bool) workspace.Delta {
 			published := false
 			defer func() {
@@ -293,7 +295,7 @@ func (t *WorkspaceWriteTracker) Observe(ctx context.Context, root, name string, 
 		result.Success, result.Error = false, err.Error()
 		err = nil
 	}
-	if detached && result.Success {
+	if (detached || result.detachedBashProcess) && result.Success {
 		return result, err
 	}
 	return finish(result, false), err
@@ -344,20 +346,22 @@ func FilesChangedPartial(result ToolResult) bool {
 }
 
 func (e *Executor) observeWorkspaceExecution(ctx, lifetime context.Context, tool Tool, args map[string]any, run func(context.Context) (ToolResult, error)) (ToolResult, error) {
-	return e.workspaceWrites.ObserveTool(ctx, e.workDir, tool, args, run, func(result ToolResult, current bool) {
-		e.invalidateWorkspaceWrites(result)
+	workDir := e.workspaceFor(ctx).WorkDir
+	return e.workspaceWrites.ObserveTool(ctx, workDir, tool, args, run, func(result ToolResult, current bool) {
+		result.workDir = workDir
+		e.invalidateWorkspaceWrites(ctx, result)
 		if current && lifetime.Err() == nil && e.handler != nil && e.handler.OnToolEnd != nil {
 			e.handler.OnToolEnd(tool.Name(), args, result)
 		}
 	})
 }
 
-func (e *Executor) invalidateWorkspaceWrites(result ToolResult) {
+func (e *Executor) invalidateWorkspaceWrites(ctx context.Context, result ToolResult) {
 	if !result.Success && !HasWorkspaceWriteObservation(result) {
 		return
 	}
 	if !HasWorkspaceWriteObservation(result) {
-		RecordNativeWorkspaceWrites(e.workDir, WrittenPathsFromResult(result))
+		RecordNativeWorkspaceWrites(e.workspaceFor(ctx).WorkDir, WrittenPathsFromResult(result))
 	}
 	// A capped/overlapping scan cannot name every stale entry. Drop all caches
 	// rather than return a pre-command read after a possible unobserved write.
@@ -377,7 +381,7 @@ func (e *Executor) invalidateWorkspaceWrites(result ToolResult) {
 	for _, path := range WrittenPathsFromResult(result) {
 		if e.readTracker != nil {
 			e.readTracker.InvalidateFile(path)
-			e.readTracker.InvalidateFile(e.readTrackerPath(path))
+			e.readTracker.InvalidateFile(e.readTrackerPath(ctx, path))
 		}
 		if e.writeTracker != nil {
 			e.writeTracker.Record(path)
@@ -393,7 +397,7 @@ func (e *Executor) invalidateWorkspaceWrites(result ToolResult) {
 
 func isNativeWorkspaceMutation(name string) bool {
 	switch name {
-	case "write", "edit", "copy", "move", "delete", "mkdir", "batch", "refactor":
+	case "write", "edit", "notebook_edit", "copy", "move", "delete", "mkdir", "batch", "refactor":
 		return true
 	}
 	return false

@@ -22,6 +22,7 @@ import (
 	"gokin/internal/audit"
 	"gokin/internal/cache"
 	"gokin/internal/chat"
+	"gokin/internal/claudesources"
 	"gokin/internal/client"
 	"gokin/internal/codeintel"
 	"gokin/internal/commands"
@@ -216,12 +217,13 @@ type App struct {
 	// (ApplyConfig, failover) hold a.mu AND take clientMu around the swap; a.mu-
 	// guarded readers stay safe via a.mu, lock-free readers take clientMu via
 	// currentClientLocked. Never take a.mu while holding clientMu.
-	clientMu sync.RWMutex
-	registry *tools.Registry
-	executor *tools.Executor
-	session  *chat.Session
-	tui      *ui.Model
-	program  *tea.Program
+	clientMu              sync.RWMutex
+	registry              *tools.Registry
+	executor              *tools.Executor
+	restoreActiveWorktree func(context.Context) (string, error)
+	session               *chat.Session
+	tui                   *ui.Model
+	program               *tea.Program
 	// programMu guards writes/reads of `program` independently of a.mu.
 	// Keeping these mutexes separate matters: safeSendToProgram takes
 	// programMu, but any caller may already hold a.mu (e.g. ApplyConfig
@@ -262,6 +264,9 @@ type App struct {
 	runSystemPromptAppend      string
 	runStructuredOutputPrompt  string
 	runBriefPrompt             string
+	runOutputStyle             string
+	outputStyles               outputStyleCatalog
+	sdkSettingsUpdateMu        sync.Mutex
 
 	// hookFailures tracks per-hook failing streaks so a broken user hook
 	// toasts ONCE per streak, not once per tool call (see hooks_visibility.go).
@@ -273,7 +278,30 @@ type App struct {
 	persistenceFailures hookFailureTracker
 
 	// Permission management
-	permManager *permission.Manager
+	permManager                    *permission.Manager
+	sdkPermissionModes             map[string]bool          // mu, immutable after SDK startup
+	sdkPendingToolRules            *permission.RunToolRules // mu, installed at the next SDK foreground turn
+	sdkDefaultModel                string                   // mu, captured before the first SDK turn
+	sdkTurnModel                   string                   // mu, model installed at the previous SDK turn boundary
+	sdkRequestedModel              string                   // mu, selection for the next SDK turn
+	sdkFlagModelDefault            string                   // mu, model below the launch settings layer
+	sdkLaunchSettings              claudesources.SettingsFields
+	sdkLiveSettings                claudesources.SettingsFields
+	sdkPermissionLaunch            sdkPermissionLaunch
+	sdkCommittedPermissionSettings json.RawMessage
+	sdkFlagEffort                  string             // mu, effort for the next SDK turn, empty inherits
+	sdkTurnEffort                  string             // mu, effort installed on the current SDK client
+	sdkAPIUsage                    sdkContextAPIUsage // mu
+	sdkInitialThinking             *int32             // mu, launch override, nil uses native policy
+	sdkAgentInitMu                 sync.Mutex
+	sdkAgentInitDone               bool
+	sdkLaunchAgents                agent.ClaudeSessionAgents
+	mainAgentMu                    sync.Mutex
+	mainAgent                      mainAgentLaunch
+	mainAgentTools                 []string // mu, profile restriction for every turn
+	mainAgentEffort                string   // mu, inherited by compatible models
+	mainAgentPrompt                string   // runSystemPromptMu
+	sdkThinkingBudget              *int32   // mu, selection for the next SDK turn
 	// permPending correlates each in-flight promptPermission call to its OWN
 	// response channel, keyed by a unique request ID. A single shared channel
 	// used to let a concurrent second permission prompt's auto-deny (tui.go's
@@ -321,6 +349,7 @@ type App struct {
 	lastSessionEnd       conversationLineage // sessionLeaseMu
 	hasSessionEnd        bool                // sessionLeaseMu
 	quitFromPrompt       bool                // mu
+	interactiveExitIdle  bool                // mu
 	sessionStartMu       sync.Mutex
 	sessionStart         *sessionStartOwner
 	sessionStartSource   string
@@ -445,6 +474,7 @@ type App struct {
 	// one ordered operation; status/list calls never take it. Never acquire it
 	// while holding a.mu because mutation helpers acquire a.mu through App APIs.
 	mcpMutationMu sync.Mutex
+	mcpInputGate  chan struct{} // initialized under mu; held for an entire human wizard
 
 	// Loops (autonomous recurring task system, v0.81+).
 	// Initialized in builder.go after configDir is known. The actual
@@ -611,12 +641,14 @@ type App struct {
 	// Session-only directory grants (Claude-Code-style /add-dir + ask-on-access).
 	// NOT persisted unless the user passes --persist (then also in
 	// config.Tools.AllowedDirs). Reset on /clear. Guarded by grantedDirsMu.
-	grantedDirs         []string
-	grantedDirsMu       sync.Mutex
-	directoryGrantMu    sync.Mutex // serializes grant publication, propagation and revocation
-	sdkRootBaselineOnce sync.Once
-	sdkRootBaseline     []string // immutable after sdkRootBaselineOnce
-	sdkRootsApplied     bool     // sessionLeaseMu; reset discovery after the old SessionEnd
+	grantedDirs             []string
+	sdkGrantedDirIdentities map[string]os.FileInfo // grantedDirsMu
+	grantedDirsMu           sync.Mutex
+	directoryGrantMu        sync.Mutex // serializes grant publication, propagation and revocation
+	sdkRootBaselineOnce     sync.Once
+	sdkRootBaseline         []sdkRootDirectory  // immutable after sdkRootBaselineOnce
+	sdkFileIndex            *sdkSuggestionIndex // immutable snapshot, guarded by a.mu
+	sdkRootsApplied         bool                // sessionLeaseMu; reset discovery after the old SessionEnd
 	// dirCtxSnapshot is the effective allowed-dir list (config + session grants)
 	// cached for the model's turn-context block. Read by directoryAccessContext
 	// under grantedDirsMu ONLY — never a.mu — so it can be assembled even when a
@@ -860,7 +892,7 @@ func (a *App) RunWithInitialPrompt(initialPrompt string) error {
 			logging.Warn("session auto-resume skipped: LoadLast exceeded 5s")
 			err = context.DeadlineExceeded
 		}
-		if err == nil && state != nil && (len(state.History) > 0 || state.Goal.Current != nil && state.Goal.Current.Status == goals.Active) {
+		if err == nil && state.HasResumableContent() {
 			age := time.Since(info.LastActive)
 			// Cross-provider guard: a session tagged with a different
 			// provider than the current active one will 400 on first
@@ -933,6 +965,7 @@ func (a *App) RunWithInitialPrompt(initialPrompt string) error {
 	// Plan mode and run-scoped customization rebuild the current canonical
 	// prompt; an ordinary resume keeps its saved prompt for compatibility.
 	a.applyStartupSystemInstruction(sessionRestored)
+	a.resumeMCPTasks()
 
 	// Deliver any disk-restored working memory as per-turn context (it is
 	// NOT part of the system prompt — see roadmap #7 / pushTurnContext).
@@ -1052,6 +1085,18 @@ func (a *App) RunWithInitialPrompt(initialPrompt string) error {
 	// Create and run the program. Publish the program reference under
 	// programMu (not a.mu) so safeSendToProgram can observe it from
 	// goroutines that may already hold a.mu (e.g., ApplyConfig).
+	if warning := a.takeMainAgentWarning(); warning != "" {
+		a.tui.AddSystemMessage(warning)
+	}
+	if name := a.activeMainAgentName(); name != "" {
+		a.tui.AddSystemMessage("Active agent: @" + name)
+		if starter := a.takeMainAgentInitialPrompt(); starter != "" {
+			if initialPrompt != "" {
+				a.prependPending(initialPrompt)
+			}
+			initialPrompt = starter
+		}
+	}
 	if initialPrompt == "" {
 		if goal := a.session.GoalState().Current; goal != nil && goal.Status == goals.Active && !goal.Suspended {
 			initialPrompt = "/goal " + goal.Condition
@@ -1061,6 +1106,7 @@ func (a *App) RunWithInitialPrompt(initialPrompt string) error {
 	a.programMu.Lock()
 	a.program = a.tui.GetProgram()
 	a.programMu.Unlock()
+	a.resumeMCPTasks()
 
 	a.mu.Lock()
 	a.running = true
@@ -1198,12 +1244,14 @@ func (a *App) RunWithInitialPrompt(initialPrompt string) error {
 	// cancels work; perform the blocking teardown after the event loop exits.
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), GracefulShutdownTimeout)
 	a.gracefulShutdown(shutdownCtx)
+	shutdownFinished := shutdownCtx.Err() == nil
 	shutdownCancel()
 
 	a.tui.Cleanup()
 
 	a.mu.Lock()
 	a.running = false
+	a.interactiveExitIdle = runErr == nil && shutdownFinished && a.quitFromPrompt && !a.processing
 	a.mu.Unlock()
 
 	// === PHASE 4: Stop UI Auto-Update System ===
@@ -1218,6 +1266,13 @@ func (a *App) RunWithInitialPrompt(initialPrompt string) error {
 	}
 
 	return runErr
+}
+
+// InteractiveExitIdle reports whether the user quit and application shutdown finished.
+func (a *App) InteractiveExitIdle() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.interactiveExitIdle
 }
 
 // prepareSteerMessage decides whether a message typed while a request is in
@@ -2049,6 +2104,20 @@ func (a *App) handleQuit() {
 	a.beginShutdown()
 }
 
+// RequestInteractiveExit is called from the slash command worker. Like the
+// keyboard quit, it closes admission before the event loop begins teardown.
+func (a *App) RequestInteractiveExit() error {
+	a.mu.Lock()
+	running := a.running && !a.shuttingDown
+	a.mu.Unlock()
+	if !running || !a.hasProgram() {
+		return fmt.Errorf("/exit requires a running interactive session")
+	}
+	a.handleQuit()
+	a.safeSendToProgram(tea.QuitMsg{})
+	return nil
+}
+
 // processMessageWithContext and related methods are in message_processor.go
 
 // GetPlanManager returns the plan manager.
@@ -2107,7 +2176,9 @@ func (a *App) EnableMCP() error {
 	}
 	a.config.MCP.Enabled = true
 	saveErr := a.config.Save()
+	manager := a.mcpManager
 	a.mu.Unlock()
+	a.configureMCPTasks(manager)
 	if saveErr != nil {
 		return fmt.Errorf("MCP enabled in session but config save failed: %w", saveErr)
 	}
@@ -2382,6 +2453,10 @@ func (a *App) toolsForMessage(message string) []*genai.Tool {
 }
 
 func (a *App) toolsForMessageDecision(message string, policyDecision hybrid.Decision) []*genai.Tool {
+	return a.toolsForMessageDecisionWithSDKPlan(message, policyDecision, false, false)
+}
+
+func (a *App) toolsForMessageDecisionWithSDKPlan(message string, policyDecision hybrid.Decision, reviewFiles, readShell bool) []*genai.Tool {
 	// Snapshot plan + engine together: ApplyConfig swaps the config pointer
 	// under a.mu while request preparation can run concurrently.
 	a.mu.Lock()
@@ -2394,7 +2469,7 @@ func (a *App) toolsForMessageDecision(message string, policyDecision hybrid.Deci
 		memoryEnabled = a.config.Memory.Enabled
 	}
 	a.mu.Unlock()
-	base := a.baseToolsForPlanMode(planModeEnabled, planEnabled, memoryEnabled)
+	base := a.baseToolsForPlanMode(planModeEnabled, planEnabled, memoryEnabled, reviewFiles, readShell)
 	base = a.filterHybridToolsDecision(base, mode, message, policyDecision)
 	ceiling, restricted := a.toolCapabilitySnapshot()
 	if !restricted {
@@ -2416,12 +2491,13 @@ func (a *App) planModeToolsLocked(planModeEnabled bool) []*genai.Tool {
 		planEnabled = a.config.Plan.Enabled
 		memoryEnabled = a.config.Memory.Enabled
 	}
-	base := a.baseToolsForPlanMode(planModeEnabled, planEnabled, memoryEnabled)
+	base := a.baseToolsForPlanMode(planModeEnabled, planEnabled, memoryEnabled, false, false)
 	base = a.filterHybridTools(base, mode, "")
-	if !a.toolCapabilityRestricted {
+	ceiling, restricted := a.toolCapabilitySnapshotLocked()
+	if !restricted {
 		return a.configureToolSchemaPublication(base)
 	}
-	return a.configureToolSchemaPublication(filterToolSchemaByCeiling(base, a.toolCapabilityCeiling))
+	return a.configureToolSchemaPublication(filterToolSchemaByCeiling(base, ceiling))
 }
 
 func (a *App) filterHybridTools(base []*genai.Tool, mode, message string) []*genai.Tool {
@@ -2539,9 +2615,9 @@ func toolSchemaDeclarationNames(schema []*genai.Tool) []string {
 
 // baseToolsForPlanMode applies feature and plan-mode gates but no invocation
 // capability ceiling. It does not touch App mutex-protected fields.
-func (a *App) baseToolsForPlanMode(planModeEnabled, planEnabled, memoryEnabled bool) []*genai.Tool {
+func (a *App) baseToolsForPlanMode(planModeEnabled, planEnabled, memoryEnabled, reviewFiles, readShell bool) []*genai.Tool {
 	if planModeEnabled {
-		return a.registry.PlanModeGeminiTools()
+		return a.registry.PlanModeGeminiToolsForSDK(reviewFiles, readShell)
 	}
 	// Feature-gate the schema: a tool the model must NOT call because its
 	// feature is off in config is dropped, so the model can't call a disabled
@@ -3103,7 +3179,7 @@ func (a *App) ResumeLastSession() error {
 	if err != nil {
 		return fmt.Errorf("failed to load last session: %w", err)
 	}
-	if state == nil || len(state.History) == 0 && (state.Goal.Current == nil || state.Goal.Current.Status != goals.Active) {
+	if !state.HasResumableContent() {
 		return fmt.Errorf("no previous session found")
 	}
 	return a.restoreLoadedSession(state, info, "previous session")
@@ -3127,11 +3203,33 @@ func (a *App) ResumeSession(sessionID string) error {
 	return a.restoreLoadedSession(state, info, fmt.Sprintf("session %q", sessionID))
 }
 
+// ResumeRemovedWorktreeSession restores an exact transcript at the current
+// workspace. The caller holds its writer lease and validates the binding
+// against the missing checkout and the launch repository.
+func (a *App) ResumeRemovedWorktreeSession(sessionID string, validate func(*chat.SessionState) bool) error {
+	if a.sessionManager == nil {
+		return fmt.Errorf("session manager not configured")
+	}
+	history, err := chat.NewHistoryManager()
+	if err != nil {
+		return err
+	}
+	state, err := history.LoadFull(sessionID)
+	if err != nil {
+		return err
+	}
+	if validate == nil || !validate(state) {
+		return fmt.Errorf("session worktree binding changed during startup")
+	}
+	state.RelocateWorkspace(a.workDir)
+	return a.restoreLoadedSession(state, nil, fmt.Sprintf("session %q", sessionID))
+}
+
 func (a *App) restoreLoadedSession(state *chat.SessionState, info *chat.SessionInfo, label string) error {
 	if state == nil {
 		return fmt.Errorf("cannot restore an empty session state")
 	}
-	if len(state.History) == 0 && (state.Goal.Current == nil || state.Goal.Current.Status != goals.Active) {
+	if !state.HasResumableContent() {
 		return fmt.Errorf("%s has no conversation history", label)
 	}
 	state.Goal = goals.Resume(state.Goal, time.Now())
@@ -3192,6 +3290,7 @@ func (a *App) restoreLoadedSession(state *chat.SessionState, info *chat.SessionI
 		messageCount = info.MessageCount
 	}
 	a.setSessionStartSource("resume")
+	a.resumeMCPTasks()
 	logging.Info("pre-loaded session", "session_id", loadedID, "messages", messageCount)
 	return nil
 }
@@ -3497,6 +3596,13 @@ func (a *App) GetUndoManager() *undo.Manager {
 // GetWorkDir returns the working directory.
 func (a *App) GetWorkDir() string {
 	return a.workDir
+}
+
+func (a *App) ProjectInstructionMemory() *appcontext.ProjectMemory {
+	if a.promptBuilder == nil {
+		return nil
+	}
+	return a.promptBuilder.ProjectMemory()
 }
 
 // ClearConversation clears the session history.
@@ -4140,9 +4246,12 @@ func (a *App) TogglePlanningMode() bool {
 // completion cannot repaint a newer authoritative ConfigUpdateMsg.
 func (a *App) togglePlanningModeWithRevision() (bool, uint64) {
 	a.mu.Lock()
+	return a.updatePlanningModeLocked(!a.planningModeEnabled)
+}
 
-	a.planningModeEnabled = !a.planningModeEnabled
-	newEnabled := a.planningModeEnabled
+// updatePlanningModeLocked publishes the plan state and releases a.mu.
+func (a *App) updatePlanningModeLocked(newEnabled bool) (bool, uint64) {
+	a.planningModeEnabled = newEnabled
 	if a.config != nil {
 		a.config.Plan.Enabled = newEnabled
 	}
@@ -5762,6 +5871,10 @@ func (a *agentRunnerAdapter) GetResult(agentID string) (tools.AgentResult, bool)
 	if !ok || result == nil {
 		return tools.AgentResult{}, false
 	}
+	var worktreePath string
+	if result.Metadata["isolated_workspace_retained"] == true {
+		worktreePath, _ = result.Metadata["isolated_workspace_dir"].(string)
+	}
 	return tools.AgentResult{
 		AgentID:       result.AgentID,
 		Type:          string(result.Type),
@@ -5775,6 +5888,7 @@ func (a *agentRunnerAdapter) GetResult(agentID string) (tools.AgentResult, bool)
 		Duration:      result.Duration,
 		Completed:     result.Completed,
 		OutputFile:    result.OutputFile,
+		WorktreePath:  worktreePath,
 		PolicyBlock:   cloneToolPolicyBlock(result.PolicyBlock),
 	}, true
 }

@@ -216,7 +216,7 @@ func TestHandleQuitDoesNotWaitInsideBubbleTeaCallback(t *testing.T) {
 
 func TestHeadlessForegroundParticipatesInShutdownJoin(t *testing.T) {
 	application := &App{}
-	claim, err := application.claimHeadlessForeground(func() {})
+	claim, err := application.claimHeadlessForeground(func() {}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

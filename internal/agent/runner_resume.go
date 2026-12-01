@@ -8,10 +8,20 @@ import (
 	"time"
 
 	"gokin/internal/logging"
+	"gokin/internal/tools"
 )
 
 // Resume resumes an agent from a saved state.
 func (r *Runner) Resume(ctx context.Context, agentID string, prompt string) (string, error) {
+	if canPromoteTask(ctx) {
+		return runForegroundTask(ctx, func(worker context.Context, task *foregroundTask) (string, error) {
+			return r.resume(worker, agentID, prompt, task)
+		})
+	}
+	return r.resume(ctx, agentID, prompt, nil)
+}
+
+func (r *Runner) resume(ctx context.Context, agentID string, prompt string, task *foregroundTask) (string, error) {
 	if r.store == nil {
 		return "", fmt.Errorf("agent store not configured")
 	}
@@ -23,6 +33,9 @@ func (r *Runner) Resume(ctx context.Context, agentID string, prompt string) (str
 	state, err := r.store.Load(agentID)
 	if err != nil {
 		return "", fmt.Errorf("failed to load agent state: %w", err)
+	}
+	if !tools.TaskAllowsResumeType(ctx, string(state.Type)) {
+		return "", fmt.Errorf("agent type %q is outside the task allow-list", state.Type)
 	}
 	runLease, err := r.acquireAgentRunLease(state.ID)
 	if err != nil {
@@ -39,11 +52,16 @@ func (r *Runner) Resume(ctx context.Context, agentID string, prompt string) (str
 
 	// Restore history
 	if err := agent.RestoreHistory(state); err != nil {
+		agent.abandonWorktreeLock()
 		return "", fmt.Errorf("failed to restore agent history: %w", err)
 	}
+	agent.markResumePending()
 
 	r.mu.Lock()
 	r.agents[agent.ID] = agent
+	if task != nil {
+		r.results[agent.ID] = &AgentResult{AgentID: agent.ID, Type: agent.Type, Status: AgentStatusPending}
+	}
 	r.mu.Unlock()
 
 	attachMetaAgentMonitoring(agent, deps.metaAgent)
@@ -56,9 +74,10 @@ func (r *Runner) Resume(ctx context.Context, agentID string, prompt string) (str
 	runCtx, runCancel = agentRunContext(ctx, agent)
 	defer runCancel()
 	agent.SetCancelFunc(runCancel)
+	finished := task.publish(ctx, agent)
 
 	startTime := time.Now()
-	result, err := agent.Run(runCtx, prompt)
+	result, err := runAgentWithPanicRecovery(agent, runCtx, prompt, "resume")
 	duration := time.Since(startTime)
 
 	if result == nil {
@@ -71,6 +90,7 @@ func (r *Runner) Resume(ctx context.Context, agentID string, prompt string) (str
 			Duration:  duration,
 		}
 	}
+	agent.finishPendingResume(result)
 
 	if deps.metaAgent != nil {
 		deps.metaAgent.UnregisterAgent(agent.ID)
@@ -86,10 +106,7 @@ func (r *Runner) Resume(ctx context.Context, agentID string, prompt string) (str
 
 	r.recordAgentExecutionLearning(deps, string(state.Type), prompt, result, duration, "resume")
 	r.reportAgentUsage(agent.ID, result)
-	r.mu.Lock()
-	r.results[agent.ID] = result
-	r.mu.Unlock()
-	r.notifyResultReady(agent.ID)
+	r.publishBackgroundResult(agent.ID, result, finished)
 
 	if err == nil && workspaceErr != nil {
 		err = workspaceErr
@@ -118,6 +135,9 @@ func (r *Runner) ResumeAsync(ctx context.Context, agentID string, prompt string)
 	if err != nil {
 		return "", fmt.Errorf("failed to load agent state: %w", err)
 	}
+	if !tools.TaskAllowsResumeType(ctx, string(state.Type)) {
+		return "", fmt.Errorf("agent type %q is outside the task allow-list", state.Type)
+	}
 	runLease, err := r.acquireAgentRunLease(state.ID)
 	if err != nil {
 		return "", err
@@ -138,8 +158,10 @@ func (r *Runner) ResumeAsync(ctx context.Context, agentID string, prompt string)
 
 	// Restore history
 	if err := agent.RestoreHistory(state); err != nil {
+		agent.abandonWorktreeLock()
 		return "", fmt.Errorf("failed to restore agent history: %w", err)
 	}
+	agent.markResumePending()
 
 	r.mu.Lock()
 	r.agents[agent.ID] = agent
@@ -158,6 +180,7 @@ func (r *Runner) ResumeAsync(ctx context.Context, agentID string, prompt string)
 	invokeAgentStart(onStart, agent.ID, string(state.Type), prompt)
 
 	// Run agent asynchronously with proper cleanup
+	finished := beginBackgroundTask(ctx, agent)
 	leaseTransferred = true
 	go func() {
 		// Keep the lease through final persistence/result publication and panic
@@ -172,7 +195,7 @@ func (r *Runner) ResumeAsync(ctx context.Context, agentID string, prompt string)
 					"stack", logging.PanicStack())
 				r.publishResumedAgentPanic(
 					agent, deps, onComplete, string(state.Type), prompt,
-					"resume_async", p,
+					"resume_async", p, finished,
 				)
 			}
 		}()
@@ -208,6 +231,7 @@ func (r *Runner) ResumeAsync(ctx context.Context, agentID string, prompt string)
 
 		// Ensure Completed is always true so WaitWithContext doesn't spin
 		result.Completed = true
+		agent.finishPendingResume(result)
 
 		if deps.metaAgent != nil {
 			deps.metaAgent.UnregisterAgent(agent.ID)
@@ -225,10 +249,7 @@ func (r *Runner) ResumeAsync(ctx context.Context, agentID string, prompt string)
 
 		r.recordAgentExecutionLearning(deps, string(state.Type), prompt, result, duration, "resume_async")
 		r.reportAgentUsage(agent.ID, result)
-		r.mu.Lock()
-		r.results[agent.ID] = result
-		r.mu.Unlock()
-		r.notifyResultReady(agent.ID)
+		r.publishBackgroundResult(agent.ID, result, finished)
 
 		// Notify UI about agent completion
 		invokeAgentComplete(onComplete, agent.ID, result)
@@ -371,6 +392,7 @@ func (r *Runner) ResumeErrorCheckpoints(ctx context.Context) int {
 		}
 
 		if err := agent.RestoreFromCheckpoint(cp); err != nil {
+			agent.abandonWorktreeLock()
 			runLease.Release()
 			// Bumped Debug→Warn: a checkpoint that fails to restore is
 			// silently skipped (continue), so users with N broken
@@ -398,6 +420,7 @@ func (r *Runner) ResumeErrorCheckpoints(ctx context.Context) int {
 			}
 		}
 		if !supersededRemoved {
+			agent.abandonWorktreeLock()
 			runLease.Release()
 			continue
 		}
@@ -407,6 +430,7 @@ func (r *Runner) ResumeErrorCheckpoints(ctx context.Context) int {
 		// replay the same side effects from a checkpoint we failed to mark used.
 		consumed, err := r.store.ConsumeCheckpoint(cp.CheckpointID)
 		if err != nil {
+			agent.abandonWorktreeLock()
 			runLease.Release()
 			logging.Warn("failed to consume error checkpoint — not resuming",
 				"checkpoint_id", cp.CheckpointID,
@@ -415,6 +439,7 @@ func (r *Runner) ResumeErrorCheckpoints(ctx context.Context) int {
 			continue
 		}
 		if !consumed {
+			agent.abandonWorktreeLock()
 			runLease.Release()
 			logging.Debug("error checkpoint already consumed by another recovery path",
 				"checkpoint_id", cp.CheckpointID,
@@ -422,6 +447,7 @@ func (r *Runner) ResumeErrorCheckpoints(ctx context.Context) int {
 			continue
 		}
 
+		agent.markResumePending()
 		r.mu.Lock()
 		r.agents[agent.ID] = agent
 		r.results[agent.ID] = &AgentResult{AgentID: agent.ID, Type: agent.Type, Status: AgentStatusPending}
@@ -448,7 +474,7 @@ func (r *Runner) ResumeErrorCheckpoints(ctx context.Context) int {
 						"stack", logging.PanicStack())
 					r.publishResumedAgentPanic(
 						a, runDeps, onComplete, restoredType, continuationPrompt,
-						"resume_error_checkpoint", p,
+						"resume_error_checkpoint", p, nil,
 					)
 				}
 			}()
@@ -470,6 +496,7 @@ func (r *Runner) ResumeErrorCheckpoints(ctx context.Context) int {
 				applyAgentRunError(result, err)
 			}
 			result.Completed = true
+			a.finishPendingResume(result)
 
 			if runDeps.metaAgent != nil {
 				runDeps.metaAgent.UnregisterAgent(a.ID)
@@ -571,6 +598,11 @@ func (r *Runner) ResumeLastCheckpoint(ctx context.Context) (string, error) {
 
 	deps := r.snapshotAgentDeps()
 	agent := r.newRestoredAgent(ctx, deps, state, deps.permissions)
+	defer func() {
+		if !leaseTransferred {
+			agent.abandonWorktreeLock()
+		}
+	}()
 	if r.store != nil {
 		agent.SetStore(r.store)
 	}
@@ -600,6 +632,7 @@ func (r *Runner) ResumeLastCheckpoint(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("checkpoint %s was already consumed by another recovery path", cp.CheckpointID)
 	}
 
+	agent.markResumePending()
 	r.mu.Lock()
 	r.agents[agent.ID] = agent
 	r.results[agent.ID] = &AgentResult{AgentID: agent.ID, Type: agent.Type, Status: AgentStatusPending}
@@ -625,7 +658,7 @@ func (r *Runner) ResumeLastCheckpoint(ctx context.Context) (string, error) {
 				r.publishResumedAgentPanic(
 					a, runDeps, onComplete, string(state.Type),
 					"You were resumed from a checkpoint. Continue your previous task.",
-					"resume_last_checkpoint", p,
+					"resume_last_checkpoint", p, nil,
 				)
 			}
 		}()
@@ -647,6 +680,7 @@ func (r *Runner) ResumeLastCheckpoint(ctx context.Context) (string, error) {
 			applyAgentRunError(result, err)
 		}
 		result.Completed = true
+		a.finishPendingResume(result)
 
 		if runDeps.metaAgent != nil {
 			runDeps.metaAgent.UnregisterAgent(a.ID)
@@ -676,6 +710,24 @@ func (r *Runner) ResumeLastCheckpoint(ctx context.Context) (string, error) {
 	return agent.ID, nil
 }
 
+// A restored terminal status would cause Cancel to ignore a stop requested
+// after registration but before the new run starts.
+func (a *Agent) markResumePending() {
+	a.stateMu.Lock()
+	a.status = AgentStatusPending
+	a.stateMu.Unlock()
+}
+
+// Run can reject setup before it reaches Running and takes ownership of status.
+func (a *Agent) finishPendingResume(result *AgentResult) {
+	a.stateMu.Lock()
+	if a.status == AgentStatusPending {
+		a.status = result.Status
+		a.endTime = time.Now()
+	}
+	a.stateMu.Unlock()
+}
+
 // detachedResumeRunContext gives accepted asynchronous resumes the same
 // bounded lifetime as fresh asynchronous spawns while deliberately removing
 // only the caller/tool cancellation edge.
@@ -699,6 +751,7 @@ func (r *Runner) publishResumedAgentPanic(
 	onComplete func(string, *AgentResult),
 	agentType, prompt, strategy string,
 	panicValue any,
+	finished func(*AgentResult),
 ) {
 	end := time.Now()
 	start := agent.GetStartTime()
@@ -745,10 +798,7 @@ func (r *Runner) publishResumedAgentPanic(
 	r.recordAgentExecutionLearning(deps, agentType, prompt, result, duration, strategy)
 	r.reportAgentUsage(agent.ID, result)
 
-	r.mu.Lock()
-	r.results[agent.ID] = result
-	r.mu.Unlock()
-	r.notifyResultReady(agent.ID)
+	r.publishBackgroundResult(agent.ID, result, finished)
 	invokeAgentComplete(onComplete, agent.ID, result)
 }
 

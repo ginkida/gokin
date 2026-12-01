@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"gokin/internal/chat"
 	"gokin/internal/fileutil"
 	"gokin/internal/lifecycle"
 	"gokin/internal/securefs"
@@ -44,15 +45,18 @@ var errStateFileReplaced = errors.New("background state file identity changed wh
 // Prompts, flags, provider credentials, and model output deliberately never
 // enter this file; stdout/stderr live in private append-only log files.
 type Job struct {
-	ID          string    `json:"id"`
-	ParentJobID string    `json:"parent_job_id,omitempty"`
-	SessionID   string    `json:"session_id,omitempty"`
-	PID         int       `json:"pid,omitempty"`
-	State       string    `json:"state"`
-	WorkDir     string    `json:"work_dir"`
-	StartedAt   time.Time `json:"started_at"`
-	EndedAt     time.Time `json:"ended_at,omitempty"`
-	ExitCode    int       `json:"exit_code,omitempty"`
+	ID                string                    `json:"id"`
+	ParentJobID       string                    `json:"parent_job_id,omitempty"`
+	SessionID         string                    `json:"session_id,omitempty"`
+	PID               int                       `json:"pid,omitempty"`
+	State             string                    `json:"state"`
+	WorkDir           string                    `json:"work_dir"`
+	LaunchDir         string                    `json:"launch_dir,omitempty"`
+	HookWorktree      *chat.HookWorktreeBinding `json:"hook_worktree,omitempty"`
+	ManagedWorktreeID string                    `json:"managed_worktree_id,omitempty"`
+	StartedAt         time.Time                 `json:"started_at"`
+	EndedAt           time.Time                 `json:"ended_at,omitempty"`
+	ExitCode          int                       `json:"exit_code,omitempty"`
 
 	RunningAt     *time.Time        `json:"running_at,omitempty"`
 	TurnStartedAt *time.Time        `json:"turn_started_at,omitempty"`
@@ -186,17 +190,51 @@ func (s *Store) Sweep(maxAge time.Duration, keep int) {
 		if !tooMany && !tooOld {
 			continue
 		}
-		if held, leaseErr := s.WorkerLeaseHeld(entry.id); leaseErr != nil || held {
-			continue
-		}
-		s.removeJobArtifacts(entry.id)
+		_ = s.DeleteTerminal(entry.id, nil)
 	}
 }
 
-func (s *Store) removeJobArtifacts(id string) {
-	if path, err := s.jobPath(id); err == nil {
-		_ = os.Remove(path)
+// DeleteTerminal removes a job only after its worker has released ownership.
+// The optional callback can refuse deletion while the job remains recorded.
+// Conversation history is stored separately and survives the deletion.
+func (s *Store) DeleteTerminal(id string, beforeRemove func(Job) error) error {
+	deleted := false
+	defer func() {
+		if deleted {
+			s.removeJobArtifacts(id)
+		}
+	}()
+	worker, err := s.AcquireWorkerLease(id)
+	if err != nil {
+		return err
 	}
+	defer worker.Release()
+	metadata, err := s.acquireMetadataLease(id)
+	if err != nil {
+		return err
+	}
+	defer metadata.Release()
+	job, err := s.load(id, readPrivateRegular)
+	if err != nil {
+		return err
+	}
+	if !job.Terminal() {
+		return fmt.Errorf("background job %s is still %s", id[:8], job.State)
+	}
+	if beforeRemove != nil {
+		if err := beforeRemove(job); err != nil {
+			return err
+		}
+	}
+	path, _ := s.jobPath(id)
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	deleted = true
+	return nil
+}
+
+func (s *Store) removeJobArtifacts(id string) {
 	if path, err := s.StdoutPath(id); err == nil {
 		_ = os.Remove(path)
 	}
@@ -298,6 +336,9 @@ func (s *Store) Create(job Job) error {
 	}
 	if strings.TrimSpace(job.WorkDir) == "" {
 		return fmt.Errorf("background job work directory is empty")
+	}
+	if job.HookWorktree != nil && job.LaunchDir != job.HookWorktree.LaunchDir {
+		return fmt.Errorf("background job has inconsistent worktree binding")
 	}
 	path, _ := s.jobPath(job.ID)
 	if _, err := os.Lstat(path); err == nil {
@@ -761,6 +802,42 @@ func (s *Store) List(workDir string, includeCompleted bool) ([]Job, error) {
 	return s.listWithReadDir(workDir, includeCompleted, os.ReadDir)
 }
 
+// ActiveCheckoutUser checks ownership without updating other job records.
+func (s *Store) ActiveCheckoutUser(checkout, excludedID string) (string, error) {
+	entries, err := s.readJobEntries("", os.ReadDir)
+	if err != nil {
+		return "", err
+	}
+	if len(entries) > maxJobs {
+		return "", fmt.Errorf("background job directory contains more than %d entries", maxJobs)
+	}
+	for _, entry := range entries {
+		id, ok := strings.CutSuffix(entry.Name(), ".json")
+		if !ok || id == excludedID || entry.IsDir() {
+			continue
+		}
+		job, err := s.Load(id)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		relative, err := filepath.Rel(checkout, job.WorkDir)
+		if err != nil || !filepath.IsLocal(relative) || job.Terminal() {
+			continue
+		}
+		if job.State == StateStarting && time.Since(job.StartedAt) < startingGrace {
+			return job.ID, nil
+		}
+		held, err := s.WorkerLeaseHeld(id)
+		if err != nil || held {
+			return job.ID, err
+		}
+	}
+	return "", nil
+}
+
 func (s *Store) listWithReadDir(workDir string, includeCompleted bool, readDir func(string) ([]os.DirEntry, error)) ([]Job, error) {
 	entries, err := s.readJobEntries("", readDir)
 	if err != nil {
@@ -791,7 +868,8 @@ func (s *Store) listWithReadDir(workDir string, includeCompleted bool, readDir f
 		if loadErr != nil {
 			return nil, loadErr
 		}
-		if cleanWorkDir != "" && filepath.Clean(job.WorkDir) != cleanWorkDir {
+		if cleanWorkDir != "" && filepath.Clean(job.WorkDir) != cleanWorkDir &&
+			(job.LaunchDir == "" || filepath.Clean(job.LaunchDir) != cleanWorkDir) {
 			continue
 		}
 		if !includeCompleted && job.Terminal() {

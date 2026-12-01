@@ -8,9 +8,71 @@ import (
 	"testing"
 
 	"gokin/internal/config"
+	"gokin/internal/mcp"
+	"gokin/internal/permission"
 	"gokin/internal/testkit"
 	"gokin/internal/tools"
 )
+
+func TestSDKDirectoryGrantRejectsReplacedDirectoryDuringApproval(t *testing.T) {
+	a, _, parent := newGrantTestApp(t)
+	a.permManager = permission.NewManager(nil, true)
+	dir := filepath.Join(parent, "fixture")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "readme.txt")
+	ctx := mcp.ContextWithLocalSDKMCPControl(mcp.ContextWithSDKConnection(t.Context(), nil))
+	ctx = permission.ContextWithPromptInput(ctx, permission.PromptInput{
+		ToolName: "read", ToolUseID: "fixture", Args: map[string]any{"file_path": path},
+	})
+	ctx = permission.ContextWithPromptHandler(ctx, func(_ context.Context, req *permission.Request) (permission.Decision, error) {
+		if req.DirectoryApproval != dir {
+			t.Fatalf("unexpected offered directory: %q", req.DirectoryApproval)
+		}
+		if err := os.Rename(dir, filepath.Join(parent, "old-fixture")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		req.DirectoryApproved = true
+		return permission.DecisionAllow, nil
+	})
+	if allowed, err := a.dirGrantPrompt(ctx, "read", path); allowed || err == nil {
+		t.Fatalf("a different directory inherited the approval: allowed=%t err=%v", allowed, err)
+	}
+	if a.isDirAccessAllowed(path) || len(a.ListAllowedDirs()) != 0 {
+		t.Fatal("the rejected approval left a directory grant")
+	}
+}
+
+func TestSDKSessionDirectoryRemovalChecksWholeBatch(t *testing.T) {
+	a, workDir, external := newGrantTestApp(t)
+	if _, err := a.GrantAllowedDir(external, false); err != nil {
+		t.Fatal(err)
+	}
+	ctx := mcp.ContextWithLocalSDKMCPControl(mcp.ContextWithSDKConnection(t.Context(), nil))
+	current := func() bool { return true }
+	if err := a.RevokeSDKSessionDirectories(t.Context(), []string{external}, workDir, current); err == nil {
+		t.Fatal("accepted a removal without a local SDK connection")
+	}
+	if err := a.RevokeSDKSessionDirectories(ctx, []string{external}, workDir, func() bool { return false }); err == nil {
+		t.Fatal("accepted a stale approval")
+	}
+	if err := a.RevokeSDKSessionDirectories(ctx, []string{external, "relative"}, workDir, current); err == nil {
+		t.Fatal("accepted an invalid directory in the removal batch")
+	}
+	if !a.isDirAccessAllowed(filepath.Join(external, "fixture")) {
+		t.Fatal("a rejected update removed the directory")
+	}
+	if err := a.RevokeSDKSessionDirectories(ctx, []string{external}, workDir, current); err != nil {
+		t.Fatal(err)
+	}
+	if a.isDirAccessAllowed(filepath.Join(external, "fixture")) {
+		t.Fatal("the session directory is still allowed")
+	}
+}
 
 func newGrantTestApp(t *testing.T) (*App, string, string) {
 	t.Helper()

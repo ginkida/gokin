@@ -68,6 +68,7 @@ func ProcessAuxiliaryStream(ctx context.Context, base Client, stream *StreamingR
 	}
 	response, err := ProcessStream(ctx, stream, handler)
 	if response != nil {
+		observeAuxiliaryUsage(ctx, base, response)
 		RecordContextTokenUsage(ctx, response.TotalInputTokens(), response.OutputTokens)
 		if policy, ok := ctx.Value(auxiliaryRequestKey{}).(AuxiliaryRequestPolicy); ok && policy.Record != nil {
 			provider := ""

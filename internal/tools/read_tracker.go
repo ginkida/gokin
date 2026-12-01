@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"sync"
@@ -28,16 +29,18 @@ type FileReadRecord struct {
 // If the same file range is requested again and the file hasn't changed (same ModTime+Size),
 // the executor replaces the full content with a short stub, saving context window space.
 type FileReadTracker struct {
-	mu       sync.RWMutex
-	records  map[string]*FileReadRecord // key: "filepath|offset|limit"
-	turnSeq  int
-	writeSeq int
+	mu        sync.RWMutex
+	records   map[string]*FileReadRecord // key: "filepath|offset|limit"
+	notebooks map[string]notebookReadStamp
+	turnSeq   int
+	writeSeq  int
 }
 
 // NewFileReadTracker creates a new tracker.
 func NewFileReadTracker() *FileReadTracker {
 	return &FileReadTracker{
-		records: make(map[string]*FileReadRecord),
+		records:   make(map[string]*FileReadRecord),
+		notebooks: make(map[string]notebookReadStamp),
 	}
 }
 
@@ -134,6 +137,24 @@ func (t *FileReadTracker) CheckAndRecord(filePath string, offset, limit, content
 	return false, nil, false, 0
 }
 
+type notebookReadStamp struct {
+	info   os.FileInfo
+	digest [sha256.Size]byte
+}
+
+func (t *FileReadTracker) recordNotebookRead(path string, stamp notebookReadStamp) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.notebooks[path] = stamp
+}
+
+func (t *FileReadTracker) notebookRead(path string, info os.FileInfo) (notebookReadStamp, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	stamp, ok := t.notebooks[path]
+	return stamp, ok && os.SameFile(stamp.info, info) && stamp.info.Size() == info.Size() && stamp.info.ModTime().Equal(info.ModTime())
+}
+
 // HasBeenRead reports whether the given (absolute) file path has any
 // active read record in the session. Used by Edit to block blind edits:
 // a model that greps a file and then tries to Edit it without Read has
@@ -161,6 +182,7 @@ func (t *FileReadTracker) HasBeenRead(filePath string) bool {
 func (t *FileReadTracker) InvalidateFile(filePath string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	delete(t.notebooks, filePath)
 
 	for key, rec := range t.records {
 		if rec.FilePath == filePath {
@@ -181,6 +203,7 @@ func (t *FileReadTracker) Reset() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.records = make(map[string]*FileReadRecord)
+	clear(t.notebooks)
 	t.turnSeq = 0
 	t.writeSeq = 0
 }

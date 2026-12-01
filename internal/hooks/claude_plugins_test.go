@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gokin/internal/claudesources"
 )
 
 func pluginTestRoot(t *testing.T, name, command string) string {
@@ -59,6 +61,36 @@ func TestPluginHooksManifestFormsMergeDeduplicateAndRefresh(t *testing.T) {
 	if err := m.CheckReady(); err != nil {
 		t.Fatalf("identical plugin repair failed: %v", err)
 	}
+}
+
+func TestEmptySettingSourcesRetainsManagedAndExplicitPlugins(t *testing.T) {
+	m, root, user, managed := managedTestManager(t, true, true)
+	ordinary := pluginTestRoot(t, "ordinary", "printf x >> ordinary-plugin")
+	required := pluginTestRoot(t, "required", "printf x >> required-plugin")
+	shadow := pluginTestRoot(t, "required", "printf x >> shadow-plugin")
+	explicit := pluginTestRoot(t, "explicit", "printf x >> explicit-plugin")
+	pluginTestRegistry(t, user, map[string][]claudePluginInstall{
+		"ordinary@org": {{Scope: "user", InstallPath: ordinary}},
+		"required@org": {{Scope: "user", InstallPath: required}, {Scope: "local", ProjectPath: root, InstallPath: shadow}},
+	})
+	writeClaudeSettingsTestFile(t, filepath.Join(user, "settings.json"), map[string]any{"enabledPlugins": map[string]any{"ordinary@org": true}})
+	writeClaudeSettingsTestFile(t, filepath.Join(managed, "managed-settings.json"), map[string]any{"enabledPlugins": map[string]any{"required@org": true}})
+	sources, err := claudesources.Parse("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.ConfigureClaudeSettingSources(sources)
+	m.ConfigureClaudePlugins([]string{explicit})
+	if err := m.PinCachedClaudePluginInstalls(); err != nil {
+		t.Fatal(err)
+	}
+	if results := m.RunPreTool(t.Context(), "write", nil); len(results) != 2 {
+		t.Fatalf("selected plugin hooks = %d, want 2", len(results))
+	}
+	assertManagedMarker(t, root, "ordinary-plugin", "")
+	assertManagedMarker(t, root, "required-plugin", "x")
+	assertManagedMarker(t, root, "shadow-plugin", "")
+	assertManagedMarker(t, root, "explicit-plugin", "x")
 }
 
 func TestManagedForcedPluginSurvivesDisableAndPreventsSideloadShadow(t *testing.T) {

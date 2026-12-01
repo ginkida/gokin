@@ -49,6 +49,15 @@ type goMutationSnapshot struct {
 	ChangedKnown     bool
 }
 
+func snapshotMutationForTool(name string, result ToolResult) goMutationSnapshot {
+	snapshot := snapshotGoMutation(result)
+	if result.Success && result.accessedFile != "" && !snapshot.PathsDeclared && (name == "write" || name == "edit") {
+		snapshot.Paths = []string{result.accessedFile}
+		snapshot.PathsDeclared = true
+	}
+	return snapshot
+}
+
 func snapshotGoMutation(result ToolResult) goMutationSnapshot {
 	snapshot := goMutationSnapshot{}
 	data, ok := result.Data.(map[string]any)
@@ -105,7 +114,7 @@ func (e *Executor) runGoDiagnosticsAfterMutation(ctx context.Context, call *gena
 		timeout = defaultGoDiagnosticsTimeout
 	}
 
-	files, relevant := goDiagnosticTargets(e.workDir, call, mutation)
+	files, relevant := goDiagnosticTargets(e.workspaceFor(ctx).WorkDir, call, mutation)
 	if !relevant {
 		return
 	}

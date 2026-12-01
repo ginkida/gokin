@@ -52,6 +52,40 @@ Three providers, one interface: **GLM (default), DeepSeek** (via Anthropic-compa
 
 Automated tests exercise provider protocol handling. Live model availability and quota limits depend on your account.
 
+Claude Code replacement work is tracked in the [compatibility matrix](evals/compatibility/claude-code.json),
+with implementation evidence, open gaps and acceptance results. The
+[hook event inventory](evals/compatibility/hooks-events.json) records current parser
+coverage separately from full lifecycle compatibility. Live coding quality,
+SDK/IDE integration and remote execution still require additional work and acceptance.
+
+`/compact [instructions]` supports Claude `PreCompact` and `PostCompact` settings
+hooks for model-backed full and incremental summaries. A blocking pre-hook stops
+the model request; successful pre-hook output guides the summary. Post-hooks receive
+the generated summary after the history commit. Cancellation and session changes
+discard stale results. Emergency hard truncation also honors `PreCompact`;
+refusing context-limit recovery preserves the original API error without retry.
+API overflow recovery first attempts a model-backed summary using pre-hook guidance;
+success emits `PostCompact` and permits one retry with the compacted history. A
+failed or non-reducing summary can fall back to hard truncation without rerunning
+the pre-hook. Hard truncation generates no summary or `PostCompact` event. Idle
+compaction and live-model recovery acceptance remain tracked gaps.
+
+A first [official Agent SDK acceptance suite](evals/compatibility/agent-sdk.md)
+covers text exchanges, sequential prompts, API errors, interruption and tool
+call/result identity. With
+`--verbose --output-format stream-json`, Gokin emits SDK model/history envelopes; ordinary
+stream-json output retains the native event format. Tool-use/results and block stream events
+are supported; text deltas buffer until a model round finishes for redaction.
+SDK host permission callbacks now support one-shot allow/deny, cancellation and
+validated input changes. SDK hook callbacks support PreToolUse, PostToolUse,
+PostToolUseFailure, UserPromptSubmit, Stop and SubagentStop, with native policy
+checks and cancellation. Embedded SDK MCP servers now use Gokin's native MCP
+client and tool permissions, including host approval, timeout and cancellation.
+The official SDK 0.3.327 passes local process scenarios for MCP status,
+dynamic server sets, reconnection and toggling embedded servers. Other hook
+events/output controls, low-latency streaming, persistent SDK permission updates
+and advanced SDK MCP configuration/controls still need work.
+
 ---
 
 ## Installation <a id="installation"></a>
@@ -263,10 +297,48 @@ registration returns `directory` and any reload `warnings`; up to 128 roots
 may be registered. Clear/resume drops the old conversation's registrations and
 discovery roots after its SessionEnd cleanup. Bare mode rejects discovery.
 
-Control frames use SDK envelopes; model/tool progress still uses Gokin's
-existing event schema. Full Agent SDK interoperability and host-provided hook
-callbacks/MCP servers remain incomplete. Initialization explicitly rejects
-unsupported callback/server setup rather than acknowledging unused settings.
+Control frames use SDK envelopes. With `--verbose --output-format stream-json`,
+model/tool messages also use SDK envelopes; ordinary stream-json retains Gokin's
+native progress format. SDK initialization registers supported hook callbacks
+through its active connection, including matcher/timeouts and `onFailure`.
+Disabled hooks and managed-only policy prevent registration; `--bare` disables
+these callbacks. Reinitialization revokes old callbacks and completed grants,
+while connection close/interrupt cancels pending requests. Unsupported hook
+events and unsupported MCP settings return explicit errors; unsupported output fields
+produce hook errors governed by `onFailure`. Full Agent
+SDK compatibility remains open; see the [acceptance matrix](evals/compatibility/agent-sdk.md).
+
+SDK `initialize.sdkMcpServers` registers in-process servers through the host's
+`mcp_message` control channel. Registration is an explicit session-only opt-in
+when automatic MCP discovery is disabled; it does not persist config or load
+project servers. Bare mode rejects this setup. Native config/plugin servers and
+existing tool implementations cannot be overwritten. Host permissions receive
+the real tool-use ID and MCP source metadata; parent agent IDs are not reused.
+Each transport generation gets distinct wire request IDs, including cancellation,
+so a delayed answer cannot satisfy a new connection's call. Reverse MCP traffic
+is received during initialization without waiting for the control worker.
+Closing the connection or retiring the server revokes its tools. Optional SDK
+manifests currently fall back to live handshakes with `not_honoured` reported.
+Per-server `timeout` and per-tool `always_ask`/`always_deny` are supported.
+Required asks survive allows, session approvals and `bypassPermissions`;
+`dontAsk` refuses them. An SDK `always_allow` does not grant permission.
+Initialize adds restrictions; changed policies revoke pending approvals and
+backend grants are one-shot and bound to the exact input. `mcpServerStatus()`
+reports actual connections, server provenance and registered tool metadata,
+without transport credentials. `setMcpServers()` manages the host's embedded
+SDK and external stdio, HTTP and SSE servers. Unchanged external definitions keep
+their connection. Changed definitions reconnect and revoke old tool approvals.
+Omitting a launch-supplied external server retains it until a set explicitly
+takes ownership of that name. Use `tools: []` to clear an embedded SDK policy
+list. A set can replace a configured or plugin server for the current
+session. Plugin reload keeps the SDK override in place. Built-in servers
+and other hosts’ servers keep their names.
+Local SDK startup accepts external stdio, HTTP and SSE servers through
+`mcpServersDelivery: "initialize"` or `--mcp-config`.
+`reconnectMcpServer()` and `toggleMcpServer()` can manage configured and
+plugin servers in a local SDK process, as well as the requesting connection’s
+own MCP servers. Toggling is session-only and preserves the server configuration.
+Replaced connections invalidate old approvals.
 Headless user records resolve slash workflows against the live skill/command
 catalog after startup and reloads. Prompt submission hooks run before dynamic
 shell rendering. Local commands such as `/clear` execute without a model call;
@@ -322,6 +394,212 @@ fork cannot repeat a source session's interrupted side effect.
 `--no-session-persistence` makes the process ephemeral and cannot be combined
 with `--resume`, `--continue`, or `--fork-session`; a deterministic
 `--session-id` remains available for ephemeral JSON automation.
+
+`--resume <id-or-title>` also resolves saved session titles in the current
+workspace. Use the ID if more than one session has the same title. An Agent
+SDK host can name a new session or rename the active session. Resuming a
+session retains its saved title.
+
+Use `gokin sessions` to inspect or update saved local sessions without
+starting a model or loading provider configuration.
+
+    gokin sessions list --dir . --limit 10
+    gokin sessions info <id>
+    gokin sessions messages <id> --offset 20 --limit 10
+    gokin sessions messages <id> --with-ids
+    gokin sessions messages <id> --delegated
+    gokin sessions messages <id> --agent <agent-id> --limit 20
+    gokin sessions fork <id> --up-to <message-uuid> --title "Try a different approach"
+    gokin sessions rename <id> "Review migration"
+    gokin sessions tag <id> reviewed
+    gokin sessions tag <id>
+
+`list`, `info` and `messages` return JSON. Omit `--dir` to include all
+local projects. The message export reconstructs saved originals from the
+compaction journal and applies pagination to the reconstructed conversation.
+It uses Gokin's native format, including structured tool calls and results.
+Use `messages <id> --retained` to inspect the saved context window with its
+summary markers, including when the archive is missing. An active session's
+writer lock blocks rename and tag changes until it closes.
+
+`fork` returns a new `sessionId` to pass to `gokin --resume`. It copies
+the conversation through the selected message, including that message. Omit
+`--up-to` to copy the whole transcript. Use message UUIDs from `--with-ids`.
+For saved main-session messages, Gokin also accepts UUIDs supplied on SDK
+user prompts and UUIDs from committed SDK assistant and tool-result frames.
+With `--with-ids`, pagination follows the SDK's message boundaries, including
+tool results emitted as separate frames. Forking at one of those frames
+includes the results through that frame. The new session inherits the provider
+and launch restrictions. It starts with its own file checkpoints, tag and
+tool recovery state.
+
+When an SDK interrupt cuts off a main-session assistant reply, its visible
+text is saved with the streamed UUID and marked `aborted` in
+`sessions messages --with-ids`. That UUID can select a fork point.
+
+For a saved SDK session, `messages --delegated` reads the recorded subagent
+frames in stream order. Use `--agent` to filter by the SDK's `agent_id`.
+Each frame includes its original UUID and parent tool call ID. Nested frames
+also identify the parent agent. When an SDK interrupt cuts off a foreground
+subagent reply, that reply's visible text is saved as an `aborted` frame.
+Resuming the subagent through `Task` in the same session can continue from
+that text after a restart, with the same `agent_id` and original
+`parent_tool_use_id`. The main conversation remains the source for
+`sessions fork`.
+
+In an open SDK stream, `Task` with `run_in_background: true` can finish after
+the main result. The stream carries the subagent's frames, and saved sessions
+include them in `messages --delegated`. Closing the input stops unfinished
+SDK tasks and saves any visible partial reply before releasing the session.
+`/clear` also stops them and saves the partial reply in the previous session.
+SDK hosts can call `stopTask(task_id)` to stop a background subagent or Bash
+command. `backgroundTasks(tool_use_id)` moves a running subagent or an eligible
+Bash command to the background. Omit the ID to move all eligible tasks in the
+connection. The active run keeps its ID while the main turn proceeds. Bash also
+accepts `run_in_background: true` and includes its output file in the task
+notification. Scoped plan approvals and isolated apply-back workspaces keep
+their Bash commands in the foreground.
+Use the `task_started`, `task_updated`, `task_notification` and
+`background_tasks_changed` events to follow the tasks in a connection.
+Reports from background tasks launched by the main agent trigger a follow-up
+while the SDK connection stays open. The follow-up result carries
+`origin.kind: "task-notification"` and the task's `runId`.
+A nested task's report goes to the launching subagent's next model request.
+If the subagent finishes without another request, the main agent gets it.
+Persistent SDK sessions recover queued reports on reconnect with their original
+run IDs. A report turn interrupted after dispatch may already have run, so the
+connection warns about it on resume.
+
+Use `gokin --worktree feature` (or `gokin -w feature`) to start a local
+session in `<repo>/.claude/worktrees/feature`. Omit the name to generate
+one. The default `fresh` mode checks `origin` if its cached default branch
+is missing or the last fetch is at least 24 hours old. The noninteractive
+fetch has a five-second deadline. If it fails, Gokin uses the cached
+`origin/HEAD` or falls back to local `HEAD`. Set `worktree.baseRef` to `head`
+in Claude-compatible settings, or pass `--settings '{"worktree":{"baseRef":"head"}}'`,
+to include commits reachable from the current checkout's `HEAD`.
+A synchronous `WorktreeCreate` command or HTTP hook in Claude-compatible settings
+or a plugin can supply the directory for a foreground `--worktree` launch.
+The last nonempty line of command stdout or the HTTP response field
+`hookSpecificOutput.worktreePath` supplies the path, which may be relative
+to the launch directory. A Git repository is optional for a hook-supplied
+directory. Resume by session ID from the checkout or from the original
+launch directory. Gokin verifies both directories before following the
+saved checkout from the launch directory. On interactive exit from the session
+that created it, Gokin cleans up an unnamed checkout automatically when Git
+verifies it is clean or when a non-Git checkout is empty. Named checkouts and
+checkouts with changes require an explicit `remove` choice. `WorktreeRemove`
+controls cleanup when configured. Otherwise, Gokin uses Git for a verified
+linked checkout and preserves its branches. If the hook leaves the directory
+in place, you can resume there. If the directory has disappeared, resume by ID
+from the original launch directory to continue there. Headless runs keep the
+checkout.
+
+`worktree.baseRef` also controls the starting commit for subagents running in
+isolated Git worktrees. Set `isolation: worktree` in the agent definition
+or pass it in a Task call to request a separate Git worktree. Gokin removes
+a clean checkout, returns the path when it contains changes, and reopens the
+retained worktree when the subagent resumes. Git locks the checkout during
+the run and Gokin releases its lock on completion. Resuming a saved subagent
+can recover a lock left by an interrupted process when its recorded ownership
+matches and the operating system has released its lease. These checkouts are created in
+the system temporary directory. Gokin's automatic apply-back mode computes
+the changes from the subagent's starting commit.
+For explicit subagent isolation, a synchronous `WorktreeCreate` hook
+can provide a separate checkout, including a directory without Git. Gokin
+keeps the supplied directory after the run, returns its path, and checks it
+when the subagent resumes. Relative file paths resolve from that checkout.
+The hook owns cleanup. An Agent SDK host can also
+register a synchronous `WorktreeCreate` callback for this subagent launch.
+The callback receives the parent tool-use ID and returns the same
+`hookSpecificOutput.worktreePath` field as an HTTP hook.
+On startup, Gokin can remove expired explicit subagent checkouts with a
+recorded base and no local work. Set `cleanupPeriodDays` in Claude-compatible
+settings to change the 30-day default. Gokin keeps active and manually locked
+checkouts and preserves ignored files as local work.
+For headless coding within one process, select the workspace tools with
+`--tools EnterWorktree,ExitWorktree,read,write,edit,bash,git_status`. `enter_worktree` takes
+an optional local `name` to create or reuse a checkout, or a `path` to a
+registered checkout under the same repository's `.claude/worktrees`.
+`exit_worktree` with `{"action":"keep"}` restores the launch directory for
+subsequent tool calls. `{"action":"remove"}` also removes an unchanged
+checkout created by the current entry and deletes its creation branch at the
+recorded commit. Add `"discard_changes":true` to request one-time approval
+from an SDK host for discarding changes in a checkout created by the current
+entry. Gokin verifies the file contents, index and branch again before
+removing it. The inspection covers up to 10,000 entries and 64 MiB of file
+and index data. Existing and locked worktrees stay in place.
+Each workspace control runs as the only tool call in
+its model response. This mode supports reading, editing, notebook editing,
+directory and Git inspection, Bash, `run_tests` and `verify_code`.
+Bash starts at the selected checkout root and keeps its working directory
+between calls. Leaving the checkout restores the prior Bash directory.
+The shell sandbox uses the selected workspace and its Git metadata.
+Writes and edits use the selected checkout and its Read history. Complete strict
+turn verification while the edited checkout is active.
+
+With session persistence enabled, `--resume <id>` reopens a selected checkout
+from its repository or from inside the checkout. `--continue` from the launch
+directory restores the most recent session and its selected checkout. Gokin
+checks the saved repository and checkout identities before running any tools.
+If the checkout was deleted, Gokin resumes in the launch directory and clears
+the selection. A replacement checkout causes the resume to fail. A resumed
+session retains removal ownership for the checkout it created and kept active.
+Removal still checks the original creation state, and discarding changes requires
+fresh approval.
+
+On `/exit` or a normal keyboard quit from a freshly created Git `--worktree`, Gokin
+removes a clean unnamed checkout and its branch. A named checkout or one with
+changes prompts for a choice. Press Enter to keep it or type `remove` to
+confirm. If you switched branches, Gokin asks first and preserves the checked-out
+branch and its commits when removing the checkout and its original branch.
+Ignored files count as changes. A checkout in use by another session
+stays available. Reused checkouts and headless runs keep their worktrees.
+Clean checkouts with initialized or deinitialized Git submodules can also be
+removed. Gokin preserves local submodule objects, refs and reflogs in the main
+repository's `.git/gokin-submodule-recovery` directory and prints the exact path.
+Changes inside a submodule or a checkout at a different commit from its gitlink
+require explicit confirmation. Gokin rechecks the working files, index and
+submodule HEAD before removing the checkout. The recovery directory preserves
+local commits and metadata. Foreground worktree execution journals are stored
+outside the checkout.
+
+Discard inspection streams file contents and uses the inspection deadline.
+If inspection times out, it leaves the checkout in place.
+
+Add a `.worktreeinclude` file at the root of the main checkout to copy
+selected ignored files into new worktrees using Git ignore patterns. For
+automatic apply-back worktrees, the selected base must also ignore the
+copied file. Files already present in the checkout and symlinks are skipped.
+In a registered linked checkout, Gokin looks in the main checkout for
+`.claude/agents`, `.claude/skills`, or `.claude/commands` when that
+directory is absent from the linked checkout. Each directory is resolved
+independently. An empty local directory also takes precedence.
+The worktree stays on disk. Resume
+it by ID from the same repository with `gokin --resume <id>`, or specify
+the checkout explicitly with `gokin -w feature --resume <id>`.
+If a recorded worktree has been removed, `gokin --resume <id>` from the
+original repository can continue the conversation in the launch directory.
+The repository must match the identity recorded in the session. Gokin keeps
+the session's tool restrictions and drops pending retries and undo data tied
+to the deleted checkout.
+With sandboxing disabled, opening a named worktree in `fresh` mode can refresh
+its original branch to the remote default. Gokin checks that the checkout is
+clean and that the tip is a known base or is already merged with its upstream
+branch deleted. Gokin preserves the tip on session resume, for `head` and
+PR/MR selections, and when it cannot verify those conditions.
+Names such as `feature/ui` use `feature+ui` in the worktree directory and
+branch name. Pass `--worktree '#123'`, a GitHub pull request URL, or a GitLab
+merge request URL to start at that review's head commit from the repository's
+`origin`. The checkout is named `pr-123` in each case. The fetch uses
+noninteractive Git authentication. The flag supports interactive, headless,
+and detached launches.
+Detached jobs lock their selected worktree while running. Gokin releases that
+lock on shutdown. A later job can recover a lock left by an interrupted worker
+when its recorded ownership and lease confirm it is inactive. Worktrees
+created for detached jobs use the same `cleanupPeriodDays` cutoff. Opening
+one in a foreground Gokin session keeps it out of automatic cleanup. Cleanup
+removes the checkout directory and leaves its Git branch available.
 
 Interactive `/resume` opens a searchable list of saved sessions for the
 current project. Type a topic or session ID, select with **↑/↓**, and press
@@ -407,12 +685,30 @@ for recovery. The full rewind UX remains under validation against the
 durable job ID immediately. The worker runs in a separate process group,
 forces stream-JSON output into private `0600` logs, persists non-secret control
 metadata atomically, and holds an OS file lease for its entire lifetime.
+Use `gokin --bg --worktree review -- "inspect this change"` to run a
+detached session in a separate checkout. `gokin agents` lists that job from
+the launch directory and from the checkout. The checkout stays on disk when
+the job exits, and `gokin respawn <id>` reuses it.
+With hooks enabled, a `WorktreeCreate` hook can supply the checkout
+for a detached launch, including a directory without Git. `respawn` and
+`--bg --resume <session-id>` reuse that checkout without running the hook
+again. If the checkout was removed, running `--bg --resume <session-id>`
+from the original launch directory continues there.
 `gokin agents [--json] [--all] [--cwd <dir>]` works from another process;
 `gokin logs <id> --follow` streams stdout/stderr; and `gokin stop <id>` signals
 only a PID whose matching worker lease is still held, preventing stale PID
 metadata from killing an unrelated process. UUID prefixes are accepted when
 unambiguous. Crashed or externally killed workers are reconciled to
 `interrupted`, while an explicitly stopped worker becomes `stopped`.
+`gokin rm <id>` removes a finished job from the list and keeps its
+conversation for `--resume`. It removes an unchanged, verified Git checkout
+created for the job and keeps the branch. If Git reports local work, the
+refusal reports changed or untracked files, ignored files, and extra commits.
+For an empty hook-created checkout,
+it dispatches the configured `WorktreeRemove` command or HTTP hook. The
+event reports the launch directory as `cwd`.
+If the directory has files, or the hook fails and the directory remains,
+the job stays in the list.
 `gokin send <id> <message>` writes a bounded private control record. The worker
 atomically claims it and steers it into the active model/tool loop; if the
 steering window has already closed, it becomes the next synchronous turn with
@@ -458,6 +754,9 @@ the selected model has no explicitly maintained tariff. Foreground execution,
 delegated `task` agents, retries, planning, summarization, and semantic
 reflection share one atomic ledger; budgeted provider rounds are serialized so
 parallel agents cannot independently race past the same remaining allowance.
+An Agent SDK stream shares `maxBudgetUsd` across its turns. A resumed query
+starts with a fresh allowance, and a successful `/clear` resets it. The
+cumulative usage report still includes recorded spend from a resumed session.
 Hitting an explicit turn cap is a typed `max_turns` failure rather than a
 successful-but-incomplete response. Foreground retries, completion reviews,
 automatic verification fixes and Stop-hook follow-ups share that turn count.
@@ -508,6 +807,49 @@ name, Gokin continues enforcing sandbox, path-boundary, hard command-safety,
 hook, and tool-capability controls. When the flag is omitted, the configured
 permission and plan modes are preserved.
 
+In a local Claude Agent SDK stream, `setPermissionMode()` switches these
+modes during the session. The host can enable runtime bypass with
+`allowDangerouslySkipPermissions` at launch. Saved run limits and explicit
+denials still apply. Changing modes cancels outstanding permission prompts.
+In `plan` mode with `canUseTool`, each `Edit`, `Write`, or `NotebookEdit`
+requires its own approval, even when a matching allow rule exists. The approved call leaves
+the session in `plan` mode. `NotebookEdit` replaces, inserts, or deletes one
+cell in a Jupyter notebook after `Read`. Use the cell ID shown by `Read`,
+or a zero-based `cell-N` address. Local Unix SDK sessions can also use `pwd`,
+`cat`, `head`, `tail`, `wc`, and `grep` through Bash for read-only work
+with literal, authorized paths. The same mode supports nonrecursive `ls`,
+`sed -n` with a print address or range, and `find -maxdepth 1 -name`.
+`git status` and `git diff` also work in ordinary checkouts and registered
+linked worktrees when Read rules permit the repository paths. They can run
+alone or with other approved readers, for example `git status --short && pwd`
+or `git diff --stat | grep -F README.md`.
+Use `--` followed by literal repository-relative files or directories to limit
+the result. Quote an explicit Git pattern, for example `git diff -- ':(glob)src/**/*.go'`,
+to select files by pattern. Use `':(exclude)vendor'` to omit a directory from
+the selection. These commands use isolated Git metadata and selected display options.
+Native planning stays read-only.
+For an eligible workspace Edit, Write, or NotebookEdit prompt in default mode, `canUseTool`
+can select the offered session `setMode` update for `acceptEdits`.
+The setting applies to the approved call and future edits in that session.
+On Unix, the mode also accepts workspace Bash calls to `mkdir`, `touch`,
+`rm`, `rmdir`, `cp`, and `mv` with literal paths. This includes `mkdir -p`,
+`rm -f`, and copying or moving one file into an existing directory.
+Additional directories must already be authorized. Explicit permission
+rules apply to the resulting path as well as the supplied operands.
+The SDK host can also use `setModel(id)` to select a model on the configured
+provider for the next turn. `setModel()` restores the launch model. This
+keeps the same conversation and leaves the saved configuration intact.
+The SDK launch `thinking` option and `setMaxThinkingTokens()` also apply
+to this stream. A runtime change takes effect on the next turn and `null`
+restores the launch policy. Gokin translates the budget into the configured
+provider's thinking controls.
+Agent SDK hosts can call `getContextUsage()` to read the effective context
+window, estimated instruction/tool/history costs, and the latest API usage.
+The report uses local estimates for both detail modes and marks them as such.
+SDK results also include cumulative `modelUsage` and estimated cost for
+observed calls, with per-turn main-loop counters in `usage`. Saved sessions
+carry the cumulative figures through resume and fork.
+
 In headless mode, a permission-mode or permission-rule denial is an ordinary
 error tool result: the model is told not to retry that call and may finish the
 request using its remaining tools. `dontAsk` never prompts, denies calls that
@@ -529,9 +871,11 @@ hooks remain terminal with `status: "policy_blocked"`. Hook stops retain the
 existing `error.kind: "hook_stopped"` diagnostic.
 
 `--brief` requests one final summary line without verification narration. JSON
-results always include `files_changed`, a sorted array of workspace-relative
-paths reported as mutated by the foreground and invocation-owned child tool
-ledgers, including edits without Bash. Text mode buffers the answer and prints
+results always include `files_changed`, a sorted array of paths reported as
+mutated by the foreground and invocation-owned child tool ledgers, including
+edits without Bash. Paths are relative to the launch directory when contained
+there. Writes in an explicitly entered worktree outside that directory are
+reported with absolute paths. Text mode buffers the answer and prints
 the summary followed by one changed path per line. Read-only and denied calls
 add no paths. Unreported shell side effects are not inferred from unrelated
 pre-existing Git changes. A supplied `--json-schema` remains authoritative.
@@ -612,6 +956,158 @@ The child retains the rendered instructions through compaction. Its grants
 stay in that child's run, its restrictions follow further delegation, and the
 parent receives the worker's result without loading those instructions or
 activating the child's grants.
+
+Gokin imports Claude Markdown subagents at startup from
+`$CLAUDE_CONFIG_DIR/agents/` (default `~/.claude/agents/`), project
+`.claude/agents/` from the current directory through the Git worktree root,
+and `.claude/agents/` in explicitly supplied `--add-dir` directories. It
+also reads definitions under `.claude/agents/` in the local managed settings
+directory. Definitions use the frontmatter `name` and `description` and the
+Markdown body becomes part of the delegated system instructions. Imported
+agents use the native `task` tool and appear in Agent SDK `supportedAgents()`.
+
+Managed definitions take precedence among the imported files, followed by
+the closest project definition, launch-time additional directories in flag
+order, then user definitions. Existing Gokin names take precedence over
+imports. The local managed `strictPluginOnlyCustomization` agent lock
+suppresses user, project and additional-directory imports.
+
+Supported execution fields include `tools`, `disallowedTools`, `model`,
+`effort` and `maxTurns`. Model selection and effort follow Gokin's active
+provider. Tool restrictions intersect with the caller's available tools.
+Edits, additions and removals in the project, user and local managed sources
+take effect on the next catalog lookup after a one-second refresh interval.
+Each running delegation keeps the definition it started with. Restart to
+read changed definitions from `--add-dir` directories. Agent SDK
+`supportedAgents()` reports its initialization snapshot.
+Definitions requesting currently unsupported behavior such as scoped hooks,
+skill preloading, memory or a custom permission mode are skipped with a
+diagnostic.
+
+Use `--agents` with a JSON object keyed by agent name to define subagents
+for a launch. In headless mode the flag can also point to a JSON file.
+Agent SDK hosts can pass the same object as `options.agents`. Each
+definition requires `description` and `prompt` and accepts the execution
+fields listed above. A launch definition takes precedence over a matching
+project or user Markdown definition. An SDK definition wins a collision
+with a CLI definition. Local managed definitions and existing native
+Gokin names retain priority. The managed `disableSideloadFlags` setting
+blocks both launch sources. Invalid batches fail before the first model
+request.
+
+Select a profile for the main session with `--agent <name>` or Agent SDK
+`options.agent`. Gokin applies the profile's system prompt, model and
+tool restrictions to the main session. An explicit model or system prompt
+can override the corresponding profile default. A profile with
+`initialPrompt` submits it before the first user prompt on a fresh
+launch. The saved session records the selected name and effective tool
+limits. On resume, a missing profile falls back to the default prompt
+and model and retains those tool limits.
+
+In the main profile, `tools: Agent(reviewer, researcher), Read` restricts
+delegation to the listed subagent types. `Task(...)` is an alias, and a bare
+`Agent` allows the full catalog. The session saves the effective type list
+and retains it on resume, including when the profile is unavailable.
+
+Set `"agent": "code-reviewer"` in your Claude settings to choose a default.
+Gokin resolves that setting from local managed settings, trusted
+`.claude/settings.local.json` and `.claude/settings.json`, and user
+`settings.json` in precedence order. An explicit `--agent` or SDK
+`options.agent` wins, followed by the profile saved in a resumed session.
+Automatically selecting a project-defined agent requires workspace trust.
+
+Use `--setting-sources user,project` or SDK
+`settingSources: ["user", "project"]` to select which Claude-style
+settings and instruction files Gokin discovers. The default includes
+`user`, `project`, and `local`. An empty list disables ordinary Claude
+filesystem discovery. Managed policy, Gokin configuration, and explicit
+SDK agents and plugin directories remain available.
+
+Use `--settings ./settings.json`, `--settings '{"effortLevel":"low"}'`, or the
+Agent SDK's `options.settings` to configure a launch. Gokin reads `model`,
+`effortLevel` for the GLM 5.3 family, `agent`, and the permission fields
+`allow`, `ask`, `deny`, and `defaultMode`. The JSON file must be a regular
+file up to 2 MiB. In a streaming SDK session, `applyFlagSettings()` can
+change the model, effort and permission rules for the next turn. Each
+`permissions` object replaces the previous live object. Use
+`permissions: null` to clear the live rules and retain the launch rules.
+Use `setPermissionMode()` to change the running session's mode.
+With Gokin's `hooks.enabled: true`, launch settings can include a `hooks`
+map using the same handlers as `settings.json`. The SDK can replace its
+live hook map with `applyFlagSettings({hooks: ...})` or clear it with
+`applyFlagSettings({hooks: null})`. Subsequent hook events use the new map
+and keep the launch hooks in place. Managed-only and disabled-hook
+policies still apply.
+Use `getHooksListing()` to inspect hook sources, event counts and policy
+without starting a turn. HTTP hook addresses and headers stay private.
+Use `getSettings()` to see merged settings and their sources, the model and
+effort selected for the next turn, and the active CLI and flag permission rules.
+The response omits environment values and HTTP hook credentials.
+`listPermissionRules()` lists committed launch and live permission rules,
+CLI tool restrictions, SDK MCP policies and local workspace directory grants.
+Each row identifies its source. Live rules queued during a turn appear
+when the next turn applies them.
+Gokin loads supported `permissions.allow`, `permissions.ask` and
+`permissions.deny` rules from selected user files, trusted project and
+local files, and managed files at session startup. A single leading slash
+anchors a file pattern at the settings source. Shared local settings in a
+Git worktree use the session's working directory as that anchor.
+In a settings file's `ask` or `deny` list, a relative pattern beginning
+with `!` can exempt a path from earlier relative patterns in that same
+file. Independent or anchored restrictions still apply.
+Scoped file restrictions also cover literal paths in recognized Bash file
+commands and redirections. Bash approvals and the shell sandbox remain
+separate checks.
+An SDK permission callback can return one offered `updatedPermissions`
+rule for the exact Bash command or a workspace file opened with Read,
+Edit or Write. A session rule applies in memory.
+In a trusted workspace with local settings enabled, a local rule is
+saved in `.claude/settings.local.json` after the approved command runs.
+A later SDK approval can revoke exact `allow` rules with `removeRules`
+in `session` or trusted `localSettings`. A local removal also persists
+in `.claude/settings.local.json`.
+When a local SDK tool requests a file outside the workspace,
+`canUseTool` can return the offered session `addDirectories` update.
+The approved directory is available to the current call and later calls
+in the same session. On a later tool approval, return a session
+`removeDirectories` update with the absolute paths to revoke. Direct
+SDK reads of the revoked paths then follow the remaining directory policy.
+Use `updateSettings("localSettings", {outputStyle: "Concise"})` to save a
+built-in output style and apply it on the next request. Use
+`updateSettings("userSettings", {effortLevel: "high"})` to save the
+current model's default effort. Later GLM 5.3 sessions load that preference
+when the user source is selected. The running session keeps its effort,
+and `max` leaves the settings file intact. Both calls require a local
+process session with the corresponding source enabled.
+Custom Markdown styles can come from the user configuration, a trusted
+project's `.claude/output-styles` directories, managed settings, or a
+loaded plugin. The SDK lists them in initialization metadata.
+`reloadOutputStyles()` picks up added, edited, or removed styles during
+the session. In a Git subdirectory, the closest project's definition
+wins over the repository root's definition of the same name.
+The SDK can also send inline settings and `disallowedTools` in the initial
+stdin control request using `settingsDelivery: "initialize"` and
+`disallowedToolsDelivery: "initialize"`. Gokin validates both before the
+session starts and acknowledges the fields the host supplied.
+
+For a Git subdirectory or linked worktree on Unix, the main checkout's
+`.claude/settings.local.json` takes precedence over the starting
+directory's legacy local file. Shared project settings still come from the
+starting directory. Local plugin changes and SDK style updates target the
+main checkout when it is owned and eligible. Outside Git, local settings
+stay in the starting directory.
+
+Rules under `.claude/rules/` can use `paths` frontmatter to load when a
+matching file is read, written or edited. Literal single-file Bash reads
+such as `cat src/file.ts` also activate matching rules.
+
+Gokin loads `AGENTS.md` and `.claude/AGENTS.md` as project instructions
+when the workspace and its ancestors have no applicable Claude instruction
+file. A Read can also load instructions for the file's subdirectory. In
+Claude user or managed settings, the built-in plugin
+`cc-plugin-agents-md@builtin` accepts `options.instructionFiles` to select
+fallback, combined, Claude-only, or managed-only loading. Use
+`claudeMdExcludes` to exclude specific instruction paths.
 
 Skills can set `model` and `effort` without changing the session's saved
 settings. Inline overrides apply to the rest of the current turn and clear on
@@ -1094,7 +1590,7 @@ descendants.
 As in Claude Code, plugin agent `hooks`, `permissionMode`, `mcpServers` and
 `initialPrompt` fields are ignored; global plugin hooks still apply. Agent
 skill preloading, memory scopes, forced background execution, `omitClaudeMd`,
-worktree isolation and experimental cache controls remain pending and are
+and experimental cache controls remain pending and are
 rejected when requested. Malformed frontmatter is rejected with a warning
 rather than loading an unrestricted fallback. Discovery is limited to 128
 agents, 4 MiB in total, 256 KiB per file, 4096 entries per plugin and 16 directory
@@ -1105,9 +1601,180 @@ contained `.json` paths or mixed arrays. Later server entries replace earlier
 entries. Plugin servers connect when `mcp.enabled` is true, or when the plugin
 was explicitly selected with `--plugin-dir` or force-enabled by managed policy.
 Installed plugins respect the disabled MCP default; bare mode imports none. Supported transports are
-stdio and Streamable HTTP. Remote HTTP URLs require HTTPS; loopback HTTP is
-available for local servers. Bundles, URLs to bundles, legacy SSE and OAuth
-configuration remain pending and are rejected explicitly.
+stdio, Streamable HTTP and legacy HTTP+SSE (`type: sse`). Remote HTTP URLs require HTTPS; loopback HTTP is
+available for local servers. Bundles and URLs to bundles remain pending and
+are rejected explicitly. Plugin HTTP/SSE servers accept public `oauth` settings:
+`clientId`, `callbackPort`, `scopes` (a space-separated string) and
+`authServerMetadataUrl`. Secret fields are rejected.
+
+Legacy Streamable HTTP responses are decoded incrementally, including notifications
+before a response and empty SSE primer events. A response does not wait for the
+server to close its stream. Resumable response streams use GET with
+`Last-Event-ID` and the server's retry delay, without replaying the original
+POST. An independent GET notification stream survives the initialization
+command's timeout and resumes from its delivered event cursor. HTTP requests
+carry the negotiated MCP protocol version and session ID. Legacy protocol negotiation
+supports 2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25.
+
+Native legacy servers can be added with `/mcp add NAME sse URL` or
+`mcp_admin` using `transport: sse`. Endpoint events may select another path on
+the same origin; cross-origin endpoints are refused before credentials are
+sent. Legacy connections retain their own stream until disconnect or shutdown.
+These transport scenarios have local integration coverage.
+
+For stdio and HTTP, Gokin first probes `server/discover` for MCP 2026-07-28.
+Modern calls carry their version, identity and relevant capabilities on each
+request. HTTP mirrors the method, tool/prompt name or resource URI, and
+`x-mcp-header` parameters into matching headers, with safe encoding for Unicode
+and whitespace. Invalid header annotations exclude the affected tool.
+Legacy servers fall back to `initialize`; recognized modern errors remain
+modern errors. Set `MCP_PROTOCOL_NEGOTIATION=legacy` before starting Gokin to
+skip the probe for servers that require the older opening.
+
+Modern change notifications use a POST `subscriptions/listen` stream, with
+acknowledged filters and a fresh subscription after disconnection. They use
+no GET notification endpoint, session ID or `Last-Event-ID`. A disconnected
+ordinary call returns an error without resending the operation. Modern stdio
+subscription cancellation is correlated separately from tool calls.
+
+Modern `input_required` replies continue the original tool, resource or prompt
+operation with a new ID, its exact opaque server state and the requested input
+responses. Parallel operations keep their state and cancellation separate.
+Continuation rounds are bounded; unsupported result types surface an error.
+Interactive main-conversation tool calls can opt into the modern
+`io.modelcontextprotocol/tasks` extension when the server supports it and a
+private task journal is available. A returned task handle becomes a background
+task with an `mcp_...` ID. Use `/tasks`, `task_output` and `task_stop` to inspect
+or request cancellation. Creation and cancellation acknowledgements do not
+count as completed work; Gokin polls for the actual terminal state and result.
+Long results support `task_output` byte offsets.
+
+Set `GOKIN_MCP_TASK_MODE=foreground` before starting Gokin to wait for the
+server's final tool result in the current call instead. `background` is the
+default and returns the durable handle immediately. The compatibility setting
+`CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` also selects foreground waiting when
+the native setting is absent. These settings are captured at startup.
+Foreground waiting observes the caller's deadline; interruption requests
+cooperative cancellation using a fresh bounded request. The task remains
+available through `task_output` even when cancellation cannot be confirmed.
+Exiting the application stops observation without requesting cancellation.
+Results delivered directly to the waiting call do not also generate a
+background completion notice. Structured tool output retains exact JSON
+numbers, and `/tasks` displays the latest server status message.
+
+This control currently applies to server-created MCP tasks. Claude Code's
+threshold-based backgrounding of ordinary calls, its non-durable background
+mode selected by `CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND`, and its separate
+wall-clock/idle timeout settings remain compatibility work.
+
+Task journals use private directories and owner-only files under
+`$XDG_CONFIG_HOME/gokin/mcp_tasks` (default `~/.config/gokin/mcp_tasks`).
+Restarting and resuming the original conversation restores its monitors;
+new sessions and forks do not adopt another session's tasks. Tasks already
+monitored in the running app remain available after a conversation switch.
+Exiting Gokin stops observation without sending `tasks/cancel`. HTTP jobs can
+outlive the app; stdio jobs survive only if their server persists them
+independently of its process. A changed
+server configuration or new OAuth sign-in prevents the old task IDs from
+reaching a replacement authority; ordinary token refresh preserves access.
+Unreachable, expired or unknown tasks remain of unknown outcome;
+Gokin does not infer success from a timeout or retry the original operation.
+
+Task form/URL input uses the human UI and `tasks/update`. Submitted arguments,
+pending input requests and input-response envelopes are excluded from the
+journal. Input attempts are recorded by hash to prevent automatic resubmission
+after an ambiguous failure or restart. Completion notices reference the task
+ID; retrieving its result uses the normal tool redaction pipeline. Background
+task creation is disabled for one-shot and delegated invocations. Independent
+real-service acceptance and additional task controls remain open work.
+
+Use `/tasks input <mcp_id>` to review a still-pending request again after a
+declined, interrupted or unconfirmed interaction. The command fetches the
+current request and asks for fresh input; it does not reuse previous answers
+or repeat the original tool. This action is available through the interactive
+command surface, rather than model-facing task tools. MCP wizards wait for
+existing modal dialogs and run one at a time. Cancelling a queued interaction
+removes it before display. Task monitoring continues while a question is open;
+remote completion or withdrawal expires that question. `tasks/get`,
+`tasks/update` and `tasks/cancel` carry the remote task ID in `Mcp-Name` so
+HTTP intermediaries can route them to the correct server instance.
+
+During interactive calls, MCP servers can request form or URL input.
+Forms identify the server, validate primitive fields and enum selections, and
+let you review and edit answers before submitting. Decline and Esc send no
+form content. Credentials belong in the URL flow: the app shows the complete
+URL and host before offering to open a browser; over SSH you can open it
+yourself. The input wizard keeps answers outside model messages and command
+history. A modern URL interaction additionally waits for you to choose
+"Retry original operation" after finishing in the browser.
+
+Human input pauses the MCP processing timeout while the caller's deadline and
+cancellation still apply. Shutdown and server cancellation close pending input.
+Background/delegated calls, headless runs and health checks cannot borrow the
+foreground terminal. Modern input belongs to its originating call. Legacy SSE
+and stdio require one active call to avoid attributing input to the wrong operation.
+Legacy URL completion notices are accepted only for known flows. URL-required errors
+prompt for consent and ask you to retry explicitly, without replaying the tool.
+SDK elicitation controls, concurrent legacy-call attribution, elicitation hooks
+and acceptance against real remote services remain open.
+
+An opt-in integration check runs Gokin against an independently implemented
+official MCP server SDK, using synthetic form input over modern stdio/HTTP
+and the legacy stdio handshake. Dependencies stay outside the repository:
+
+```bash
+npm install --prefix /tmp/gokin-mcp-reference-sdk --ignore-scripts --no-audit --no-fund --save-exact @modelcontextprotocol/server@2.4.0 @modelcontextprotocol/ext-tasks@0.2.3 zod@4
+GOKIN_MCP_REFERENCE_SDK=/tmp/gokin-mcp-reference-sdk go test -race ./internal/mcp -run '^(TestReferenceSDKV2Compatibility|TestReferenceTasksExtensionV2Compatibility)$' -count=1 -v
+```
+
+The Tasks check uses a synthetic receiver and the official extension's V2
+schemas to validate actual creation, polling, human-input and cancellation
+messages over HTTP and stdio. The extension's published receiver targets the
+older protocol, so this check does not claim independent modern receiver or
+real-service acceptance. Ordinary Go tests skip these checks unless the SDK
+path is set. Agent SDK command/control compatibility remains separate.
+
+OAuth sign-in is a human command, available without starting a model:
+
+```bash
+gokin mcp add --transport http api https://example.com/mcp
+gokin mcp login api
+gokin mcp auth-status api
+gokin mcp logout api
+# SSH: open the displayed URL locally, then paste the full callback URL into
+# this standalone command, or forward the displayed loopback callback port.
+gokin mcp login api --no-browser
+```
+
+Inside the terminal app use `/mcp login NAME [--no-browser]`, `/mcp logout NAME`
+and `/mcp auth-status NAME`. The app reconnects tools after consent and
+disconnects them on logout. Callback URLs are accepted only by the standalone
+CLI's stdin; they are not slash-command arguments. Consent instructions go to
+the terminal, outside the model conversation. Plugin servers use their full
+`plugin:<plugin>:<server>` names and retain selection/policy checks during
+authorization and refresh.
+
+Discovery supports protected-resource metadata and OAuth/OIDC authorization
+server metadata, native dynamic client registration and preregistered clients.
+Authorization requires PKCE S256, validates callback state and binds grants to
+the configured resource. Tokens and client secrets go to the OS keychain, with
+an owner-only credential-file fallback for SSH hosts without a working secret
+service. Refresh-token rotation is serialized across processes. Explicit
+Authorization headers take precedence; remove them before using OAuth login.
+No failed MCP POST is automatically replayed to recover authentication.
+
+For preregistered clients, `gokin mcp login NAME --client-id ID --callback-port
+PORT` saves public settings after successful consent. `--client-secret` reads
+`MCP_CLIENT_SECRET` or hidden terminal input; it never takes the secret as a
+flag value. `--auth-server-metadata-url URL` overrides discovery. Public native
+YAML settings live under a server's `oauth` map as `client_id`, `callback_port`,
+`scopes` and `auth_server_metadata_url`; plugin JSON uses the camel-case names
+above. `--oauth-scopes ""` preserves an explicitly empty scope set;
+`offline_access` is added when the authorization server advertises it. Plugin
+public-setting overrides must be configured in the owning plugin, rather than
+silently persisted as native entries. Client ID metadata documents, incremental
+scope upgrades, WebSocket transport, Claude configuration scopes and live
+third-party OAuth acceptance still need work.
 
 Servers appear as `plugin:<plugin>:<server>` and tools as
 `mcp__plugin_<plugin>_<server>__<tool>`. Long or incompatible function names get
@@ -1701,6 +2368,10 @@ is still under validation. In particular, additional hook lifecycle events,
 rewind UX parity, plugin compatibility and general IDE/browser workflows need further implementation
 or end-to-end acceptance checks.
 
+The dated implementation evidence, open requirements and live acceptance gates
+are tracked in [`evals/compatibility/claude-code.json`](evals/compatibility/claude-code.json).
+Passing the local suite does not close the replacement goal.
+
 For GLM releases, the opt-in `TestLiveGLM53ToolContinuation` checks real tool
 calls and reasoning replay at all three effort levels on GLM-5.3 and Flash.
 It also requires input/cache usage to survive the terminal stream event.
@@ -1791,6 +2462,68 @@ LLM tool calls can accidentally expose secrets found in your codebase. Gokin aut
 | **Path validation** | Symlink resolution, directory traversal blocked |
 | **SSRF protection** | Private IPs, loopback, link-local blocked |
 | **Audit trail** | Every tool call logged with sanitized args |
+
+SSH connections require a trusted server key. Before using a new host, connect
+with your SSH client, verify its fingerprint through a trusted channel, and
+save the key in your SSH trust store. The SSH tool uses the installed OpenSSH
+client for commands, background jobs and SFTP. Host aliases, user-config
+Includes, ssh-agent/IdentityAgent and multiple ProxyJump hops use the same
+configuration. Omitted `user`, `port` and `key_path` inherit SSH settings;
+explicit values override them. Literal IPv6 addresses are accepted. The
+resolved destination is checked against host policy too, so an alias cannot
+silently target a blocked loopback address.
+
+Set `remote_workdir` to an absolute POSIX path on an SSH call to start the
+command there, including a background command. Relative upload and download
+paths resolve against that directory. If the shell cannot enter the directory,
+the command exits before running any of its statements. Set the directory on
+each call that needs it.
+
+Choose a directory for the current conversation with
+`/ssh-workspace build "/srv/team repo"`, using an SSH config alias and an
+absolute POSIX directory. Use `/ssh-workspace` to inspect the selection and
+`/ssh-workspace clear` to remove it. With session persistence enabled, the
+selection is restored by `gokin --resume <session-id>`, including when it was
+made before the first prompt. The foreground SSH tool requires the workspace
+ID and directory for commands and transfers through the selected alias. If
+the alias resolves to a different hostname, username or port, select it
+again after reviewing the change.
+
+Strict host-key checking and batch authentication apply to the destination and
+jump hosts, including when the user's config disables checking. Load encrypted
+identities into your agent before using the tool. Command/file operations use
+their explicit command or SFTP subsystem; configured RemoteCommand,
+LocalCommand, extra forwards, PTY allocation and persistent user control masters
+are disabled for these operations. Configured Match exec and ProxyCommand
+helpers retain the caller's authentication environment in foreground and
+background; it is not added to model-visible configuration or task metadata.
+
+On Unix, foreground operations share a Gokin-owned connection. Changed
+connection settings retire the previous profile before opening the new one.
+If the control connection is lost during an operation, the operation reports
+failure. A later explicit call can open a fresh connection. Disconnect and
+application cleanup close the owned master and remove its files. Control sockets
+live in private directories under `~/.ssh/gokin`, which tool paths and the shell sandbox treat
+as credentials. `GOKIN_SSH_RUNTIME_DIR` can select a dedicated short path when
+the home path exceeds Unix socket limits; that override is protected too.
+Background tasks own their configuration until completion and survive the
+calling tool context; task cancellation still stops them. Timeouts cover SSH
+handshake/config helpers, and cancellation closes command/SFTP channels.
+
+On Unix, native user/system config parsing is retained, including the distinct
+base directory for system-relative Includes. A private launcher carries the
+mandatory policy through every ProxyJump hop. A separate connection owner
+watches an inherited pipe: if Gokin is killed without cleanup, it stops the
+master/proxies and removes the session files.
+
+Acceptance uses real OpenSSH on macOS and in an isolated Linux arm64 container,
+with synthetic SSH/SFTP servers, an agent and one/two bastions. Windows uses
+per-operation connections; native Windows acceptance, hardware/certificate/enterprise authentication,
+and live remote-workspace acceptance remain open in
+`evals/compatibility/claude-code.json`. Git acceptance uses real clone, fetch
+and push against a temporary bare repository over authenticated SSH through
+a bastion, verifies exact refs, and rejects wrong keys and divergent pushes.
+Real hosting-provider account acceptance remains separate.
 
 ### Keys Stay Local
 

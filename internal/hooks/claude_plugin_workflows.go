@@ -18,6 +18,7 @@ type ClaudePlugin struct {
 	MCPServers       json.RawMessage
 	LSPServers       json.RawMessage
 	Version          string
+	ManifestVersion  string
 	Dependencies     []plugindeps.Dependency
 	runtime          *claudePluginRuntime
 }

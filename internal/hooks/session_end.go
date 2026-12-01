@@ -81,13 +81,21 @@ func (m *Manager) RunSessionEnd(ctx context.Context, workDir, reason string) []R
 // session replacement clears/restores the live skill scope. It never loads
 // executable definitions from persisted session data.
 func (s *Scope) CaptureEvent(kind Type) *Scope {
+	return s.CaptureEvents(kind)
+}
+
+func (s *Scope) CaptureEvents(kinds ...Type) *Scope {
+	selected := make(map[Type]bool, len(kinds))
+	for _, kind := range kinds {
+		selected[kind] = true
+	}
 	captured := &Scope{groups: make(map[string][]*scopedHook)}
 	if s == nil {
 		return captured
 	}
 	for _, original := range s.snapshotEntries() {
 		original.owner.mu.Lock()
-		if original.hook.Type != kind || original.claimed || original.consumed {
+		if !selected[original.hook.Type] || original.claimed || original.consumed {
 			original.owner.mu.Unlock()
 			continue
 		}

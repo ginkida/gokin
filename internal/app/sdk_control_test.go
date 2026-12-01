@@ -35,6 +35,26 @@ func sdkControl(t *testing.T, a *App, body map[string]any) (map[string]any, erro
 	return a.HandleSDKControl(t.Context(), data)
 }
 
+func TestSDKRenameRollsBackWhenTitleCannotBeSaved(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dataDir)
+	a := newSessionLeaseTestApp(t, "rename-target", "glm", t.TempDir(), "Retained history")
+	a.session.SetTitle("Existing title")
+	// A directory at the save target forces a failure before the atomic write.
+	if err := os.MkdirAll(filepath.Join(dataDir, "gokin", "sessions", "rename-target.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := sdkControl(t, a, map[string]any{
+		"subtype": "rename_session", "title": "Provisional", "source": "remote", "session_id": "rename-target",
+	})
+	if err == nil || !strings.Contains(err.Error(), "failed to save session") {
+		t.Fatalf("rename error = %v", err)
+	}
+	if got := a.session.GetTitle(); got != "Existing title" {
+		t.Fatalf("title after failed save = %q", got)
+	}
+}
+
 func TestSDKRepositoryRegistrationConstraintsAndSource(t *testing.T) {
 	a := newGoalTestApp(t, testkit.NewMockClient(), testkit.NewMockClient())
 	_, _, root := installCwdSettings(t, a, map[string]any{"DirectoryAdded": []any{fileHookGroup("register_repo_root", `cat > sdk-event.json; printf '%s' '{"systemMessage":"SDK_PRIVATE_SETUP"}'`)}})
@@ -168,7 +188,7 @@ func TestSDKLaunchDirectoryAndCanceledRegistration(t *testing.T) {
 func TestSDKInitializationDoesNotAcknowledgeUnavailableCallbacks(t *testing.T) {
 	a := newGoalTestApp(t, testkit.NewMockClient(), testkit.NewMockClient())
 	result, err := a.HandleSDKControl(t.Context(), json.RawMessage(`{"subtype":"initialize","hooks":{ },"sdkMcpServers":[ ]}`))
-	if err != nil || result["commands"] == nil || result["models"] == nil || result["hooks_applied"] != true {
+	if err != nil || result["commands"] == nil || result["models"] == nil || result["hooks_applied"] != true || result["hook_on_failure_supported"] != true {
 		t.Fatal("initialization failed", result, err)
 	}
 	for _, request := range []string{

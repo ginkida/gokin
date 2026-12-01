@@ -131,6 +131,9 @@ func (m *Manager) StartSandboxedInDir(ctx context.Context, dir, command string, 
 	id := fmt.Sprintf("task_%d_%d_%d", time.Now().UnixNano(), os.Getpid(), m.counter)
 
 	task := NewTask(id, command, m.taskDirLocked(dir))
+	if enabled, _ := ctx.Value(sdkOutputContextKey{}).(bool); enabled {
+		task.Output.sdkTail = make([]byte, 0, sdkOutputLimit)
+	}
 	task.writeCompletion, _ = ctx.Value(writeCompletionKey{}).(WriteCompletion)
 	task.sandboxPolicy = policy.Snapshot()
 	task.sandboxScope = scope
@@ -157,6 +160,12 @@ func (m *Manager) StartSandboxedInDir(ctx context.Context, dir, command string, 
 	return id, nil
 }
 
+// IsManagedTaskID checks the shape of a native task identifier without
+// resolving it into a filesystem path or granting access to another task.
+func IsManagedTaskID(id string) bool {
+	return managedTaskOutputName.MatchString(id + ".log")
+}
+
 // StartWithArgs starts a new background task using direct exec (no shell interpretation).
 // This prevents command injection attacks when constructing commands from user input.
 func (m *Manager) StartWithArgs(ctx context.Context, program string, args []string) (string, error) {
@@ -166,11 +175,23 @@ func (m *Manager) StartWithArgs(ctx context.Context, program string, args []stri
 // StartWithArgsInDir is StartWithArgs with an explicit working directory; an
 // empty dir falls back to the manager's own.
 func (m *Manager) StartWithArgsInDir(ctx context.Context, dir, program string, args []string) (string, error) {
+	return m.startWithArgs(ctx, dir, program, args, nil)
+}
+
+// StartWithArgsEnvironment is for trusted protocol clients whose config was
+// resolved against a captured authentication environment. It is not a tool
+// parameter; ordinary task and shell starts retain the sanitized environment.
+func (m *Manager) StartWithArgsEnvironment(ctx context.Context, program string, args, environment []string) (string, error) {
+	return m.startWithArgs(ctx, "", program, args, append([]string{}, environment...))
+}
+
+func (m *Manager) startWithArgs(ctx context.Context, dir, program string, args, environment []string) (string, error) {
 	m.mu.Lock()
 	m.counter++
 	id := fmt.Sprintf("task_%d_%d_%d", time.Now().UnixNano(), os.Getpid(), m.counter)
 
 	task := NewTaskWithArgs(id, program, args, m.taskDirLocked(dir))
+	task.environment = environment
 	m.tasks[id] = task
 	onComplete := m.onComplete
 	m.mu.Unlock()

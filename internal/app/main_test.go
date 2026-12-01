@@ -34,6 +34,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("XDG_CONFIG_HOME", dir)
+	os.Setenv("GOKIN_SSH_RUNTIME_DIR", filepath.Join(dir, "ssh"))
 	os.Setenv("GOKIN_PROVIDER_HEALTH_FILE", filepath.Join(dir, "provider_health.json"))
 	code := m.Run()
 	os.RemoveAll(dir)

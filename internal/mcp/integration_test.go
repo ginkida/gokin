@@ -59,6 +59,8 @@ func (s *fakeMCPServer) run() {
 		select {
 		case <-s.ctx.Done():
 			return
+		case <-s.transport.done:
+			return
 		case req, ok := <-s.transport.sent:
 			if !ok {
 				return
@@ -617,6 +619,10 @@ func TestIntegration_RefreshTools_ClientReplacedDuringListTools(t *testing.T) {
 func httpJSONRPCServer(t *testing.T, handlers map[string]func(id any) map[string]any) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		var msg JSONRPCMessage
 		_ = json.NewDecoder(r.Body).Decode(&msg)
 		w.Header().Set("Content-Type", "application/json")

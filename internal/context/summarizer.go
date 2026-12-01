@@ -163,6 +163,12 @@ func (s *Summarizer) SummarizeWithInstructions(ctx context.Context, messages []*
 	if len(instructions) > 4096 {
 		return nil, fmt.Errorf("summary guidance exceeds 4096 bytes")
 	}
+	return s.summarizeWithGuidance(ctx, messages, instructions)
+}
+
+// Compaction hooks already bound each stdout at its documented character cap.
+// Keep that guidance request-local, including hierarchical summary stages.
+func (s *Summarizer) summarizeWithGuidance(ctx context.Context, messages []*genai.Content, instructions string) (*genai.Content, error) {
 	s.mu.RLock()
 	local := &Summarizer{client: s.client, taskContext: s.taskContext, instructions: instructions}
 	s.mu.RUnlock()

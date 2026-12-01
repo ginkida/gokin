@@ -47,6 +47,7 @@ func TestTurnRewindAutomaticCaptureThroughHeadlessToolsAndResume(t *testing.T) {
 		t.Fatalf("automatic capture missing: %+v %v", points, err)
 	}
 	savedID := a.session.GetID()
+	a.session.AddSDKModelUsage(savedID, "fixture-model", chat.SDKModelUsage{InputTokens: 11, CostUSD: 0.02}, 0)
 	a.sessionManager.Stop()
 	if err := a.ReleaseSessionWriterLease(); err != nil {
 		t.Fatal(err)
@@ -73,5 +74,8 @@ func TestTurnRewindAutomaticCaptureThroughHeadlessToolsAndResume(t *testing.T) {
 	}
 	if len(restarted.session.GetHistory()) >= len(a.session.GetHistory()) {
 		t.Fatal("resumed conversation did not rewind")
+	}
+	if usage := restarted.session.SDKUsage(); usage.Models["fixture-model"].InputTokens != 11 || usage.CostUSD != 0.02 {
+		t.Fatalf("rewind rolled back already incurred usage: %+v", usage)
 	}
 }

@@ -48,15 +48,21 @@ func (c *InstructionsCommand) Execute(ctx context.Context, args []string, app Ap
 		}
 	}
 
-	workDir := app.GetWorkDir()
-	projectMemory := appcontext.NewProjectMemory(workDir)
-	if err := projectMemory.Load(); err != nil {
-		return "", fmt.Errorf("failed to load project instructions: %w", err)
+	var projectMemory *appcontext.ProjectMemory
+	if runtime, ok := app.(interface {
+		ProjectInstructionMemory() *appcontext.ProjectMemory
+	}); ok {
+		projectMemory = runtime.ProjectInstructionMemory()
+	} else {
+		projectMemory = appcontext.NewProjectMemory(app.GetWorkDir())
+		if err := projectMemory.Load(); err != nil {
+			return "", fmt.Errorf("failed to load project instructions: %w", err)
+		}
 	}
 
 	var output strings.Builder
 
-	if !projectMemory.HasInstructions() {
+	if projectMemory == nil || !projectMemory.HasInstructions() {
 		output.WriteString("# No Project Instructions Found\n\n")
 		output.WriteString("Searched for:\n")
 		for _, filename := range appcontext.InstructionFileNames() {

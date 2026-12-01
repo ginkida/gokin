@@ -38,12 +38,15 @@ type HeadlessStreamEvent struct {
 // sends several headless turns over one JSONL stream should reuse one state so
 // event ordering remains globally monotonic across terminal result boundaries.
 type HeadlessStreamState struct {
-	mu       sync.Mutex
-	sequence uint64
+	mu          sync.Mutex
+	sequence    uint64
+	delegated   sdkDelegatedTranscript
+	background  sdkBackgroundTasks
+	taskReports sdkTaskReports
 }
 
 func NewHeadlessStreamState() *HeadlessStreamState {
-	return &HeadlessStreamState{}
+	return &HeadlessStreamState{taskReports: sdkTaskReports{ready: make(chan struct{}, 1)}}
 }
 
 func (s *HeadlessStreamState) sequenceWrite(write func(uint64) error) error {

@@ -33,5 +33,8 @@ func (m *Manager) HookResultCurrent(hook *Hook) bool {
 	if hook == nil || m.CheckReady() != nil || !m.HookEnabled(hook) {
 		return false
 	}
+	if hook.sdk != nil && hook.sdk.ctx.Err() != nil {
+		return false
+	}
 	return !hook.claudeSettings || m.asyncHookConfigured(hook, CommandFingerprint([]ClaudeCommand{*hook.Claude}))
 }

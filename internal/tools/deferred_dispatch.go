@@ -45,6 +45,16 @@ func ownedDeferredCatalog(ctx context.Context, registry ToolRegistry) (deferredC
 	return catalog, ok && catalog.registry != nil && catalog.registry == registry
 }
 
+func (e *Executor) deferredCatalogRegistry(ctx context.Context) ToolRegistry {
+	// Presentation stays with the original request during a checkout switch.
+	// Execution still resolves the effective tool through the active registry.
+	binding := e.workspaceFor(ctx)
+	if _, ok := ownedDeferredCatalog(ctx, binding.schemaSource); ok {
+		return binding.schemaSource
+	}
+	return binding.Registry
+}
+
 // ResolveDeferredCalls creates execution envelopes without changing provider
 // calls or IDs. Every downstream gate sees the real target, including hooks,
 // dependency classification, loop detection, retry signatures and journals.

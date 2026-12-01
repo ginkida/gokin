@@ -5,6 +5,7 @@ import (
 	"sort"
 	"sync"
 
+	"gokin/internal/claudesources"
 	"gokin/internal/logging"
 
 	"google.golang.org/genai"
@@ -357,7 +358,7 @@ var toolSetMasks = map[ToolSet]toolSetMask{
 // toolSetDefinitions maps tool sets to their member tool names.
 var toolSetDefinitions = map[ToolSet][]string{
 	ToolSetCore: {
-		"read", "write", "edit", "bash", "glob", "grep",
+		"read", "write", "edit", "notebook_edit", "bash", "glob", "grep",
 		"ask_user", "list_dir", "tree", "diff", "todo",
 		"tools_list", "skill",
 		// mcp_admin is read-only inspection of the MCP control plane.
@@ -409,7 +410,7 @@ var toolSetDefinitions = map[ToolSet][]string{
 		"env", "kill_shell", "ssh",
 	},
 	ToolSetOllamaCore: {
-		"read", "write", "edit", "bash", "glob", "grep",
+		"read", "write", "edit", "notebook_edit", "bash", "glob", "grep",
 		"ask_user", "list_dir", "todo", "skill",
 	},
 }
@@ -472,12 +473,17 @@ func (r *Registry) FilteredGeminiTools(sets ...ToolSet) []*genai.Tool {
 
 // DefaultRegistry creates a registry with all default tools.
 func DefaultRegistry(workDir string) *Registry {
+	return DefaultRegistryWithClaudeSources(workDir, 0)
+}
+
+func DefaultRegistryWithClaudeSources(workDir string, sources claudesources.Selection, additionalDirs ...string) *Registry {
 	r := NewRegistry()
 
 	// Register all tools
 	r.MustRegister(NewReadTool(workDir))
 	r.MustRegister(NewWriteTool(workDir))
 	r.MustRegister(NewEditTool(workDir))
+	r.MustRegister(NewNotebookEditTool(workDir))
 	r.MustRegister(NewBashTool(workDir))
 	r.MustRegister(NewGlobTool(workDir))
 	r.MustRegister(NewGrepTool(workDir))
@@ -503,7 +509,7 @@ func DefaultRegistry(workDir string) *Registry {
 	r.MustRegister(NewBatchTool(workDir))
 	r.MustRegister(NewRefactorTool())
 	r.MustRegister(NewToolsListTool(r))
-	r.MustRegister(NewSkillTool(workDir))
+	r.MustRegister(newSkillToolWithClaudeSources(workDir, sources, additionalDirs...))
 	r.MustRegister(NewLSPTool(workDir))
 	r.MustRegister(NewRequestToolTool())
 	r.MustRegister(NewAskAgentTool())
@@ -872,6 +878,7 @@ func DefaultLazyRegistry(workDir string) *LazyRegistry {
 	r.RegisterFactory("read", func() Tool { return NewReadTool(workDir) }, declarations["read"])
 	r.RegisterFactory("write", func() Tool { return NewWriteTool(workDir) }, declarations["write"])
 	r.RegisterFactory("edit", func() Tool { return NewEditTool(workDir) }, declarations["edit"])
+	r.RegisterFactory("notebook_edit", func() Tool { return NewNotebookEditTool(workDir) }, declarations["notebook_edit"])
 
 	// Search tools
 	r.RegisterFactory("glob", func() Tool { return NewGlobTool(workDir) }, declarations["glob"])

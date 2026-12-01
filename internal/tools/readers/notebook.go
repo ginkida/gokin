@@ -9,6 +9,7 @@ import (
 
 // NotebookCell represents a cell in a Jupyter notebook.
 type NotebookCell struct {
+	ID             string   `json:"id,omitempty"`
 	CellType       string   `json:"cell_type"`
 	Source         any      `json:"source"` // Can be string or []string
 	Outputs        []Output `json:"outputs,omitempty"`
@@ -53,7 +54,10 @@ func (r *NotebookReader) Read(filePath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to read notebook: %w", err)
 	}
+	return r.Format(data)
+}
 
+func (r *NotebookReader) Format(data []byte) (string, error) {
 	var nb NotebookFile
 	if err := json.Unmarshal(data, &nb); err != nil {
 		return "", fmt.Errorf("failed to parse notebook JSON: %w", err)
@@ -71,10 +75,14 @@ func (r *NotebookReader) formatNotebook(nb *NotebookFile) string {
 	for i, cell := range nb.Cells {
 		cellNum := i + 1
 		source := r.extractSource(cell.Source)
+		id := cell.ID
+		if id == "" {
+			id = fmt.Sprintf("cell-%d", i)
+		}
+		fmt.Fprintf(&sb, "## Cell %d [%s] (ID: %s)", cellNum, cell.CellType, id)
 
 		switch cell.CellType {
 		case "code":
-			fmt.Fprintf(&sb, "## Cell %d [code]", cellNum)
 			if cell.ExecutionCount != nil {
 				fmt.Fprintf(&sb, " In[%d]", *cell.ExecutionCount)
 			}
@@ -94,15 +102,14 @@ func (r *NotebookReader) formatNotebook(nb *NotebookFile) string {
 			}
 
 		case "markdown":
-			fmt.Fprintf(&sb, "## Cell %d [markdown]\n", cellNum)
+			sb.WriteByte('\n')
 			sb.WriteString(source)
 			if !strings.HasSuffix(source, "\n") {
 				sb.WriteString("\n")
 			}
 
 		case "raw":
-			fmt.Fprintf(&sb, "## Cell %d [raw]\n", cellNum)
-			sb.WriteString("```\n")
+			sb.WriteString("\n```\n")
 			sb.WriteString(source)
 			if !strings.HasSuffix(source, "\n") {
 				sb.WriteString("\n")
@@ -110,7 +117,7 @@ func (r *NotebookReader) formatNotebook(nb *NotebookFile) string {
 			sb.WriteString("```\n")
 
 		default:
-			fmt.Fprintf(&sb, "## Cell %d [%s]\n", cellNum, cell.CellType)
+			sb.WriteByte('\n')
 			sb.WriteString(source)
 		}
 

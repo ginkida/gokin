@@ -8,8 +8,34 @@ import (
 	"strings"
 	"testing"
 
+	"gokin/internal/client"
+
 	"google.golang.org/genai"
 )
+
+func TestRetainInterruptedModelResponseObservesOnlySavedText(t *testing.T) {
+	executor := NewExecutor(NewRegistry(), nil, 0)
+	var event client.MessageEvent
+	ctx := client.ContextWithMessageObserver(t.Context(), func(message client.MessageEvent) {
+		event = message
+	})
+	resp := &client.Response{Text: "partial", MessageID: "msg-incomplete",
+		FunctionCalls: []*genai.FunctionCall{{ID: "call", Name: "read"}}}
+	saved := executor.retainIncompleteResponse(ctx, nil, "fixture", resp, context.Canceled)
+	if len(saved) != 1 || event.Content != saved[0] || event.ID != resp.MessageID || event.Kind != "aborted_content" ||
+		len(saved[0].Parts) != 1 || saved[0].Parts[0].Text != "partial" {
+		t.Fatalf("interrupted history or event changed: %+v %+v", saved, event)
+	}
+	resp.Text = ""
+	if after := executor.retainIncompleteResponse(ctx, nil, "fixture", resp, context.Canceled); len(after) != 0 {
+		t.Fatal("retained a proposed tool from a text-free interrupted round")
+	}
+	resp.Parts = []*genai.Part{{Text: "visible"}, {Text: "private reasoning", Thought: true}}
+	partsOnly := executor.retainIncompleteResponse(ctx, nil, "fixture", resp, context.Canceled)
+	if len(partsOnly) != 1 || len(partsOnly[0].Parts) != 1 || partsOnly[0].Parts[0].Text != "visible" {
+		t.Fatalf("interrupted round lost visible text from Parts: %+v", partsOnly)
+	}
+}
 
 func TestExecuteStreamingToolClosedChannelRacePreservesError(t *testing.T) {
 	exec := NewExecutor(NewRegistry(), nil, 0)

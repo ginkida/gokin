@@ -12,6 +12,7 @@ import (
 
 	"gokin/internal/fileutil"
 	"gokin/internal/logging"
+	"gokin/internal/securefs"
 )
 
 // HistoryEntry represents a saved history entry.
@@ -228,18 +229,7 @@ func getDataDir() (string, error) {
 
 // getSessionsDir returns the data directory for full session storage.
 func getSessionsDir() (string, error) {
-	// Check XDG_DATA_HOME first
-	if xdgData := os.Getenv("XDG_DATA_HOME"); xdgData != "" {
-		return filepath.Join(xdgData, "gokin", "sessions"), nil
-	}
-
-	// Fall back to ~/.local/share
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-
-	return filepath.Join(homeDir, ".local", "share", "gokin", "sessions"), nil
+	return securefs.SessionStorageDir()
 }
 
 // RewindStorageDir returns the private checkpoint location beside sessions.
@@ -295,6 +285,14 @@ func (m *HistoryManager) saveFullState(state *SessionState) error {
 	if err != nil {
 		return err
 	}
+	filename, err := sessionJSONPath(sessionsDir, state.ID)
+	if err != nil {
+		return err
+	}
+	return writeSessionSnapshot(filename, data)
+}
+
+func writeSessionSnapshot(filename string, data []byte) error {
 	if int64(len(data)) > maxSessionFileBytes {
 		return fmt.Errorf("%w: %d bytes (maximum %d)", ErrSessionStateTooLarge, len(data), maxSessionFileBytes)
 	}
@@ -306,36 +304,38 @@ func (m *HistoryManager) saveFullState(state *SessionState) error {
 	// Pre-fix this used WriteFile + Rename without Sync, so a power loss
 	// between WriteFile and Rename could leave the rename pointing at an
 	// unflushed empty file.
-	//
-	// Use the ID from the locked GetState() snapshot, NOT a lock-free
-	// session.ID re-read: the field is mutated concurrently (SetID via /save),
-	// so re-reading it here both races that write and can diverge from the ID
-	// serialized inside `state` — persisting the state under the wrong filename.
-	filename, err := sessionJSONPath(sessionsDir, state.ID)
-	if err != nil {
-		return err
-	}
 	if err := preparePrivateWriteTarget(filename); err != nil {
 		return err
 	}
 	return fileutil.AtomicWrite(filename, data, 0600)
 }
 
+// SessionSnapshotPath returns the path of the native conversation snapshot.
+func SessionSnapshotPath(sessionID string) (string, error) {
+	dir, err := getSessionsDir()
+	if err != nil {
+		return "", err
+	}
+	return sessionJSONPath(dir, sessionID)
+}
+
 // LoadFull loads a complete session state.
 func (m *HistoryManager) LoadFull(sessionID string) (*SessionState, error) {
-	sessionsDir, err := getSessionsDir()
+	filename, err := SessionSnapshotPath(sessionID)
 	if err != nil {
 		return nil, err
 	}
-	if err := ensurePrivateDir(sessionsDir); err != nil {
-		return nil, err
-	}
-
-	filename, err := sessionJSONPath(sessionsDir, sessionID)
+	data, err := readSessionSnapshot(filename)
 	if err != nil {
 		return nil, err
 	}
+	return decodeSessionSnapshot(data, sessionID)
+}
 
+func readSessionSnapshot(filename string) ([]byte, error) {
+	if err := ensurePrivateDir(filepath.Dir(filename)); err != nil {
+		return nil, err
+	}
 	data, err := readPrivateRegularFile(filename, maxSessionFileBytes)
 	if err != nil {
 		if errors.Is(err, errSessionFileTooLarge) {
@@ -343,10 +343,14 @@ func (m *HistoryManager) LoadFull(sessionID string) (*SessionState, error) {
 		}
 		return nil, err
 	}
+
 	if err := validateBoundedJSON(data); err != nil {
 		return nil, fmt.Errorf("%w: invalid session state: %w", errSessionStateCorrupt, err)
 	}
+	return data, nil
+}
 
+func decodeSessionSnapshot(data []byte, sessionID string) (*SessionState, error) {
 	var state SessionState
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, fmt.Errorf("%w: %w", errSessionStateCorrupt, err)
@@ -370,6 +374,8 @@ func (m *HistoryManager) LoadFull(sessionID string) (*SessionState, error) {
 // size (the low-sev half of the v0.100.13 reliability audit).
 type sessionMeta struct {
 	ID         string            `json:"id"`
+	Title      string            `json:"title"`
+	Tag        string            `json:"tag"`
 	StartTime  time.Time         `json:"start_time"`
 	LastActive time.Time         `json:"last_active"`
 	WorkDir    string            `json:"work_dir"`
@@ -391,6 +397,8 @@ func loadSessionMeta(path string) (SessionInfo, error) {
 	}
 	return SessionInfo{
 		ID:           meta.ID,
+		Title:        meta.Title,
+		Tag:          meta.Tag,
 		StartTime:    meta.StartTime,
 		LastActive:   meta.LastActive,
 		Summary:      meta.Summary,
@@ -479,9 +487,15 @@ func (m *HistoryManager) DeleteSession(sessionID string) error {
 	if err := removePrivateRegular(filename); err != nil {
 		return err
 	}
-	// Checkpoints have the same lifetime as their owning session. Never follow
-	// a substituted checkpoint root while cleaning up private session data.
-	root := filepath.Join(sessionsDir, "rewind")
+	return errors.Join(
+		removeSessionData(filepath.Join(sessionsDir, "rewind"), sessionID, "checkpoint"),
+		removeSessionData(filepath.Join(sessionsDir, delegatedTranscriptDir), sessionID, "delegated transcript"),
+		removeSessionData(filepath.Join(sessionsDir, sdkShellOutputDir), sessionID, "SDK shell output"),
+	)
+}
+
+// Never follow a substituted archive root during session cleanup.
+func removeSessionData(root, sessionID, label string) error {
 	info, err := os.Lstat(root)
 	if os.IsNotExist(err) {
 		return nil
@@ -490,7 +504,7 @@ func (m *HistoryManager) DeleteSession(sessionID string) error {
 		return err
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("checkpoint storage is not a real directory")
+		return fmt.Errorf("%s storage is not a real directory", label)
 	}
 	return os.RemoveAll(filepath.Join(root, sessionID))
 }

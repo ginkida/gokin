@@ -10,6 +10,7 @@ import (
 
 	"gokin/internal/agent"
 	"gokin/internal/tasks"
+	"gokin/internal/tools"
 )
 
 // AgentTaskRunner is the narrow Runner surface /tasks needs. May be nil when
@@ -45,9 +46,11 @@ type TasksCommand struct{}
 
 func (c *TasksCommand) Name() string { return "tasks" }
 func (c *TasksCommand) Description() string {
-	return "List background agent + shell tasks, view results, or stop a running one"
+	return "List background agent, shell and MCP tasks, view results, or request cancellation"
 }
-func (c *TasksCommand) Usage() string { return "/tasks [id] | /tasks stop <id>" }
+func (c *TasksCommand) Usage() string {
+	return "/tasks [id] | /tasks stop <id> | /tasks input <mcp_id>"
+}
 func (c *TasksCommand) GetMetadata() CommandMetadata {
 	return CommandMetadata{
 		Category: CategorySession,
@@ -73,7 +76,64 @@ const (
 func (c *TasksCommand) Execute(ctx context.Context, args []string, app AppInterface) (string, error) {
 	runner := app.GetAgentTaskRunner()
 	shells := app.GetBackgroundShellRunner()
-	if runner == nil && shells == nil {
+	var remote tools.RemoteTaskRunner
+	if provider, ok := app.(interface{ GetRemoteTaskRunner() tools.RemoteTaskRunner }); ok {
+		remote = provider.GetRemoteTaskRunner()
+	}
+	if remote != nil {
+		query := ""
+		stop := len(args) > 0 && strings.TrimSpace(args[0]) == "stop"
+		input := len(args) > 0 && strings.TrimSpace(args[0]) == "input"
+		if input && len(args) != 2 {
+			return "Usage: /tasks input <mcp_id>", nil
+		}
+		if (stop || input) && len(args) > 1 {
+			query = strings.TrimSpace(args[1])
+		} else if !stop && len(args) > 0 {
+			query = strings.TrimSpace(args[0])
+		}
+		if strings.HasPrefix(query, "mcp_") {
+			var matches []tools.RemoteTaskInfo
+			for _, info := range remote.ListRemoteTasks() {
+				if info.ID == query {
+					matches = []tools.RemoteTaskInfo{info}
+					break
+				}
+				if strings.HasPrefix(info.ID, query) {
+					matches = append(matches, info)
+				}
+			}
+			if len(matches) != 1 {
+				return "", fmt.Errorf("MCP task ID is unknown or ambiguous; use /tasks to copy its full ID")
+			}
+			info := matches[0]
+			info, _ = remote.RemoteTask(info.ID)
+			if stop {
+				if err := remote.CancelRemoteTask(ctx, info.ID); err != nil {
+					return "", err
+				}
+				info, _ = remote.RemoteTask(info.ID)
+			}
+			if input {
+				controller, ok := remote.(tools.RemoteTaskInputController)
+				if !ok {
+					return "", fmt.Errorf("MCP input recovery is unavailable")
+				}
+				if err := controller.ResumeRemoteTaskInput(ctx, info.ID); err != nil {
+					return "", err
+				}
+				info, _ = remote.RemoteTask(info.ID)
+			}
+			return tools.RemoteTaskResult(info).Content, nil
+		}
+		if input {
+			return "Usage: /tasks input <mcp_id> (copy a task ID from /tasks)", nil
+		}
+	}
+	if len(args) > 0 && strings.TrimSpace(args[0]) == "input" {
+		return "MCP input recovery is unavailable in this session.", nil
+	}
+	if runner == nil && shells == nil && remote == nil {
 		return "Background tasks are unavailable in this build.", nil
 	}
 
@@ -86,7 +146,24 @@ func (c *TasksCommand) Execute(ctx context.Context, args []string, app AppInterf
 	if len(args) > 0 && strings.TrimSpace(args[0]) != "" {
 		return c.renderDetail(runner, shells, strings.TrimSpace(args[0]))
 	}
-	return c.renderList(runner, shells), nil
+	text := c.renderList(runner, shells)
+	if remote != nil {
+		infos := remote.ListRemoteTasks()
+		if len(infos) > 0 {
+			if (runner == nil || len(runner.ListTaskSummaries()) == 0) && (shells == nil || len(shells.List()) == 0) {
+				text = ""
+			}
+			text += "\nMCP background tasks\n"
+			for _, info := range infos {
+				text += fmt.Sprintf("%s · %s · %s/%s · completed: %t\n", info.ID, info.Status, info.Server, info.Tool, info.Completed)
+				if info.StatusMessage != "" {
+					text += "   " + firstLineTrimmed(info.StatusMessage, 120) + "\n"
+				}
+			}
+			text += "Use /tasks <id> for the result, /tasks stop <id> to request cancellation, /tasks input <id> to review pending input."
+		}
+	}
+	return text, nil
 }
 
 // stopTask cancels a background agent OR shell task by id (exact or unique

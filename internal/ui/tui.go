@@ -118,6 +118,7 @@ type Model struct {
 
 	// Question prompt state
 	questionRequest        *QuestionRequestMsg
+	deferredQuestions      []QuestionRequestMsg
 	questionSelectedOption int
 	questionCustomInput    bool
 	questionInputModel     InputModel
@@ -535,6 +536,10 @@ type ScratchpadMsg string
 
 // Update handles TUI events.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	return m.updateWithDeferredQuestions(msg)
+}
+
+func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 	if mouse, ok := msg.(tea.MouseMsg); ok && m.state == StateSessionPicker && m.sessionPicker != nil {
 		switch mouse.Button {
@@ -4052,6 +4057,23 @@ func (m *Model) handleMessageTypes(msg tea.Msg) tea.Cmd {
 		}
 
 	case QuestionRequestMsg:
+		if questionExpired(msg) {
+			return nil
+		}
+		if msg.DeferIfBusy && m.isModalState() && msg.ID != "" {
+			if m.questionRequest != nil && m.questionRequest.ID == msg.ID {
+				return nil
+			}
+			for _, pending := range m.deferredQuestions {
+				if pending.ID == msg.ID {
+					return nil
+				}
+			}
+			if len(m.deferredQuestions) < 32 {
+				m.deferredQuestions = append(append([]QuestionRequestMsg(nil), m.deferredQuestions...), msg)
+				return nil
+			}
+		}
 		if m.isModalState() {
 			resolved := m.questionResponseAvailable()
 			if resolved {

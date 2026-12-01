@@ -418,7 +418,14 @@ func (r *Runner) Cancel(agentID string) error {
 // not completion: each run goroutine still has to commit tool responses,
 // finalize its workspace, persist state, publish its result, and close output.
 func (r *Runner) CancelAll() []string {
-	ids := r.ListRunning()
+	r.mu.RLock()
+	ids := make([]string, 0, len(r.activeRuns))
+	for id := range r.activeRuns {
+		if result := r.results[id]; r.agents[id] != nil && (result == nil || !result.Completed) {
+			ids = append(ids, id)
+		}
+	}
+	r.mu.RUnlock()
 	for _, id := range ids {
 		if err := r.Cancel(id); err != nil {
 			logging.Warn("failed to cancel background agent", "agent_id", id, "error", err)

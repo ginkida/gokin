@@ -111,7 +111,7 @@ func TestPluginAgentInvalidDefinitionsStayOutOfCatalog(t *testing.T) {
 		{"colon-name", `{"name":"suite"}`, "---\nname: other:agent\n---\nPrompt"},
 		{"invalid-effort", `{"name":"suite"}`, "---\neffort: ultra\n---\nPrompt"},
 		{"invalid-turns", `{"name":"suite"}`, "---\nmaxTurns: 0\n---\nPrompt"},
-		{"unsupported-isolation", `{"name":"suite"}`, "---\nisolation: worktree\n---\nPrompt"},
+		{"invalid-isolation", `{"name":"suite"}`, "---\nisolation: sandbox\n---\nPrompt"},
 		{"unsupported-skill-preload", `{"name":"suite"}`, "---\nskills: [generate]\n---\nPrompt"},
 		{"oversized", `{"name":"suite"}`, strings.Repeat("x", maxAgentTypeBytes+1)},
 		{"invalid-utf8", `{"name":"suite"}`, string([]byte{0xff})},

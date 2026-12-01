@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -397,6 +398,8 @@ func (sm *SessionManager) loadLatestSession() (*SessionState, *SessionInfo, erro
 			loadErr = fmt.Errorf("refusing mismatched session %s containing id %s", candidate.ID, state.ID)
 		} else if targetDir == "" || stateDir == "" || stateDir != targetDir {
 			loadErr = fmt.Errorf("refusing session %s from a different work directory", candidate.ID)
+		} else if state.HookWorktree != nil && !state.HookWorktree.MatchesCheckout(targetDir) {
+			loadErr = fmt.Errorf("refusing session %s because its hook-created worktree changed", candidate.ID)
 		}
 		if loadErr != nil {
 			if firstErr == nil {
@@ -466,9 +469,14 @@ func (sm *SessionManager) LoadSession(sessionID string) (*SessionState, *Session
 		return nil, nil, wrapSessionLoadError(SessionLoadKindForeignProject, sessionID,
 			fmt.Errorf("refusing session %s from a different work directory", sessionID))
 	}
+	if state.HookWorktree != nil && !state.HookWorktree.MatchesCheckout(targetDir) {
+		return nil, nil, wrapSessionLoadError(SessionLoadKindForeignProject, sessionID,
+			fmt.Errorf("refusing session %s because its hook-created worktree changed", sessionID))
+	}
 
 	info := &SessionInfo{
 		ID:           state.ID,
+		Title:        state.Title,
 		StartTime:    state.StartTime,
 		LastActive:   state.LastActive,
 		Summary:      state.Summary,
@@ -476,6 +484,52 @@ func (sm *SessionManager) LoadSession(sessionID string) (*SessionState, *Session
 		WorkDir:      state.WorkDir,
 	}
 	return state, info, nil
+}
+
+// ResolveSession loads an exact ID first and searches explicit titles in the
+// current workspace only if the selector is not an existing ID.
+func (sm *SessionManager) ResolveSession(selector string) (*SessionState, error) {
+	state, _, exactErr := sm.LoadSession(selector)
+	if exactErr == nil {
+		return state, nil
+	}
+	kind, _ := SessionLoadErrorKindOf(exactErr)
+	if kind != SessionLoadKindInvalidID && kind != SessionLoadKindNotFound {
+		return nil, exactErr
+	}
+	title := strings.Join(strings.Fields(selector), " ")
+	if title == "" {
+		return nil, exactErr
+	}
+	dir := sm.session.GetWorkDir()
+	sessions, err := sm.historyManager.ListSessions()
+	if err != nil {
+		return nil, wrapSessionLoadError(SessionLoadKindStorage, "", err)
+	}
+	var selected string
+	for _, entry := range sessions {
+		if dir == "" || entry.WorkDir == "" || filepath.Clean(entry.WorkDir) != filepath.Clean(dir) || entry.Title != title {
+			continue
+		}
+		if selected != "" {
+			return nil, fmt.Errorf("session title %q is ambiguous in this workspace; use the session ID", title)
+		}
+		selected = entry.ID
+	}
+	if selected == "" {
+		if kind == SessionLoadKindNotFound {
+			return nil, exactErr
+		}
+		return nil, wrapSessionLoadError(SessionLoadKindNotFound, "", fmt.Errorf("session title %q was not found", title))
+	}
+	state, _, err = sm.LoadSession(selected)
+	if err != nil {
+		return nil, err
+	}
+	if state.Title != title {
+		return nil, fmt.Errorf("session %q was renamed during selection; retry with its ID", selected)
+	}
+	return state, nil
 }
 
 // RestoreFromState restores the current session from a saved state.

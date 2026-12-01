@@ -45,11 +45,7 @@ func (m *Manager) effectiveDependencyNodes(scope string) (map[string]installedDe
 	enabled := map[string]bool{}
 	var tiers []string
 	for _, tier := range []string{"user", "project", "local"} {
-		_, fields, err := m.settings(tier)
-		if err != nil {
-			return nil, err
-		}
-		if err := pluginpolicy.MergePluginEnableJSON(enabled, fields["enabledPlugins"], aliases); err != nil {
+		if err := m.mergeScopedPluginEnable(enabled, tier, aliases); err != nil {
 			return nil, err
 		}
 		tiers = append(tiers, tier)

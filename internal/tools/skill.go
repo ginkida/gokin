@@ -12,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"gokin/internal/claudesources"
 	"gokin/internal/client"
 	"gokin/internal/hooks"
 	"gokin/internal/permission"
@@ -85,16 +86,13 @@ type SkillTool struct {
 // NewSkillTool discovers native Gokin skills and Claude-compatible SKILL.md
 // directories at project and user scope.
 func NewSkillTool(workDir string) *SkillTool {
+	return newSkillToolWithClaudeSources(workDir, 0)
+}
+
+func newSkillToolWithClaudeSources(workDir string, sources claudesources.Selection, additionalDirs ...string) *SkillTool {
 	workDir = normalizeSkillWorkDir(workDir)
-	return &SkillTool{
-		catalog:                 skills.NewCatalog(skills.DefaultRoots(workDir)),
-		workDir:                 workDir,
-		ledger:                  skills.NewInvocationLedger(),
-		activePermissionGrants:  make(map[string]struct{}),
-		pendingPermissionGrants: make(map[string]struct{}),
-		activePermissionDenies:  make(map[string]struct{}),
-		pendingPermissionDenies: make(map[string]struct{}),
-	}
+	catalog := skills.NewCatalogWithClaudeSources(skills.DefaultRootsWithClaudeSources(workDir, sources, additionalDirs...), sources)
+	return NewSkillToolWithCatalogAndWorkDir(catalog, workDir)
 }
 
 func normalizeSkillWorkDir(workDir string) string {

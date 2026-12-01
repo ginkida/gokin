@@ -6,6 +6,37 @@ import (
 	"testing"
 )
 
+func TestManagedPermissionPolicyRejectsSkillGrants(t *testing.T) {
+	rules := DefaultRules()
+	rules.SetPolicy("bash", LevelAsk)
+	manager := NewManager(rules, true)
+	manager.SetDontAsk(true)
+	scoped := manager.WithPolicyOverrides(nil)
+	ctx := ContextWithWorkDir(t.Context(), t.TempDir())
+	args := map[string]any{"command": "touch fixture.txt"}
+	grants := []string{"bash"}
+	check := func(m *Manager, ctx context.Context, denies []string, want bool) {
+		t.Helper()
+		response, err := m.CheckWithTemporaryToolRules(ctx, "bash", args, grants, denies)
+		if err != nil || response.Allowed != want {
+			t.Errorf("allowed=%t want=%t response=%+v err=%v", response.Allowed, want, response, err)
+		}
+	}
+	check(manager, ctx, nil, true)
+	manager.InstallFileToolPolicy(FileToolPolicy{ManagedOnly: true})
+	check(manager, ctx, nil, false)
+	check(scoped, ctx, nil, false)
+	response, err := manager.Preflight(ctx, "bash", args, grants, nil, false)
+	if err != nil || response.Allowed {
+		t.Errorf("managed preflight approved a skill grant: response=%+v err=%v", response, err)
+	}
+	hookCtx := ContextWithHookDecision(ctx, "bash", args, "allow")
+	check(manager, hookCtx, nil, true)
+	check(manager, hookCtx, []string{"bash"}, false)
+	manager.InstallFileToolPolicy(FileToolPolicy{})
+	check(scoped, ctx, nil, true)
+}
+
 func TestParseTemporaryToolGrantListPreservesScopedBashRules(t *testing.T) {
 	got, err := ParseTemporaryToolGrantList(
 		"Read, Grep Bash(git status --short) Bash(git diff *) Read",

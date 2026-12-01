@@ -84,7 +84,11 @@ func (a *App) ReleaseSessionWriterLease() error {
 // `/resume <id> --force`; identity validation and writer exclusivity are never
 // bypassed.
 func (a *App) SwitchSession(ctx context.Context, selected *chat.SessionState, force bool) (*chat.SessionState, error) {
-	return a.switchSession(ctx, selected, force, "")
+	state, err := a.switchSession(ctx, selected, force, "")
+	if err == nil {
+		a.resumeMCPTasks()
+	}
+	return state, err
 }
 
 func (a *App) switchSession(ctx context.Context, selected *chat.SessionState, force bool, expectedPrevious string) (*chat.SessionState, error) {
@@ -331,12 +335,16 @@ func sessionStateHasDurableWork(state *chat.SessionState) bool {
 		return false
 	}
 	return len(state.History) > 0 ||
+		state.SSHWorkspace != nil ||
+		state.Tag != "" ||
+		state.SDKUsage != nil ||
 		state.Goal.Current != nil || state.Goal.LastAchieved != nil ||
 		state.Scratchpad != "" ||
 		len(state.Branches) > 0 ||
 		len(state.Checkpoints) > 0 ||
 		len(state.ToolCheckpoints) > 0 ||
 		len(state.PendingRecoveries) > 0 ||
+		len(state.SDKTaskReports) > 0 ||
 		len(state.InvokedSkills) > 0 ||
 		len(state.CheckpointInvokedSkills) > 0
 }

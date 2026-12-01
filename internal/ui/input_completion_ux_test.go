@@ -357,6 +357,22 @@ func TestAbsoluteFileCompletionPreservesExternalPath(t *testing.T) {
 	}
 }
 
+func TestExactArgumentlessCommandSubmitsOnFirstEnter(t *testing.T) {
+	m := *NewModel()
+	m.width = 80
+	m.state = StateInput
+	var submitted string
+	m.SetCallbacks(func(value string) { submitted = value }, nil)
+	m = typeText(t, m, "/exit")
+	if !m.input.ShowingSuggestions() || m.input.SuggestionsBlockSubmit() {
+		t.Fatal("completion should leave Enter available to submit an exact argumentless command")
+	}
+	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if submitted != "/exit" || updated.(Model).state != StateProcessing {
+		t.Fatalf("first Enter submitted %q in state %v", submitted, updated.(Model).state)
+	}
+}
+
 func TestArgumentEnterSubmitsWithoutImplicitForce(t *testing.T) {
 	m := *NewModel()
 	m.width = 80

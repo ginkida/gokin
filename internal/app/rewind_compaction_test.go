@@ -12,6 +12,7 @@ import (
 	"gokin/internal/chat"
 	"gokin/internal/config"
 	appcontext "gokin/internal/context"
+	"gokin/internal/rewind"
 	"gokin/internal/testkit"
 
 	"google.golang.org/genai"
@@ -59,6 +60,10 @@ func TestRewindSummaryAfterAutomaticCompactionAndResume(t *testing.T) {
 			mock.EnqueueText("Concise selected decisions.")
 			if _, err := a.SummarizeAtPoint(t.Context(), ids[1], mode, "Keep original decisions."); err != nil {
 				t.Fatal(err)
+			}
+			exported, err := rewind.ExportTranscript(a.session.GetState())
+			if err != nil || !reflect.DeepEqual(exported, original.History) {
+				t.Fatalf("archives changed transcript message identities: %v", err)
 			}
 			calls := mock.Calls()
 			last := calls[len(calls)-1].Message

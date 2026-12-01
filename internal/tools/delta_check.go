@@ -98,7 +98,7 @@ func shouldRunDeltaCheckCall(call *genai.FunctionCall) bool {
 func (e *Executor) ensureDeltaBaseline(ctx context.Context) {
 	e.deltaCheckMu.Lock()
 	enabled := e.deltaCheckEnabled
-	workDir := strings.TrimSpace(e.workDir)
+	workDir := strings.TrimSpace(e.workspaceFor(ctx).WorkDir)
 	captured := e.deltaBaselineCaptured
 	e.deltaCheckMu.Unlock()
 
@@ -249,7 +249,7 @@ func (e *Executor) addPendingDeltaTargets(ctx context.Context, call *genai.Funct
 	if call == nil {
 		return
 	}
-	workDir := strings.TrimSpace(e.workDir)
+	workDir := strings.TrimSpace(e.workspaceFor(ctx).WorkDir)
 	if workDir == "" {
 		return
 	}
@@ -286,7 +286,7 @@ func (e *Executor) runDeltaCheck(ctx context.Context) deltaCheckResult {
 	e.deltaCheckMu.Lock()
 	enabled := e.deltaCheckEnabled
 	warnOnly := e.deltaCheckWarnOnly
-	workDir := strings.TrimSpace(e.workDir)
+	workDir := strings.TrimSpace(e.workspaceFor(ctx).WorkDir)
 	timeout := e.deltaCheckTimeout
 	maxModules := e.deltaCheckMaxModules
 	lastHash := e.deltaCheckLastHash
@@ -339,7 +339,7 @@ func (e *Executor) runDeltaCheck(ctx context.Context) deltaCheckResult {
 		runCtx, cancel := context.WithTimeout(ctx, timeout)
 		cmd := exec.CommandContext(runCtx, check.Command, check.Args...)
 		cmd.Dir = check.Dir
-		cleanup, err := PrepareVerificationCommand(runCtx, cmd, e.registry, workDir, e.sandboxPolicy)
+		cleanup, err := PrepareVerificationCommand(runCtx, cmd, e.workspaceFor(ctx).Registry, workDir, e.workspaceFor(ctx).SandboxPolicy)
 		var output []byte
 		// Arbitrary project build/test commands spawn children — a timeout
 		// must kill the whole group, not orphan them (orphaned-`yes` class).
@@ -483,7 +483,7 @@ func (e *Executor) deltaGitStatusPaths(ctx context.Context, workDir string) (map
 	runGit := func(args ...string) ([]byte, error) {
 		cmd := gitexec.CommandContext(ctx, append([]string{"-C", workDir}, args...)...)
 		cmd.Dir = workDir
-		cleanup, err := PrepareVerificationCommand(ctx, cmd, e.registry, workDir, e.sandboxPolicy)
+		cleanup, err := PrepareVerificationCommand(ctx, cmd, e.workspaceFor(ctx).Registry, workDir, e.workspaceFor(ctx).SandboxPolicy)
 		if err != nil {
 			return nil, err
 		}

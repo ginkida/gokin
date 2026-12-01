@@ -5,12 +5,21 @@ package background
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"syscall"
 )
 
-func lockWorkerFile(file *os.File) error {
+func acquireRegisteredWorktreeLease(admin string, shared bool) (*WorkerLease, error) {
+	return openLeaseAt(filepath.Join(admin, worktreeLeaseFile), shared)
+}
+
+func lockWorkerFile(file *os.File, shared bool) error {
+	mode := syscall.LOCK_EX
+	if shared {
+		mode = syscall.LOCK_SH
+	}
 	for {
-		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err := syscall.Flock(int(file.Fd()), mode|syscall.LOCK_NB)
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}

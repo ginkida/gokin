@@ -35,7 +35,7 @@ func goalObservation(ctx context.Context) *goalTurnObservation {
 }
 
 func (a *App) observeGoalTurn(ctx context.Context) (context.Context, *goalTurnObservation) {
-	if isStructuredOutputCorrection(ctx) {
+	if isStructuredOutputCorrection(ctx) || isSDKTaskReport(ctx) {
 		return ctx, nil
 	}
 	a.sessionLeaseMu.Lock()

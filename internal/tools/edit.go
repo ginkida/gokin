@@ -55,7 +55,7 @@ func NewEditTool(workDir string) *EditTool {
 		workDir: workDir,
 	}
 	if workDir != "" {
-		t.pathValidator = security.NewPathValidator([]string{workDir}, false)
+		t.pathValidator = security.NewWorkspacePathValidator(workDir, []string{workDir}, false)
 	}
 	return t
 }
@@ -84,14 +84,14 @@ func (t *EditTool) DiffEnabled() bool {
 // SetWorkDir sets the working directory and initializes path validator.
 func (t *EditTool) SetWorkDir(workDir string) {
 	t.workDir = workDir
-	t.pathValidator = security.NewPathValidator([]string{workDir}, false)
+	t.pathValidator = security.NewWorkspacePathValidator(workDir, []string{workDir}, false)
 }
 
 // SetAllowedDirs sets additional allowed directories for path validation.
 func (t *EditTool) SetAllowedDirs(dirs []string) {
 	allDirs := append([]string{t.workDir}, dirs...)
 	if t.pathValidator == nil {
-		t.pathValidator = security.NewPathValidator(allDirs, false)
+		t.pathValidator = security.NewWorkspacePathValidator(t.workDir, allDirs, false)
 		return
 	}
 	t.pathValidator.SetAllowedDirs(allDirs)
@@ -294,8 +294,13 @@ func (t *EditTool) Validate(args map[string]any) error {
 	return nil
 }
 
-func (t *EditTool) Execute(ctx context.Context, args map[string]any) (ToolResult, error) {
+func (t *EditTool) Execute(ctx context.Context, args map[string]any) (result ToolResult, err error) {
 	filePath, _ := GetString(args, "file_path")
+	defer func() {
+		if result.Success && t.pathValidator != nil {
+			result.accessedFile, _ = t.pathValidator.ValidateFile(filePath)
+		}
+	}()
 
 	// Read-before-Edit invariant. Must run before the sub-flow dispatch
 	// so it covers string/regex/line/insert/multi-edit uniformly. The

@@ -1,9 +1,28 @@
 package ssh
 
 import (
+	"runtime"
 	"testing"
 	"time"
 )
+
+func TestUnusedSSHManagersDoNotKeepBackgroundWorkers(t *testing.T) {
+	before := runtime.NumGoroutine()
+	managers := make([]*SessionManager, 256)
+	t.Cleanup(func() {
+		for _, manager := range managers {
+			if manager != nil {
+				manager.Stop()
+			}
+		}
+	})
+	for i := range managers {
+		managers[i] = NewSessionManager()
+	}
+	if growth := runtime.NumGoroutine() - before; growth > 16 {
+		t.Fatalf("constructing unused SSH managers retained %d workers", growth)
+	}
+}
 
 func TestNewSessionManager(t *testing.T) {
 	sm := NewSessionManager()

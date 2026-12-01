@@ -10,19 +10,23 @@ import (
 
 	"google.golang.org/genai"
 
+	"gokin/internal/permission"
 	"gokin/internal/tools"
 )
 
 // MCPTool wraps an MCP server tool as a Gokin tool.
 type MCPTool struct {
-	client      *Client                    // MCP client connection
-	serverName  string                     // Server name for identification
-	toolName    string                     // Original MCP tool name
-	displayName string                     // Prefixed name for Gemini
-	description string                     // Tool description
-	inputSchema *JSONSchema                // MCP input schema
-	declaration *genai.FunctionDeclaration // Cached declaration
-	claudeName  string
+	client            *Client                    // MCP client connection
+	serverName        string                     // Server name for identification
+	toolName          string                     // Original MCP tool name
+	displayName       string                     // Prefixed name for Gemini
+	description       string                     // Tool description
+	inputSchema       *JSONSchema                // MCP input schema
+	declaration       *genai.FunctionDeclaration // Cached declaration
+	claudeName        string
+	statusAnnotations *ToolAnnotations
+	uiMeta            map[string]json.RawMessage
+	modelHidden       bool
 }
 
 // NewMCPTool creates a new MCPTool wrapper.
@@ -49,16 +53,23 @@ func NewMCPTool(client *Client, serverName, prefix string, toolInfo *ToolInfo) *
 		displayName = pluginMCPFunctionName(claudeName, serverName+"\x00"+toolInfo.Name)
 		declaration.Name = displayName
 	}
+	if client != nil && client.config != nil && client.config.sdk != nil {
+		displayName = pluginMCPFunctionName(claudeName, serverName+"\x00"+toolInfo.Name)
+		declaration.Name = displayName
+	}
 
 	return &MCPTool{
-		client:      client,
-		serverName:  serverName,
-		toolName:    toolInfo.Name,
-		displayName: displayName,
-		description: toolInfo.Description,
-		inputSchema: toolInfo.InputSchema,
-		declaration: declaration,
-		claudeName:  claudeName,
+		client:            client,
+		serverName:        serverName,
+		toolName:          toolInfo.Name,
+		displayName:       displayName,
+		description:       toolInfo.Description,
+		inputSchema:       toolInfo.InputSchema,
+		declaration:       declaration,
+		claudeName:        claudeName,
+		statusAnnotations: toolInfo.Annotations,
+		uiMeta:            toolInfo.uiMeta,
+		modelHidden:       toolInfo.modelHidden,
 	}
 }
 
@@ -148,6 +159,9 @@ func (t *MCPTool) Execute(ctx context.Context, args map[string]any) (tools.ToolR
 	if t.client == nil {
 		return tools.NewErrorResult("MCP server not connected"), nil
 	}
+	if t.modelHidden {
+		return tools.NewErrorResult("MCP tool is unavailable to the model"), nil
+	}
 	if err := t.client.config.CheckReady(ctx); err != nil {
 		if tools.IsHookStopError(err) {
 			return tools.NewHookStoppedResult(err.Error()), nil
@@ -168,20 +182,44 @@ func (t *MCPTool) Execute(ctx context.Context, args map[string]any) (tools.ToolR
 		return tools.NewErrorResult(fmt.Sprintf("MCP call failed: %s", err)), nil
 	}
 
+	if result.Task != nil {
+		pending := tools.RemoteTaskResult(*result.Task)
+		pending.Content += "\nUse task_output with this task_id to inspect the eventual result; do not repeat the original operation."
+		return pending, nil
+	}
 	// Check if the tool returned an error
 	if result.IsError {
-		errMsg := formatContentBlocks(result.Content)
+		errMsg := formatToolCallResult(result)
 		return tools.NewErrorResult(errMsg), nil
 	}
 
 	// Format the result content
-	content := formatContentBlocks(result.Content)
+	content := formatToolCallResult(result)
 
-	return tools.NewSuccessResultWithData(content, map[string]any{
+	data := map[string]any{
 		"mcp_server":  t.serverName,
 		"mcp_tool":    t.toolName,
 		"raw_content": result.Content,
-	}), nil
+	}
+	if result.StructuredContent != nil {
+		data["structured_content"] = result.StructuredContent
+	}
+	return tools.NewSuccessResultWithData(content, data), nil
+}
+
+func formatToolCallResult(result *CallToolResult) string {
+	content := formatContentBlocks(result.Content)
+	if result.StructuredContent == nil {
+		return content
+	}
+	structured, err := json.Marshal(result.StructuredContent)
+	if err != nil {
+		return content
+	}
+	if len(result.Content) == 0 {
+		return string(structured)
+	}
+	return content + "\n\nStructured content:\n" + string(structured)
 }
 
 // formatContentBlocks formats MCP content blocks into a string.
@@ -226,6 +264,23 @@ func (t *MCPTool) GetOriginalToolName() string {
 }
 
 func (t *MCPTool) ClaudeToolName() string { return t.claudeName }
+
+func (t *MCPTool) PermissionMCPServer() *permission.MCPServerInfo {
+	if t.client == nil || t.client.config == nil {
+		return nil
+	}
+	if t.client.config.sdk != nil {
+		return &permission.MCPServerInfo{Name: t.serverName, Source: t.client.config.sdkSource()}
+	}
+	if t.client.config.pluginFingerprint != "" {
+		return &permission.MCPServerInfo{Name: t.serverName, Source: "plugin"}
+	}
+	return nil
+}
+
+func (t *MCPTool) SDKOwnedBy(ctx context.Context) bool {
+	return t.client != nil && t.client.config != nil && t.client.config.SDKOwnedBy(ctx)
+}
 
 func pluginMCPFunctionName(name, identity string) string {
 	server, _, _ := strings.Cut(identity, "\x00")

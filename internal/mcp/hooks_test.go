@@ -16,6 +16,10 @@ import (
 func hookMCPServer(t *testing.T, handle func(*JSONRPCMessage) any) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		var request JSONRPCMessage
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			w.WriteHeader(400)

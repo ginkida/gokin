@@ -8,7 +8,7 @@ import (
 
 func (a *App) applyHeadlessThinking(message string) {
 	if a.taskRouter == nil || a.client == nil || a.config == nil ||
-		runtimeProviderForConfig(a.config) != "glm" || !config.GLMAlwaysOnReasoning(a.config.Model.Name) ||
+		runtimeProviderForConfig(a.config) != "glm" || !config.GLMAlwaysOnReasoning(a.turnPrimaryModel()) ||
 		a.config.Model.ThinkingBudget > 0 {
 		return
 	}

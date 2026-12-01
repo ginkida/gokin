@@ -9,6 +9,7 @@ import (
 	"gokin/internal/client"
 	"gokin/internal/config"
 	"gokin/internal/mcp"
+	"gokin/internal/mcpauth"
 	"gokin/internal/permission"
 	"gokin/internal/tools"
 )
@@ -45,11 +46,15 @@ func (c *MCPCommand) Usage() string {
 /mcp disable                  - Turn MCP off and disconnect all servers
 /mcp add NAME stdio CMD [ARG] - Add a stdio server (persists to config)
 /mcp add NAME http URL        - Add an http server (persists to config)
+/mcp add NAME sse URL         - Add a legacy HTTP+SSE server
 /mcp remove NAME              - Disconnect and remove a server
 /mcp pause NAME               - Pause a server (disconnect, keep config)
 /mcp resume NAME              - Resume a paused server (reconnect)
 /mcp edit NAME command=CMD    - Edit a server in-place (command=, args=, url=)
 /mcp refresh NAME             - Re-fetch the tool list from a server
+/mcp login NAME [--no-browser] - Authorize an HTTP/SSE server
+/mcp logout NAME              - Disconnect and remove OAuth credentials
+/mcp auth-status NAME         - Show local OAuth sign-in status
 /mcp preset                   - List popular MCP server presets
 /mcp preset NAME              - Add a server from the preset catalog
 /mcp setup                    - Guided first-time MCP setup
@@ -62,7 +67,7 @@ func (c *MCPCommand) GetMetadata() CommandMetadata {
 		Icon:     "plug",
 		Priority: 65,
 		HasArgs:  true,
-		ArgHint:  "[list|status|enable|disable|add|remove|pause|resume|edit|refresh|preset|setup|help]",
+		ArgHint:  "[list|status|enable|disable|add|remove|pause|resume|edit|refresh|login|logout|auth-status|preset|setup|help]",
 		// `add` and `refresh` spawn a stdio subprocess + JSON-RPC handshake
 		// or hit a remote HTTP endpoint, routinely 2–10s on real servers.
 		// `list`/`status` are local and fast, but the toast clears on
@@ -121,6 +126,8 @@ func (c *MCPCommand) Execute(ctx context.Context, args []string, app AppInterfac
 		return mcpEdit(ctx, mgr, app, args[1:])
 	case "refresh":
 		return mcpRefresh(ctx, mgr, args[1:])
+	case "login", "logout", "auth-status":
+		return mcpAuth(ctx, mgr, app, args)
 	case "preset":
 		return mcpPresetAdd(ctx, mgr, app, args[1:])
 	case "help", "-h", "--help":
@@ -250,7 +257,7 @@ func MCPAddCore(
 		return "MCP is not initialised. Enable it in config first.", nil
 	}
 	if p.Name == "" || p.Transport == "" {
-		return "Usage: name + transport (stdio|http) are required.", nil
+		return "Usage: name + transport (stdio|http|sse) are required.", nil
 	}
 	transport := strings.ToLower(p.Transport)
 
@@ -285,14 +292,14 @@ func MCPAddCore(
 			serverCfg.Args = append([]string(nil), p.Args...)
 			yamlCfg.Args = append([]string(nil), p.Args...)
 		}
-	case "http":
+	case "http", "sse":
 		if p.URL == "" {
-			return "http transport requires `url`.", nil
+			return transport + " transport requires `url`.", nil
 		}
 		serverCfg.URL = p.URL
 		yamlCfg.URL = p.URL
 	default:
-		return fmt.Sprintf("Unknown transport %q. Use stdio or http.", p.Transport), nil
+		return fmt.Sprintf("Unknown transport %q. Use stdio, http or sse.", p.Transport), nil
 	}
 
 	if err := mgr.AddServer(serverCfg); err != nil {
@@ -302,6 +309,17 @@ func MCPAddCore(
 	// Connect and register tools. If connection fails, roll back the config
 	// registration so the user isn't left with an invisible broken server.
 	if err := mgr.Connect(ctx, p.Name); err != nil {
+		var authErr *mcp.AuthRequiredError
+		if errors.As(err, &authErr) || errors.Is(err, mcpauth.ErrLoginRequired) {
+			if cfg != nil {
+				cfg.MCP.Enabled = true
+				cfg.MCP.Servers = append(cfg.MCP.Servers, yamlCfg)
+				if saveErr := saveConfig(cfg); saveErr != nil {
+					return fmt.Sprintf("Server %q needs sign-in; config save failed: %v", p.Name, saveErr), nil
+				}
+			}
+			return fmt.Sprintf("Server %q added; authorize with /mcp login %s before connecting.", p.Name, p.Name), nil
+		}
 		_ = mgr.RemoveServer(p.Name)
 		return "", fmt.Errorf("connect: %w", err)
 	}
@@ -332,7 +350,7 @@ func MCPAddCore(
 
 func mcpAdd(ctx context.Context, mgr *mcp.Manager, app AppInterface, args []string) (string, error) {
 	if len(args) < 3 {
-		return "Usage: /mcp add NAME stdio CMD [ARG ...] | /mcp add NAME http URL", nil
+		return "Usage: /mcp add NAME stdio CMD [ARG ...] | /mcp add NAME http URL | /mcp add NAME sse URL", nil
 	}
 	p := MCPAddParams{
 		Name:      args[0],
@@ -344,10 +362,10 @@ func mcpAdd(ctx context.Context, mgr *mcp.Manager, app AppInterface, args []stri
 		if len(args) > 3 {
 			p.Args = append([]string(nil), args[3:]...)
 		}
-	case "http":
+	case "http", "sse":
 		p.URL = args[2]
 	default:
-		return fmt.Sprintf("Unknown transport %q. Use stdio or http.", args[1]), nil
+		return fmt.Sprintf("Unknown transport %q. Use stdio, http or sse.", args[1]), nil
 	}
 	return MCPAddForApp(ctx, mgr, app, p)
 }
@@ -521,7 +539,7 @@ func mcpResume(ctx context.Context, mgr *mcp.Manager, app AppInterface, args []s
 
 func mcpEdit(ctx context.Context, mgr *mcp.Manager, app AppInterface, args []string) (string, error) {
 	if len(args) < 2 {
-		return "Usage: /mcp edit NAME command=CMD [args=A,B] [url=URL] [transport=stdio|http] [allowed_tools=a,b]", nil
+		return "Usage: /mcp edit NAME command=CMD [args=A,B] [url=URL] [transport=stdio|http|sse] [allowed_tools=a,b]", nil
 	}
 	name := args[0]
 	cfg, exists := mgr.GetServerConfig(name)
@@ -549,8 +567,8 @@ func mcpEdit(ctx context.Context, mgr *mcp.Manager, app AppInterface, args []str
 			updated.URL = val
 			changed = true
 		case "transport":
-			if val != "stdio" && val != "http" {
-				return fmt.Sprintf("Invalid transport %q — use stdio or http.", val), nil
+			if val != "stdio" && val != "http" && val != "sse" {
+				return fmt.Sprintf("Invalid transport %q — use stdio, http or sse.", val), nil
 			}
 			updated.Transport = val
 			changed = true

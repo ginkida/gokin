@@ -217,10 +217,17 @@ func (m *Manager) executeHTTPHook(ctx context.Context, hook *Hook, hctx *Context
 	}
 	body = bytes.TrimSpace(body)
 	if len(body) == 0 {
+		if hook.Type == WorktreeCreate {
+			result.Error = fmt.Errorf("WorktreeCreate HTTP hook did not return a directory path")
+		}
 		return
 	}
 	if !validHTTPHookOutput(body) {
 		result.Error = fmt.Errorf("HTTP hook response must be a valid hook JSON object")
+		return
+	}
+	if hook.Type == WorktreeCreate {
+		result.WorktreePath, result.Error = worktreePathFromHookOutput(body)
 		return
 	}
 	parsed := interpretClaudeResult(result, string(body), "", 0)
@@ -244,7 +251,7 @@ func validHTTPHookOutput(body []byte) bool {
 		return false
 	}
 	stringFields := []string{"stopReason", "decision", "reason", "systemMessage", "terminalSequence"}
-	if !validHTTPHookFields(fields, stringFields, []string{"continue", "suppressOutput"}) {
+	if !validHookOutputFields(fields, stringFields, []string{"continue", "suppressOutput"}) {
 		return false
 	}
 	if raw, ok := fields["decision"]; ok {
@@ -258,7 +265,7 @@ func validHTTPHookOutput(body []byte) bool {
 		if len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, &specific) != nil {
 			return false
 		}
-		if !validHTTPHookFields(specific, []string{"hookEventName", "permissionDecision", "permissionDecisionReason", "additionalContext", "sessionTitle"}, []string{"suppressOriginalPrompt"}) {
+		if !validHookOutputFields(specific, []string{"hookEventName", "permissionDecision", "permissionDecisionReason", "additionalContext", "sessionTitle"}, []string{"suppressOriginalPrompt"}) {
 			return false
 		}
 		if raw, ok := specific["updatedInput"]; ok {
@@ -271,7 +278,7 @@ func validHTTPHookOutput(body []byte) bool {
 	return true
 }
 
-func validHTTPHookFields(fields map[string]json.RawMessage, stringsList, bools []string) bool {
+func validHookOutputFields(fields map[string]json.RawMessage, stringsList, bools []string) bool {
 	for _, name := range stringsList {
 		if raw, ok := fields[name]; ok {
 			var value string

@@ -13,10 +13,10 @@ import (
 // two when wiring callbacks.
 type MCPAddParams struct {
 	Name      string   // Required.
-	Transport string   // "stdio" or "http".
+	Transport string   // "stdio", "http" or "sse".
 	Command   string   // stdio only.
 	Args      []string // stdio only.
-	URL       string   // http only.
+	URL       string   // http/sse only.
 }
 
 // MCPAdminTool gives the model read/write access to the MCP control plane so
@@ -172,8 +172,8 @@ func MCPAdminToolDeclaration() *genai.FunctionDeclaration {
 				},
 				"transport": {
 					Type:        genai.TypeString,
-					Description: "Transport kind for action=add. 'stdio' spawns a local subprocess (use with `command` + optional `args`); 'http' hits a remote URL (use with `url`).",
-					Enum:        []string{"stdio", "http"},
+					Description: "Transport kind for action=add. 'stdio' launches a local subprocess; 'http' uses Streamable HTTP; 'sse' uses legacy HTTP+SSE. HTTP transports require `url`.",
+					Enum:        []string{"stdio", "http", "sse"},
 				},
 				"command": {
 					Type:        genai.TypeString,
@@ -186,7 +186,7 @@ func MCPAdminToolDeclaration() *genai.FunctionDeclaration {
 				},
 				"url": {
 					Type:        genai.TypeString,
-					Description: "Endpoint URL for http transport. Example: 'https://example.com/mcp'.",
+					Description: "Endpoint URL for http or sse transport. Example: 'https://example.com/mcp'.",
 				},
 			},
 		},
@@ -208,14 +208,14 @@ func (t *MCPAdminTool) Validate(args map[string]any) error {
 			if GetStringDefault(args, "command", "") == "" {
 				return fmt.Errorf("action=add transport=stdio requires `command`")
 			}
-		case "http":
+		case "http", "sse":
 			if GetStringDefault(args, "url", "") == "" {
-				return fmt.Errorf("action=add transport=http requires `url`")
+				return fmt.Errorf("action=add transport=%s requires `url`", transport)
 			}
 		case "":
-			return fmt.Errorf("action=add requires `transport` (stdio or http)")
+			return fmt.Errorf("action=add requires `transport` (stdio, http or sse)")
 		default:
-			return fmt.Errorf("action=add: unknown transport %q (use stdio or http)", transport)
+			return fmt.Errorf("action=add: unknown transport %q (use stdio, http or sse)", transport)
 		}
 		return nil
 	case "remove":

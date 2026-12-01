@@ -40,7 +40,7 @@ func (a *App) withPromptSubmission(ctx context.Context, raw string) (context.Con
 	if startupErr != nil {
 		return ctx, startupErr
 	}
-	if a.hooksManager == nil {
+	if a.hooksManager == nil || isSDKTaskReport(ctx) {
 		return ctx, nil
 	}
 	if lineage, ok := conversationLineageFromContext(ctx); ok && !a.conversationLineageMatches(lineage) {

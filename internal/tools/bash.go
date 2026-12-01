@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"gokin/internal/fileutil"
+	"gokin/internal/gitexec"
 	"gokin/internal/hooks"
 	"gokin/internal/logging"
+	"gokin/internal/permission"
 	"gokin/internal/security"
 	"gokin/internal/tasks"
 
@@ -59,6 +61,8 @@ var SafeEnvVars = []string{
 	"GIT_AUTHOR_EMAIL",
 	"GIT_COMMITTER_NAME",
 	"GIT_COMMITTER_EMAIL",
+	"SSH_AUTH_SOCK",
+	"SSH_AGENT_PID",
 }
 
 const (
@@ -124,6 +128,26 @@ func (t *BashTool) WorkingDirectory() string {
 		return snapshot.workDir
 	}
 	return t.workDir
+}
+
+// RestoreWorkingDirectory adopts saved shell state only within this workspace.
+func (t *BashTool) RestoreWorkingDirectory(dir string) {
+	if !filepath.IsAbs(dir) {
+		return
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return
+	}
+	t.policyMu.Lock()
+	defer t.policyMu.Unlock()
+	if allowed, err := security.IsPathWithinAny(resolved, []string{t.workDir}); err != nil || !allowed {
+		return
+	}
+	if info, err := os.Stat(resolved); err == nil && info.IsDir() && t.isWithinWorkspace(resolved) {
+		t.session.SetWorkDir(resolved)
+		t.policyRevision++
+	}
 }
 
 // WorkDir returns the current working directory of the session.
@@ -531,7 +555,9 @@ func (t *BashTool) Execute(ctx context.Context, args map[string]any) (ToolResult
 	t.policyMu.RUnlock()
 
 	result, err := view.executeLocked(ctx, args)
-	t.commitExecutionSessionWithContext(ctx, view, revision)
+	if !result.detachedBashProcess {
+		t.commitExecutionSessionWithContext(ctx, view, revision)
+	}
 	return result, err
 }
 
@@ -540,6 +566,7 @@ func (t *BashTool) Execute(ctx context.Context, args map[string]any) (ToolResult
 func (t *BashTool) executeLocked(ctx context.Context, args map[string]any) (ToolResult, error) {
 	command, _ := GetString(args, "command")
 	stdinContent, _ := GetString(args, "stdin")
+	readPath := singleBashReadFile(command)
 
 	if err := t.validateManagedWorkspaceCommand(command); err != nil {
 		return NewErrorResult(err.Error()), nil
@@ -549,10 +576,16 @@ func (t *BashTool) executeLocked(ctx context.Context, args map[string]any) (Tool
 	// the same sandbox/process group as the actual command, never in the host
 	// process, and retain shell expansion such as export PATH="$PATH:...".
 	var setup strings.Builder
-	for _, path := range hooks.SessionEnvironmentFiles(ctx) {
-		setup.WriteString("source '")
-		setup.WriteString(strings.ReplaceAll(path, "'", "'\\''"))
-		setup.WriteString("'\n")
+	if permission.HasScopedBashApproval(ctx) {
+		if hasBashSessionSetup(ctx) {
+			return NewPolicyBlockedResult(PolicyBlockPermission, "Bash session setup changed after scoped approval"), nil
+		}
+	} else {
+		for _, path := range hooks.SessionEnvironmentFiles(ctx) {
+			setup.WriteString("source '")
+			setup.WriteString(strings.ReplaceAll(path, "'", "'\\''"))
+			setup.WriteString("'\n")
+		}
 	}
 	command = setup.String() + command
 
@@ -570,10 +603,20 @@ func (t *BashTool) executeLocked(ctx context.Context, args map[string]any) (Tool
 		if stdinContent != "" {
 			return NewErrorResult("stdin is not supported with run_in_background=true"), nil
 		}
-		return t.executeBackground(ctx, command)
+		return t.executeBackground(ctx, command, GetStringDefault(args, "description", "Bash command"))
 	}
 
-	return t.executeForeground(ctx, command, stdinContent, commandTimeout)
+	description := GetStringDefault(args, "description", "Bash command")
+	result, err := t.executeForeground(ctx, command, stdinContent, description, commandTimeout)
+	if result.Success && readPath != "" {
+		if !filepath.IsAbs(readPath) {
+			// A SessionStart environment script may set the directory.
+			// The literal reader cannot change it subsequently.
+			readPath = filepath.Join(t.sessionWorkDir(), readPath)
+		}
+		result.accessedFile = readPath
+	}
+	return result, err
 }
 
 func (t *BashTool) foregroundCommandTimeout(command string, args map[string]any) time.Duration {
@@ -592,7 +635,7 @@ func (t *BashTool) foregroundCommandTimeout(command string, args map[string]any)
 }
 
 // executeBackground starts a command in background and returns task ID.
-func (t *BashTool) executeBackground(ctx context.Context, command string) (ToolResult, error) {
+func (t *BashTool) executeBackground(ctx context.Context, command, description string) (ToolResult, error) {
 	if t.taskManager == nil {
 		return NewErrorResult("background tasks not configured"), nil
 	}
@@ -601,6 +644,9 @@ func (t *BashTool) executeBackground(ctx context.Context, command string) (ToolR
 	// WithoutCancel preserves context values but removes cancellation.
 	// Task.Cancel() via task_stop still works (task has its own cancelFunc).
 	bgCtx := context.WithoutCancel(ctx)
+	if sdkShellTaskEnabled(ctx) {
+		bgCtx = tasks.WithSDKOutputTail(bgCtx)
+	}
 
 	// The manager is SHARED with the foreground (so /tasks, task_output and
 	// kill_shell all see this task); the working directory travels with the
@@ -612,6 +658,13 @@ func (t *BashTool) executeBackground(ctx context.Context, command string) (ToolR
 		return NewErrorResult(fmt.Sprintf("failed to start background task: %s", err)), nil
 	}
 
+	if task, ok := t.taskManager.Get(taskID); ok {
+		observeShellTask(ctx, task, description, nil)
+		if sdkShellTaskEnabled(ctx) {
+			return shellBackgroundResult(taskID, task.Output.FilePath(), false), nil
+		}
+	}
+
 	return NewSuccessResultWithData(
 		fmt.Sprintf("Started background task: %s\nUse task_output tool with task_id=\"%s\" to check status and get output.", taskID, taskID),
 		map[string]any{
@@ -619,6 +672,18 @@ func (t *BashTool) executeBackground(ctx context.Context, command string) (ToolR
 			"background": true,
 		},
 	), nil
+}
+
+func shellBackgroundResult(id, outputFile string, promoted bool) ToolResult {
+	message := "Command running in background with ID: " + id
+	if promoted {
+		message = "Command was manually backgrounded by user with ID: " + id
+	}
+	if outputFile != "" {
+		message += ". Output is being written to: " + outputFile
+	}
+	message += ". You will be notified when it completes."
+	return NewSuccessResultWithData(message, map[string]any{"task_id": id, "background": true})
 }
 
 // buildSessionEnv creates a sanitized environment with session env vars injected.
@@ -826,7 +891,7 @@ func interruptedCommandResult(execCtx context.Context, configuredTimeout time.Du
 }
 
 // executeForeground runs a command and waits for completion.
-func (t *BashTool) executeForeground(ctx context.Context, command string, stdinContent string, commandTimeout time.Duration) (ToolResult, error) {
+func (t *BashTool) executeForeground(ctx context.Context, command, stdinContent, description string, commandTimeout time.Duration) (ToolResult, error) {
 	// Create context with explicit timeout to prevent indefinite hangs
 	execCtx := ctx
 	if commandTimeout > 0 {
@@ -837,6 +902,37 @@ func (t *BashTool) executeForeground(ctx context.Context, command string, stdinC
 
 	// Use session working directory
 	workDir := t.sessionWorkDir()
+	readFiles := hooks.SessionEnvironmentFiles(ctx)
+	planGit := false
+	if permission.HasScopedBashApproval(ctx) {
+		var dir string
+		var release func()
+		var snapshotErr error
+		command, planGit = permission.RewriteSDKPlanGit(command, func(args []string) string {
+			if dir == "" && snapshotErr == nil {
+				dir, release, snapshotErr = gitexec.PlanRepository(workDir)
+			}
+			if snapshotErr != nil {
+				return ""
+			}
+			argv := gitexec.PlanCommand(execCtx, workDir, dir, args...).Args
+			for i, arg := range argv {
+				argv[i] = shellSingleQuote(arg)
+			}
+			return strings.Join(argv, " ")
+		})
+		if snapshotErr != nil {
+			return NewErrorResult(snapshotErr.Error()), nil
+		}
+		if planGit {
+			defer release()
+			ctx = gitexec.WithPlanDirectory(ctx, dir)
+			if !permission.ScopedBashApprovalCurrent(ctx) {
+				return NewPolicyBlockedResult(PolicyBlockPermission, "Git paths changed after plan approval"), nil
+			}
+			readFiles = append(readFiles, dir)
+		}
+	}
 
 	// Wrap command with pwd probe for reliable directory tracking
 	if t.managedWorkspaceApplyBack {
@@ -846,7 +942,12 @@ func (t *BashTool) executeForeground(ctx context.Context, command string, stdinC
 	if err != nil {
 		return NewErrorResult(fmt.Sprintf("cannot track shell working directory: %v", err)), nil
 	}
-	defer probe.close()
+	preparedTransferred := false
+	defer func() {
+		if !preparedTransferred {
+			probe.close()
+		}
+	}()
 	wrappedCommand := probe.wrap(command)
 
 	// Own cancellation explicitly below. exec.CommandContext kills only the
@@ -856,19 +957,33 @@ func (t *BashTool) executeForeground(ctx context.Context, command string, stdinC
 	if err := execCtx.Err(); err != nil {
 		return startCommandErrorResult(execCtx, err), nil
 	}
-	cmd := exec.Command("bash", "-c", wrappedCommand)
+	shell := "bash"
+	if permission.HasScopedBashApproval(ctx) {
+		shell = "/bin/bash"
+	}
+	cmd := exec.Command(shell, "-c", wrappedCommand)
 	cmd.Dir = workDir
 
 	// Use sanitized environment with session env vars injected
 	cmd.Env = t.buildSessionEnv()
+	if permission.HasScopedBashApproval(ctx) {
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
+	}
+	if planGit {
+		cmd.Env = gitexec.PlanEnvironment()
+	}
 	cleanup, err := t.sandboxPolicy.Prepare(execCtx, cmd, security.CommandScope{
 		WorkDir: t.workDir, AllowedDirs: t.sandboxDirs,
-		ReadFiles: hooks.SessionEnvironmentFiles(ctx), WriteFiles: []string{probe.path},
+		ReadFiles: readFiles, WriteFiles: []string{probe.path},
 	})
 	if err != nil {
 		return NewErrorResult(fmt.Sprintf("sandbox setup failed: %s", err)), nil
 	}
-	defer cleanup()
+	defer func() {
+		if !preparedTransferred {
+			cleanup()
+		}
+	}()
 
 	// Set up process group for proper cleanup of child processes
 	setBashProcAttr(cmd)
@@ -878,8 +993,16 @@ func (t *BashTool) executeForeground(ctx context.Context, command string, stdinC
 		cmd.Stdin = strings.NewReader(stdinContent)
 	}
 
+	if !permission.HasScopedBashApproval(ctx) && t.canBackgroundForegroundShell(ctx) {
+		preparedTransferred = true
+		return t.waitSDKShell(execCtx, cmd, command, description, commandTimeout, cleanup, probe)
+	}
+
 	// Get progress callback for streaming output
 	onProgress := GetProgressCallback(ctx)
+	if planGit {
+		onProgress = nil
+	}
 
 	// Set up output capture with optional streaming
 	var stdout, stderr bytes.Buffer
@@ -1128,6 +1251,9 @@ func (t *BashTool) executeForeground(ctx context.Context, command string, stdinC
 	if timedOut {
 		return interruptedCommandResult(execCtx, commandTimeout, t.backgroundAllowed), nil
 	}
+	if planGit && !permission.ScopedBashApprovalCurrent(ctx) {
+		return NewPolicyBlockedResult(PolicyBlockPermission, "Git paths changed during plan inspection"), nil
+	}
 
 	// Extract real pwd from output and update session
 	rawOutput := stdout.String()
@@ -1186,9 +1312,10 @@ func (t *BashTool) buildExitResult(command, stdout, stderr string, exitCode int)
 		content += "STDERR:\n" + stderr
 	}
 	return ToolResult{
-		Content: content,
-		Error:   fmt.Sprintf("command exited with code %d", exitCode),
-		Success: false,
+		Content:              content,
+		Error:                fmt.Sprintf("command exited with code %d", exitCode),
+		Success:              false,
+		completedBashProcess: exitCode >= 0,
 	}
 }
 

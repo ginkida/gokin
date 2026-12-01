@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -17,15 +15,15 @@ import (
 	"google.golang.org/genai"
 )
 
-// validHostPattern restricts SSH hostnames to safe characters only.
-var validHostPattern = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
-
 // SSHTool executes commands on remote servers via SSH.
 type SSHTool struct {
-	sessionManager *ssh.SessionManager
-	taskManager    *tasks.Manager
-	validator      *security.SSHValidator
-	defaultTimeout time.Duration
+	sessionManager  *ssh.SessionManager
+	taskManager     *tasks.Manager
+	validator       *security.SSHValidator
+	defaultTimeout  time.Duration
+	sshConfigPath   string
+	configForCall   func(context.Context, map[string]any) (*ssh.SSHConfig, error)
+	workspaceSource func() ssh.Workspace
 }
 
 // maxSSHTimeoutSeconds bounds a model-supplied SSH timeout. Without a cap a huge
@@ -90,19 +88,22 @@ func (t *SSHTool) Description() string {
 
 Features:
 - Persistent sessions (reuses connections)
-- Key-based and password authentication
+- OpenSSH config aliases, agents, certificates and ProxyJump
 - File transfer (upload/download)
 - Background execution for long commands
+- Server host keys must already be trusted in known_hosts (verify the fingerprint with your SSH client first)
 
 PARAMETERS:
 - host (required): SSH server hostname or IP address
-- port (optional): SSH port (default: 22)
-- user (optional): SSH username (default: current user)
+- port (optional): SSH port override (otherwise uses SSH config, then 22)
+- user (optional): SSH username override (otherwise uses SSH config)
 - command (optional): Command to execute on remote host
-- action (optional): Action type - 'execute' (default), 'upload', 'download', 'list_sessions', 'close_session'
+- remote_workdir (optional): Absolute POSIX working directory for this call. Commands fail if it cannot be entered. Relative remote transfer paths are resolved against it.
+- action (optional): Action type - 'execute' (default), 'upload', 'download', 'list_sessions', 'close_session', 'workspace'
+- workspace_id (required when using the saved alias): Call action="workspace", then pass its workspace_id, host and remote_workdir to execute or transfer. This verifies the saved destination even after resume.
 - local_path (optional): Local file path for upload/download
 - remote_path (optional): Remote file path for upload/download
-- key_path (optional): Path to SSH private key (default: ~/.ssh/id_rsa)
+- key_path (optional): Explicit SSH identity (otherwise uses OpenSSH configuration/agent)
 - run_in_background (optional): Run command in background, returns task_id
 - timeout (optional): Command timeout in seconds (default: 30)
 
@@ -134,20 +135,28 @@ func (t *SSHTool) Declaration() *genai.FunctionDeclaration {
 				},
 				"port": {
 					Type:        genai.TypeInteger,
-					Description: "SSH port (default: 22)",
+					Description: "SSH port override (otherwise uses SSH config, then 22)",
 				},
 				"user": {
 					Type:        genai.TypeString,
-					Description: "SSH username (default: current user)",
+					Description: "SSH username override (otherwise uses SSH config)",
 				},
 				"command": {
 					Type:        genai.TypeString,
 					Description: "Command to execute on remote host",
 				},
+				"remote_workdir": {
+					Type:        genai.TypeString,
+					Description: "Absolute POSIX working directory for this call. Applies to commands and relative remote transfer paths.",
+				},
+				"workspace_id": {
+					Type:        genai.TypeString,
+					Description: "Saved SSH workspace ID returned by action=workspace. Use with the returned host and remote_workdir.",
+				},
 				"action": {
 					Type:        genai.TypeString,
-					Description: "Action: 'execute' (default), 'upload', 'download', 'list_sessions', 'close_session'",
-					Enum:        []string{"execute", "upload", "download", "list_sessions", "close_session"},
+					Description: "Execute, transfer files, manage connections or show the saved workspace",
+					Enum:        []string{"execute", "upload", "download", "list_sessions", "close_session", "workspace"},
 				},
 				"local_path": {
 					Type:        genai.TypeString,
@@ -159,7 +168,7 @@ func (t *SSHTool) Declaration() *genai.FunctionDeclaration {
 				},
 				"key_path": {
 					Type:        genai.TypeString,
-					Description: "Path to SSH private key (default: ~/.ssh/id_rsa)",
+					Description: "Explicit SSH identity (otherwise uses SSH config and agent)",
 				},
 				"run_in_background": {
 					Type:        genai.TypeBoolean,
@@ -170,16 +179,27 @@ func (t *SSHTool) Declaration() *genai.FunctionDeclaration {
 					Description: "Command timeout in seconds (default: 30)",
 				},
 			},
-			Required: []string{}, // host is required for most actions but not list_sessions
+			Required: []string{}, // Host is required for command, transfer and close actions.
 		},
 	}
 }
 
 func (t *SSHTool) Validate(args map[string]any) error {
 	action := GetStringDefault(args, "action", "execute")
+	if err := validateSSHWorkspaceArgs(args, action); err != nil {
+		return err
+	}
+	if _, supplied := args["remote_workdir"]; supplied {
+		dir, ok := GetString(args, "remote_workdir")
+		if !ok || !ssh.ValidWorkDir(dir) {
+			return NewValidationError("remote_workdir", "must be an absolute POSIX path without line breaks")
+		}
+		if action == "list_sessions" || action == "close_session" || action == "workspace" {
+			return NewValidationError("remote_workdir", "applies to commands and file transfers")
+		}
+	}
 
-	// list_sessions doesn't require host
-	if action == "list_sessions" {
+	if action == "list_sessions" || action == "workspace" {
 		return nil
 	}
 
@@ -189,14 +209,11 @@ func (t *SSHTool) Validate(args map[string]any) error {
 		return NewValidationError("host", "host is required")
 	}
 
-	// Validate host format to prevent injection
-	if !validHostPattern.MatchString(host) {
-		return NewValidationError("host", "contains disallowed characters")
+	if err := t.validateAlias(host); err != nil {
+		return err
 	}
-
-	// Validate host
-	if result := t.validator.ValidateHost(host); !result.Valid {
-		return NewValidationError("host", result.Reason)
+	if port, ok := GetInt(args, "port"); ok && (port < 1 || port > 65535) {
+		return NewValidationError("port", "must be between 1 and 65535")
 	}
 
 	// Validate user if present
@@ -216,7 +233,7 @@ func (t *SSHTool) Validate(args map[string]any) error {
 	// Validate action-specific requirements
 	switch action {
 	case "execute":
-		if _, ok := GetString(args, "command"); !ok {
+		if command, ok := GetString(args, "command"); !ok || strings.TrimSpace(command) == "" {
 			return NewValidationError("command", "command is required for execute action")
 		}
 	case "upload":
@@ -239,6 +256,9 @@ func (t *SSHTool) Validate(args map[string]any) error {
 }
 
 func (t *SSHTool) Execute(ctx context.Context, args map[string]any) (ToolResult, error) {
+	if err := t.Validate(args); err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
 	action := GetStringDefault(args, "action", "execute")
 
 	switch action {
@@ -250,6 +270,8 @@ func (t *SSHTool) Execute(ctx context.Context, args map[string]any) (ToolResult,
 		return t.downloadFile(ctx, args)
 	case "list_sessions":
 		return t.listSessions()
+	case "workspace":
+		return t.showWorkspace(), nil
 	case "close_session":
 		return t.closeSession(args)
 	default:
@@ -259,7 +281,7 @@ func (t *SSHTool) Execute(ctx context.Context, args map[string]any) (ToolResult,
 
 // buildConfig creates SSHConfig from args.
 func (t *SSHTool) buildConfig(args map[string]any) *ssh.SSHConfig {
-	config := ssh.DefaultSSHConfig()
+	config := &ssh.SSHConfig{SystemSSH: true, ConfigPath: t.sshConfigPath}
 
 	if host, ok := GetString(args, "host"); ok {
 		config.Host = host
@@ -282,6 +304,52 @@ func (t *SSHTool) buildConfig(args map[string]any) *ssh.SSHConfig {
 	return config
 }
 
+func (t *SSHTool) resolveConfig(ctx context.Context, args map[string]any) (*ssh.SSHConfig, error) {
+	id, _ := GetString(args, "workspace_id")
+	workspace := t.workspace()
+	host, _ := GetString(args, "host")
+	if id == "" {
+		if workspace.Alias != "" && strings.EqualFold(host, workspace.Alias) {
+			return nil, fmt.Errorf("SSH alias %q is bound to the saved workspace; call ssh with action=workspace and use its workspace_id, host and remote_workdir", workspace.Alias)
+		}
+		return t.resolveDestination(ctx, args)
+	}
+	dir, _ := GetString(args, "remote_workdir")
+	if workspace.Alias == "" || host != workspace.Alias || dir != workspace.Dir || id != workspace.ID() {
+		return nil, fmt.Errorf("SSH workspace changed or is unavailable; call ssh with action=workspace to inspect the current selection")
+	}
+	config, err := t.resolveDestination(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	host, user, port := config.Destination()
+	if host != workspace.Host || user != workspace.User || port != workspace.Port {
+		return nil, fmt.Errorf("SSH alias %q resolves to a different destination; review it and select the workspace again with /ssh-workspace", workspace.Alias)
+	}
+	if t.workspace() != workspace {
+		return nil, fmt.Errorf("SSH workspace changed while resolving the destination; inspect the current selection and retry")
+	}
+	return config, nil
+}
+
+func (t *SSHTool) resolveDestination(ctx context.Context, args map[string]any) (*ssh.SSHConfig, error) {
+	if t.configForCall != nil {
+		return t.configForCall(ctx, args)
+	}
+	config, err := ssh.PrepareSystemConfig(ctx, t.buildConfig(args))
+	if err != nil {
+		return nil, err
+	}
+	host, user, _ := config.Destination()
+	if result := t.validator.ValidateHost(host); !result.Valid {
+		return nil, fmt.Errorf("resolved SSH destination: %s", result.Reason)
+	}
+	if result := t.validator.ValidateUser(user); !result.Valid {
+		return nil, fmt.Errorf("resolved SSH username: %s", result.Reason)
+	}
+	return config, nil
+}
+
 func (t *SSHTool) executeCommand(ctx context.Context, args map[string]any) (ToolResult, error) {
 	command, _ := GetString(args, "command")
 	runInBackground := GetBoolDefault(args, "run_in_background", false)
@@ -290,7 +358,10 @@ func (t *SSHTool) executeCommand(ctx context.Context, args map[string]any) (Tool
 		return t.executeBackground(ctx, args, command)
 	}
 
-	config := t.buildConfig(args)
+	config, err := t.resolveConfig(ctx, args)
+	if err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
 
 	// Get or create session
 	client, err := t.sessionManager.GetOrCreate(ctx, config)
@@ -300,7 +371,7 @@ func (t *SSHTool) executeCommand(ctx context.Context, args map[string]any) (Tool
 
 	// Execute command
 	logging.Info("executing SSH command", "host", config.Host, "command", command)
-	output, exitCode, err := client.Execute(ctx, command)
+	output, exitCode, err := client.Execute(ctx, sshRemoteCommand(args, command))
 	if err != nil {
 		return NewErrorResult(fmt.Sprintf("SSH command failed on %s: %s", config.Host, err)), nil
 	}
@@ -338,25 +409,13 @@ func (t *SSHTool) executeBackground(ctx context.Context, args map[string]any, co
 		return NewErrorResult("background tasks not configured"), nil
 	}
 
-	config := t.buildConfig(args)
-
-	// Validate user before constructing command to prevent injection
-	if result := t.validator.ValidateUser(config.User); !result.Valid {
-		return NewErrorResult(fmt.Sprintf("invalid username: %s", result.Reason)), nil
+	config, err := t.resolveConfig(ctx, args)
+	if err != nil {
+		return NewErrorResult(err.Error()), nil
 	}
-
-	// Validate host to prevent injection via hostname
-	if !validHostPattern.MatchString(config.Host) {
-		return NewErrorResult("invalid hostname: contains disallowed characters"), nil
-	}
-
-	// Use StartWithArgs to avoid shell interpretation and command injection
-	sshArgs := []string{
-		"-o", "StrictHostKeyChecking=accept-new",
-		"-o", "BatchMode=yes",
-		"-p", strconv.Itoa(config.Port),
-		fmt.Sprintf("%s@%s", config.User, config.Host),
-		command,
+	program, sshArgs, cleanup, err := ssh.SystemCommand(config, sshRemoteCommand(args, command))
+	if err != nil {
+		return NewErrorResult(err.Error()), nil
 	}
 
 	// Detach from the caller's context so the task survives the tool call —
@@ -366,9 +425,15 @@ func (t *SSHTool) executeBackground(ctx context.Context, args map[string]any, co
 	// carried the same WithoutCancel detach since it was written).
 	// task_stop / /tasks stop still work: the task owns its own cancelFunc.
 	bgCtx := context.WithoutCancel(ctx)
-	taskID, err := t.taskManager.StartWithArgs(bgCtx, "ssh", sshArgs)
+	taskID, err := t.taskManager.StartWithArgsEnvironment(bgCtx, program, sshArgs, config.SystemEnvironment())
 	if err != nil {
+		cleanup()
 		return NewErrorResult(fmt.Sprintf("failed to start background task: %s", err)), nil
+	}
+	if task, ok := t.taskManager.Get(taskID); ok {
+		go func() { <-task.Done(); cleanup() }()
+	} else {
+		cleanup()
 	}
 
 	return NewSuccessResultWithData(
@@ -387,8 +452,11 @@ func (t *SSHTool) uploadFile(ctx context.Context, args map[string]any) (ToolResu
 	if err := validateSSHLocalPath(localPath); err != nil {
 		return NewErrorResult(err.Error()), nil
 	}
-	remotePath, _ := GetString(args, "remote_path")
-	config := t.buildConfig(args)
+	remotePath := sshRemotePath(args)
+	config, err := t.resolveConfig(ctx, args)
+	if err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
 
 	// Get or create session
 	client, err := t.sessionManager.GetOrCreate(ctx, config)
@@ -403,16 +471,19 @@ func (t *SSHTool) uploadFile(ctx context.Context, args map[string]any) (ToolResu
 	}
 
 	return NewSuccessResult(fmt.Sprintf("File uploaded successfully: %s -> %s@%s:%s",
-		localPath, config.User, config.Host, remotePath)), nil
+		localPath, sshDisplayUser(config), config.Host, remotePath)), nil
 }
 
 func (t *SSHTool) downloadFile(ctx context.Context, args map[string]any) (ToolResult, error) {
-	remotePath, _ := GetString(args, "remote_path")
+	remotePath := sshRemotePath(args)
 	localPath, _ := GetString(args, "local_path")
 	if err := validateSSHLocalPath(localPath); err != nil {
 		return NewErrorResult(err.Error()), nil
 	}
-	config := t.buildConfig(args)
+	config, err := t.resolveConfig(ctx, args)
+	if err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
 
 	// Get or create session
 	client, err := t.sessionManager.GetOrCreate(ctx, config)
@@ -427,7 +498,26 @@ func (t *SSHTool) downloadFile(ctx context.Context, args map[string]any) (ToolRe
 	}
 
 	return NewSuccessResultWithData(fmt.Sprintf("File downloaded successfully: %s@%s:%s -> %s",
-		config.User, config.Host, remotePath, localPath), map[string]any{"written_paths": []string{localPath}}), nil
+		sshDisplayUser(config), config.Host, remotePath, localPath), map[string]any{"written_paths": []string{localPath}}), nil
+}
+
+func sshDisplayUser(cfg *ssh.SSHConfig) string { _, user, _ := cfg.Destination(); return user }
+
+func sshRemoteCommand(args map[string]any, command string) string {
+	dir, _ := GetString(args, "remote_workdir")
+	return ssh.CommandInDirectory(dir, command)
+}
+
+func sshRemotePath(args map[string]any) string {
+	remote, _ := GetString(args, "remote_path")
+	dir, _ := GetString(args, "remote_workdir")
+	if remote == "" || dir == "" || strings.HasPrefix(remote, "/") {
+		return remote
+	}
+	if strings.HasSuffix(dir, "/") {
+		return dir + remote
+	}
+	return dir + "/" + remote
 }
 
 func (t *SSHTool) listSessions() (ToolResult, error) {
@@ -453,32 +543,17 @@ func (t *SSHTool) listSessions() (ToolResult, error) {
 
 func (t *SSHTool) closeSession(args map[string]any) (ToolResult, error) {
 	host, _ := GetString(args, "host")
-	port := GetIntDefault(args, "port", 22)
+	port := GetIntDefault(args, "port", 0)
 	user := GetStringDefault(args, "user", "")
-
-	// Build session key
-	config := t.buildConfig(args)
-	key := fmt.Sprintf("%s@%s:%d", config.User, host, port)
-
-	// Try to find and close the session
-	if user != "" {
-		key = fmt.Sprintf("%s@%s:%d", user, host, port)
-	}
-
-	if err := t.sessionManager.Close(key); err != nil {
-		// Try with just host:port pattern
-		sessions := t.sessionManager.List()
-		for _, s := range sessions {
-			if s.Host == host && s.Port == port {
-				if err := t.sessionManager.Close(s.Key); err == nil {
-					return NewSuccessResult(fmt.Sprintf("Session closed: %s", s.Key)), nil
-				}
+	for _, session := range t.sessionManager.List() {
+		if session.Host == host && (port == 0 || session.Port == port) && (user == "" || session.User == user) {
+			if err := t.sessionManager.Close(session.Key); err != nil {
+				return NewErrorResult(err.Error()), nil
 			}
+			return NewSuccessResult(fmt.Sprintf("Session closed: %s", session.Key)), nil
 		}
-		return NewErrorResult(fmt.Sprintf("failed to close session: %s", err)), nil
 	}
-
-	return NewSuccessResult(fmt.Sprintf("Session closed: %s", key)), nil
+	return NewErrorResult("no matching SSH session"), nil
 }
 
 // Cleanup closes all SSH sessions. Should be called on application shutdown.

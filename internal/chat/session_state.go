@@ -12,6 +12,7 @@ import (
 
 	"gokin/internal/goals"
 	"gokin/internal/skills"
+	"gokin/internal/ssh"
 	"gokin/internal/toolschema"
 
 	"google.golang.org/genai"
@@ -20,13 +21,19 @@ import (
 // SessionState represents the serializable state of a session.
 type SessionState struct {
 	RunPolicy   *SessionRunPolicy    `json:"run_policy,omitempty"`
+	SDKUsage    *SDKSessionUsage     `json:"sdk_usage,omitempty"`
 	ToolSchemas *toolschema.Snapshot `json:"tool_schemas,omitempty"`
 
-	ID         string    `json:"id"`
-	Title      string    `json:"title,omitempty"`
-	StartTime  time.Time `json:"start_time"`
-	LastActive time.Time `json:"last_active"`
-	WorkDir    string    `json:"work_dir,omitempty"`
+	ID                   string               `json:"id"`
+	Title                string               `json:"title,omitempty"`
+	Tag                  string               `json:"tag,omitempty"`
+	StartTime            time.Time            `json:"start_time"`
+	LastActive           time.Time            `json:"last_active"`
+	WorkDir              string               `json:"work_dir,omitempty"`
+	WorktreeRepositoryID string               `json:"worktree_repository_id,omitempty"`
+	HookWorktree         *HookWorktreeBinding `json:"hook_worktree,omitempty"`
+	ActiveWorktree       *ActiveWorktree      `json:"active_worktree,omitempty"`
+	SSHWorkspace         *ssh.Workspace       `json:"ssh_workspace,omitempty"`
 	// Provider tags the session with the provider identifier it was
 	// built against (glm, deepseek, ollama). Added in
 	// v0.71.4 — legacy sessions without this field are treated as
@@ -58,6 +65,7 @@ type SessionState struct {
 	// makes restart/session-switch recovery executable without ever applying a
 	// previous turn's side-effect ledger to an unrelated new prompt.
 	PendingRecoveries []SerializedPendingRecovery `json:"pending_recoveries,omitempty"`
+	SDKTaskReports    []SerializedSDKTaskReport   `json:"sdk_task_reports,omitempty"`
 	InvokedSkills     []skills.Invocation         `json:"invoked_skills,omitempty"`
 	// CheckpointInvokedSkills makes /restore a true state rollback: workflows
 	// activated after a named checkpoint must not remain active after history is
@@ -65,6 +73,26 @@ type SessionState struct {
 	CheckpointInvokedSkills map[string][]skills.Invocation     `json:"checkpoint_invoked_skills,omitempty"`
 	SkillHooks              []skills.HookActivation            `json:"skill_hooks,omitempty"`
 	CheckpointSkillHooks    map[string][]skills.HookActivation `json:"checkpoint_skill_hooks,omitempty"`
+}
+
+// HasResumableContent reports whether there is conversation state or a user
+// selection worth restoring, including an SSH workspace set before the first prompt.
+func (s *SessionState) HasResumableContent() bool {
+	return s != nil && (len(s.History) > 0 || len(s.SDKTaskReports) > 0 || s.SSHWorkspace != nil ||
+		s.Goal.Current != nil && s.Goal.Current.Status == goals.Active)
+}
+
+// RelocateWorkspace prepares a snapshot for restore in another checkout.
+func (s *SessionState) RelocateWorkspace(dir string) {
+	s.WorkDir = dir
+	s.WorktreeRepositoryID = ""
+	s.HookWorktree = nil
+	s.ActiveWorktree = nil
+	s.SSHWorkspace = nil
+	s.ToolCheckpoints = nil
+	s.PendingRecoveries = nil
+	s.SDKTaskReports = nil
+	s.Branches = nil
 }
 
 // SerializedToolCheckpoint is the persisted form of a tool checkpoint entry.
@@ -166,8 +194,24 @@ func PendingRecoveryGenerationSignature(recovery SerializedPendingRecovery) stri
 
 // SerializedContent represents a serializable conversation content.
 type SerializedContent struct {
-	Role  string           `json:"role"`
-	Parts []SerializedPart `json:"parts"`
+	Role            string                     `json:"role"`
+	Parts           []SerializedPart           `json:"parts"`
+	SDKIdentity     *TranscriptMessageIdentity `json:"sdk_identity,omitempty"`
+	SDKResultFrames []TranscriptResultFrame    `json:"sdk_result_frames,omitempty"`
+}
+
+// TranscriptMessageIdentity binds an SDK message UUID to its original session.
+type TranscriptMessageIdentity struct {
+	SessionID string `json:"session_id"`
+	UUID      string `json:"uuid"`
+	Aborted   bool   `json:"aborted,omitempty"`
+}
+
+// TranscriptResultFrame identifies one SDK user frame within a native tool
+// result message. EndPart is the exclusive end of that frame in Parts.
+type TranscriptResultFrame struct {
+	TranscriptMessageIdentity
+	EndPart int `json:"end_part"`
 }
 
 // SerializedPart represents a serializable content part.
@@ -195,6 +239,8 @@ type SerializedFunc struct {
 // SessionInfo provides summary info about a saved session.
 type SessionInfo struct {
 	ID           string    `json:"id"`
+	Title        string    `json:"title,omitempty"`
+	Tag          string    `json:"tag,omitempty"`
 	StartTime    time.Time `json:"start_time"`
 	LastActive   time.Time `json:"last_active"`
 	Summary      string    `json:"summary"`

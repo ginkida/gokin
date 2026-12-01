@@ -374,7 +374,7 @@ func TestPrepareHeadlessRuntimeDisablesDetachedWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	application := &App{registry: registry}
-	application.prepareHeadlessRuntime()
+	application.prepareHeadlessRuntime(false)
 
 	if _, ok := bash.Declaration().Parameters.Properties["run_in_background"]; ok {
 		t.Fatal("headless bash still advertises detached execution")

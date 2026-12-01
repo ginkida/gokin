@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -49,6 +50,7 @@ type Agent struct {
 	schemaProfile          *toolschema.Profile
 	defaultDeferredSchemas bool
 	workspaceWrites        tools.WorkspaceWriteTracker
+	fileReads              *tools.FileReadTracker
 
 	ID           string
 	Type         AgentType
@@ -74,8 +76,9 @@ type Agent struct {
 	startTime          time.Time
 	endTime            time.Time
 	maxTurns           int
-	pluginDefinition   *DynamicAgentType
+	claudeDefinition   *DynamicAgentType
 	definitionError    error
+	worktreeState      *agentWorktreeState
 	definitionEffort   string
 	definitionMaxTurns int
 	thoroughness       tools.Thoroughness
@@ -210,7 +213,8 @@ type Agent struct {
 	toolsMu              sync.Mutex
 
 	// State protection for concurrent access to status, history, startTime, endTime
-	stateMu sync.RWMutex
+	stateMu       sync.RWMutex
+	messageOrigin agentMessageOrigin
 
 	// Per-run token usage, accumulated across model rounds in executeLoop and
 	// surfaced on AgentResult so callers (notably the /loop scheduler) can show
@@ -396,6 +400,7 @@ func NewAgent(agentType AgentType, c client.Client, baseRegistry tools.ToolRegis
 	}
 
 	agent := &Agent{
+		fileReads:          tools.NewFileReadTracker(),
 		definitionError:    definitionErr,
 		ID:                 id,
 		Type:               agentType,
@@ -537,10 +542,11 @@ func NewAgentWithDynamicType(dynType *DynamicAgentType, c client.Client, baseReg
 	dynType = cloneDynamicAgentType(dynType)
 	var definitionErr error
 	var nativeEffort string
-	if dynType.plugin != nil {
-		names := pluginAgentToolNames(dynType, baseRegistry)
-		if dynType.ToolsSpecified && len(dynType.AllowedTools) > 0 && len(names) == 0 {
-			definitionErr = fmt.Errorf("plugin agent %q has no available tools matching its tools list", dynType.Name)
+	compatibleDefinition := dynType.claudeDefinition || dynType.plugin != nil
+	if compatibleDefinition {
+		names, matchedAllowList := claudeAgentToolNames(dynType, baseRegistry)
+		if dynType.ToolsSpecified && len(dynType.AllowedTools) > 0 && !matchedAllowList {
+			definitionErr = fmt.Errorf("agent %q has no available tools matching its tools list", dynType.Name)
 		}
 		// Keep the base registry equally restricted: request_tool and nested
 		// delegation must never recover a denied or caller-filtered tool.
@@ -553,7 +559,7 @@ func NewAgentWithDynamicType(dynType *DynamicAgentType, c client.Client, baseReg
 		if selection != "" || dynType.Effort != "" {
 			resolved, effort, err := client.ResolveSkillModelSettings(c, selection, dynType.Effort)
 			if err != nil {
-				definitionErr = fmt.Errorf("plugin agent model settings: %w", err)
+				definitionErr = fmt.Errorf("agent model settings: %w", err)
 				model = ""
 			} else {
 				model, nativeEffort = resolved, effort
@@ -581,7 +587,7 @@ func NewAgentWithDynamicType(dynType *DynamicAgentType, c client.Client, baseReg
 			definitionErr = err
 		}
 		if err == nil && modelName != "" {
-			if dynType.plugin != nil || strings.EqualFold(strings.TrimSpace(model), "haiku") {
+			if compatibleDefinition || strings.EqualFold(strings.TrimSpace(model), "haiku") {
 				agentClient = client.WithModelOnCurrentProvider(c, modelName)
 			} else {
 				agentClient = c.WithModel(modelName)
@@ -590,6 +596,7 @@ func NewAgentWithDynamicType(dynType *DynamicAgentType, c client.Client, baseReg
 	}
 
 	agent := &Agent{
+		fileReads:          tools.NewFileReadTracker(),
 		definitionError:    definitionErr,
 		ID:                 id,
 		Type:               AgentType(dynType.Name), // Use dynamic type name
@@ -627,8 +634,8 @@ func NewAgentWithDynamicType(dynType *DynamicAgentType, c client.Client, baseReg
 		// Store custom prompt for dynamic type
 		projectContext: dynType.SystemPrompt,
 	}
-	if dynType.plugin != nil {
-		agent.pluginDefinition = dynType
+	if compatibleDefinition {
+		agent.claudeDefinition = dynType
 		agent.definitionError = definitionErr
 		agent.definitionEffort = nativeEffort
 		agent.definitionMaxTurns = dynType.MaxTurns
@@ -1038,11 +1045,11 @@ func (a *Agent) SetOutputStyle(s tools.OutputStyle) {
 // SetProjectContext injects project guidelines for sub-agent system prompts.
 func (a *Agent) SetProjectContext(ctx string) {
 	a.stateMu.Lock()
-	if a.pluginDefinition != nil {
+	if a.claudeDefinition != nil {
 		if ctx == "" {
-			ctx = a.pluginDefinition.SystemPrompt
+			ctx = a.claudeDefinition.SystemPrompt
 		} else {
-			ctx = a.pluginDefinition.SystemPrompt + "\n\nProject instructions:\n" + ctx
+			ctx = a.claudeDefinition.SystemPrompt + "\n\nProject instructions:\n" + ctx
 		}
 	}
 	a.projectContext = ctx
@@ -1572,6 +1579,14 @@ func (a *Agent) ReceiveResponse(ctx context.Context, messageID string) (string, 
 // Run executes the agent with the given prompt and returns the result.
 func (a *Agent) Run(ctx context.Context, prompt string) (*AgentResult, error) {
 	ctx = client.NewOutputRecoveryBudget(ctx)
+	a.stateMu.RLock()
+	history := append([]*genai.Content(nil), a.history...)
+	a.stateMu.RUnlock()
+	workspace, original := "", ""
+	if a.isolatedWorkspace != nil {
+		workspace, original = a.isolatedWorkspace.Root, a.isolatedWorkspace.BaseRoot
+	}
+	ctx = tools.ContextWithPathRuleDelivery(ctx, nil, history, workspace, original)
 	ctx, finishWriteObservation := context.WithCancel(ctx)
 	defer finishWriteObservation()
 	ctx = tools.ContextWithWorkspaceWriteLifetime(ctx)
@@ -1584,7 +1599,7 @@ func (a *Agent) Run(ctx context.Context, prompt string) (*AgentResult, error) {
 	if a.definitionError != nil {
 		return &AgentResult{AgentID: a.ID, Type: a.Type, Status: AgentStatusFailed, Error: a.definitionError.Error(), Completed: true}, a.definitionError
 	}
-	ctx = contextWithPluginAgentAuthority(ctx, a.pluginDefinition)
+	ctx = contextWithPluginAgentAuthority(ctx, a.claudeDefinition)
 	if err := checkPluginAgentExecution(ctx); err != nil {
 		return &AgentResult{AgentID: a.ID, Type: a.Type, Status: AgentStatusFailed, Error: err.Error(), Completed: true}, err
 	}
@@ -1599,7 +1614,12 @@ func (a *Agent) Run(ctx context.Context, prompt string) (*AgentResult, error) {
 	if hooks.AgentHookActive(ctx) {
 		ctx = client.ContextWithMessageObserver(ctx, nil)
 	} else {
-		ctx = client.ContextWithMessageParent(ctx, a.ID, info.ToolUseID)
+		ctx = a.withMessageOrigin(ctx, info)
+		if ctx.Value(backgroundTaskObserverKey{}) != nil {
+			reports := &backgroundReportInbox{}
+			ctx = context.WithValue(ctx, backgroundReportInboxKey{}, reports)
+			defer reports.close()
+		}
 	}
 	if info.ProjectDir == "" {
 		info.ProjectDir = a.workDir
@@ -1714,7 +1734,12 @@ func (a *Agent) Run(ctx context.Context, prompt string) (*AgentResult, error) {
 		InvocationScope: invocationScope,
 	}
 
-	if !hasHistory {
+	if a.claudeDefinition != nil && a.claudeDefinition.claudeDefinition && a.client != nil {
+		// Keep imported instructions in the delegated request's system field,
+		// including on resume, and discard the foreground turn's snapshot.
+		a.client.SetSystemInstruction(a.buildSystemPrompt())
+		a.client.SetTurnContext("")
+	} else if !hasHistory {
 		// Build fresh history only for new agents; resumed agents must preserve restored context.
 		systemPrompt := a.buildSystemPrompt()
 		a.stateMu.Lock()
@@ -3465,7 +3490,10 @@ func (a *Agent) executeLoop(ctx context.Context, prompt string, output *strings.
 				return a.finishInvocationBudgetFailure(resp, output, apiErr)
 			}
 
-			// Context cancelled (Esc pressed) — return immediately
+			if errors.Is(apiErr, context.Canceled) {
+				a.retainInterruptedResponse(ctx, resp, output)
+				return a.history, output.String(), apiErr
+			}
 			if ctx.Err() != nil {
 				return a.history, output.String(), ctx.Err()
 			}
@@ -5223,9 +5251,18 @@ func (a *Agent) withCompactionTimeout(parent context.Context) (context.Context, 
 // getModelResponse gets a response from the model.
 func (a *Agent) getModelResponse(ctx context.Context) (response *client.Response, responseErr error) {
 	requestClient := client.WithRequestGuard(a.client, hooks.AsyncRewakeRequestGuard)
-	ctx, finishObservation := client.BeginObservedMessage(ctx, requestClient.GetModel())
-	defer func() { finishObservation(response, responseErr) }()
+	ctx, finishObservation := client.BeginObservedMessage(ctx, requestClient)
+	defer func() {
+		// A transport error can race with cancellation of a partial stream.
+		// Use the same terminal error for SDK framing and history retention.
+		if response != nil && responseErr != nil && ctx.Err() == context.Canceled &&
+			!errors.Is(responseErr, context.Canceled) {
+			responseErr = errors.Join(responseErr, context.Canceled)
+		}
+		finishObservation(response, responseErr)
+	}()
 	asyncNotes := hooks.TakeAsyncNotes(ctx)
+	report := backgroundReportsFromContext(ctx).take()
 	// The clone may initially carry the foreground schema. Publish this
 	// agent's actual registry on every round, including request_tool additions
 	// and live task/skill catalogs, without changing the parent or siblings.
@@ -5240,6 +5277,11 @@ func (a *Agent) getModelResponse(ctx context.Context) (response *client.Response
 	invokedSkills := a.invokedSkillSnapshot()
 	a.stateMu.Lock()
 	a.history = hooks.InjectAsyncText(a.history, asyncNotes)
+	if report != "" {
+		// A new user message after the tool results leaves the complete
+		// tool call/result pair intact. Provider adapters handle adjacent roles.
+		a.history = append(a.history, genai.NewContentFromText(report, genai.RoleUser))
+	}
 	historyLen := len(a.history)
 	if historyLen == 0 {
 		a.stateMu.Unlock()
@@ -5879,6 +5921,7 @@ func (a *Agent) finishToolWithReflection(ctx context.Context, call *genai.Functi
 
 	// Capture multimodal parts before compaction (compaction only affects text)
 	multimodalData := result.MultimodalParts
+	pathResult := result
 
 	// Compact result if it's too large before converting to map
 	if a.compactor != nil {
@@ -5891,11 +5934,13 @@ func (a *Agent) finishToolWithReflection(ctx context.Context, call *genai.Functi
 		result.HookStopKind = hookStopKind
 	}
 
+	response := result.ToMap()
+	tools.AddPathRuleContext(ctx, response, pathResult, call.Name == "read")
 	return toolCallResult{
 		Response: &genai.FunctionResponse{
 			ID:       call.ID, // Must match tool_use.id for Anthropic/DeepSeek API
 			Name:     call.Name,
-			Response: result.ToMap(),
+			Response: response,
 		},
 		MultimodalData: multimodalData,
 	}
@@ -5905,6 +5950,16 @@ func (a *Agent) finishToolWithReflection(ctx context.Context, call *genai.Functi
 // Named return `out` so the deferred tool-activity "end" event can report the
 // real outcome (success + a short summary) — see subAgentToolOutcome.
 func (a *Agent) executeTool(ctx context.Context, call *genai.FunctionCall) (out tools.ToolResult) {
+	if a.fileReads != nil && !hooks.AgentHookActive(ctx) {
+		ctx = tools.ContextWithFileReadTracker(ctx, a.fileReads)
+	}
+	modeCurrent := a.permissions.SDKModeFence()
+	sdkPlan := a.permissions.SDKMode() == "plan"
+	planFileReview := sdkPlan && permission.IsSDKPlanFileTool(call.Name) && permission.SDKPlanFileReviewAvailable(ctx)
+	planShell := sdkPlan && call.Name == "bash" && permission.SDKPlanShellAvailable(ctx)
+	if sdkPlan && !planFileReview && !planShell && !tools.IsReadOnlyForPlanMode(call.Name) {
+		return tools.NewPolicyBlockedResult(tools.PolicyBlockPlan, "tool denied by plan mode")
+	}
 	if err := tools.PermissionStopError(ctx); err != nil {
 		return tools.NewPolicyBlockedResult(tools.PolicyBlockPermission, err.Error())
 	}
@@ -5990,9 +6045,23 @@ func (a *Agent) executeTool(ctx context.Context, call *genai.FunctionCall) (out 
 			break
 		}
 	}
+	var planApproval, rewrittenApproval *permission.Response
+	var approvedScope any
+revalidateInput:
+	if rewrittenApproval != nil && !rewrittenApproval.ApprovalCurrent(ctx) {
+		return tools.NewPolicyBlockedResult(tools.PolicyBlockPermission, "Permission policy changed after updated input approval")
+	}
 	if err := tool.Validate(call.Args); err != nil {
+		if rewrittenApproval != nil {
+			return tools.NewErrorResult("SDK updatedInput validation: " + err.Error())
+		}
 		return tools.NewErrorResult("hook updatedInput validation: " + err.Error())
 	}
+	preparedContext, err := tools.PrepareNotebookEdit(ctx, tool, call.Args)
+	if err != nil {
+		return tools.NewErrorResult("validation error: " + err.Error())
+	}
+	ctx = preparedContext
 	if hookDecision == "ask" && a.permissions == nil {
 		return tools.NewPolicyBlockedResult(tools.PolicyBlockPermission, "Hook requires approval but no permission manager is available")
 	}
@@ -6001,6 +6070,15 @@ func (a *Agent) executeTool(ctx context.Context, call *genai.FunctionCall) (out 
 	// permission manager. Hooks and UI policy toggles may run before execution;
 	// Bash must still execute only under the exact scope observed here.
 	authorizedPermissionArgs := tools.PermissionArgsForTool(tool, call.Args)
+	if rewrittenApproval != nil && !reflect.DeepEqual(approvedScope, authorizedPermissionArgs[permission.ExecutionScopeArg]) {
+		return tools.NewPolicyBlockedResult(tools.PolicyBlockPermission, "Execution scope changed after updated input approval")
+	}
+	var serverRestricted bool
+	ctx, serverRestricted = tools.ContextWithToolRequirement(ctx, tool, authorizedPermissionArgs)
+	if serverRestricted && a.permissions == nil {
+		return tools.NewPolicyBlockedResult(tools.PolicyBlockPermission, "Server policy requires an approval manager")
+	}
+	ctx = permission.ContextWithPromptInput(ctx, tools.PermissionPromptInput(tool, call.ID, call.Args))
 	ctx = permission.ContextWithToolIdentity(ctx, call.Name, tools.PermissionToolIdentity(tool))
 	ctx = permission.ContextWithHookDecision(ctx, call.Name, authorizedPermissionArgs, hookDecision)
 	a.stateMu.RLock()
@@ -6012,6 +6090,9 @@ func (a *Agent) executeTool(ctx context.Context, call *genai.FunctionCall) (out 
 	}
 	if a.permissions != nil {
 		permissionCtx := permission.ContextWithWorkDir(ctx, permissionWorkDir)
+		if call.Name == "bash" {
+			permissionCtx = tools.ContextWithScopedBashBoundary(permissionCtx, permissionWorkDir, nil)
+		}
 		resp, err := a.permissions.CheckWithTemporaryToolRules(
 			permissionCtx,
 			call.Name,
@@ -6028,6 +6109,22 @@ func (a *Agent) executeTool(ctx context.Context, call *genai.FunctionCall) (out 
 				reason = "permission denied"
 			}
 			return tools.NewPolicyBlockedResult(tools.PolicyBlockPermission, fmt.Sprintf("Permission denied: %s", reason))
+		}
+		ctx = resp.WithScopedBashApproval(ctx)
+		if planFileReview {
+			planApproval = resp
+		}
+		if resp.UpdatedInput != nil {
+			if rewrittenApproval != nil || !resp.ApprovalCurrent(ctx) {
+				return tools.NewPolicyBlockedResult(tools.PolicyBlockPermission, "Updated input approval is stale or repeated")
+			}
+			rewrittenApproval = resp
+			approvedScope = tools.ClonePermissionArgs(authorizedPermissionArgs)[permission.ExecutionScopeArg]
+			ctx = tools.ContextWithSDKApprovedInput(ctx, call.ID, call.Name, resp, approvedScope)
+			call.Args = tools.ClonePermissionArgs(resp.UpdatedInput)
+			hookDecision = ""
+			defer func() { out.HookUpdatedInput = call.Args }()
+			goto revalidateInput
 		}
 	}
 
@@ -6098,6 +6195,9 @@ func (a *Agent) executeTool(ctx context.Context, call *genai.FunctionCall) (out 
 	if err := hookManager.CheckExecutionRevision(hookRevision); err != nil {
 		return tools.NewHookStoppedResult(err.Error())
 	}
+	if err := hooks.CheckSDKHookResultsCurrent(preResults); err != nil {
+		return tools.NewHookStoppedResult(err.Error())
+	}
 	if err := checkPluginAgentExecution(ctx); err != nil {
 		return tools.NewHookStoppedResult(err.Error())
 	}
@@ -6105,7 +6205,21 @@ func (a *Agent) executeTool(ctx context.Context, call *genai.FunctionCall) (out 
 		return tools.NewHookStoppedResult(err.Error())
 	}
 	ctx = tools.ContextWithLSPReadPolicy(ctx, a.permissions, a.registry, workDir)
+	if !modeCurrent() {
+		return tools.NewPolicyBlockedResult(tools.PolicyBlockPermission, "SDK permission mode changed before execution")
+	}
+	if planFileReview && !planApproval.ApprovalCurrent(ctx) {
+		return tools.NewPolicyBlockedResult(tools.PolicyBlockPermission, "SDK plan file approval changed before execution")
+	}
+	var bindErr error
+	ctx, bindErr = permission.BindToolRequirementApproval(ctx, call.Name, authorizedPermissionArgs)
+	if bindErr != nil {
+		return tools.NewPolicyBlockedResult(tools.PolicyBlockPermission, bindErr.Error())
+	}
 	result, err := a.workspaceWrites.ObserveTool(ctx, workDir, tool, call.Args, func(observedCtx context.Context) (tools.ToolResult, error) {
+		if rewrittenApproval != nil && !rewrittenApproval.ApprovalCurrent(observedCtx) {
+			return tools.NewPolicyBlockedResult(tools.PolicyBlockPermission, "Updated input approval was revoked before execution"), nil
+		}
 		return tools.ExecuteWithPermissionScope(observedCtx, tool, call.Args, authorizedPermissionArgs)
 	}, func(result tools.ToolResult, current bool) {
 		if current && agentToolExecutionActive(ctx) && tools.WorkspaceWriteLifetimeActive(ctx) {
@@ -6126,6 +6240,9 @@ func (a *Agent) executeTool(ctx context.Context, call *genai.FunctionCall) (out 
 		return
 	}
 	out = result
+	if call.Name == "notebook_edit" && out.Success {
+		client.ObserveToolResult(ctx, call.ID, out.HostToolResponse)
+	}
 	tools.AppendLSPDiagnostics(ctx, a.registry, call, &out)
 	if !out.Success && out.PolicyBlock == nil &&
 		strings.HasPrefix(out.Error, "Permission scope changed before execution:") {
@@ -6134,7 +6251,11 @@ func (a *Agent) executeTool(ctx context.Context, call *genai.FunctionCall) (out 
 	if hookManager != nil && agentToolExecutionActive(ctx) {
 		var postResults []hooks.Result
 		if out.Success {
-			postResults = hookManager.RunPostToolInDir(ctx, workDir, call.Name, call.Args, out.Content)
+			if call.Name == "notebook_edit" && len(out.HookToolResponse) != 0 {
+				postResults = hookManager.RunPostToolResponseInDir(ctx, workDir, call.Name, call.Args, out.Content, out.HookToolResponse)
+			} else {
+				postResults = hookManager.RunPostToolInDir(ctx, workDir, call.Name, call.Args, out.Content)
+			}
 		} else {
 			postResults = hookManager.RunOnErrorInDir(ctx, workDir, call.Name, call.Args, out.Error)
 		}
@@ -6580,6 +6701,12 @@ func (a *Agent) executeDirectly(ctx context.Context, action *PlannedAction, star
 
 		resp, err := a.getModelResponse(ctx)
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				a.stateMu.Lock()
+				a.recordResponseUsageLocked(resp)
+				a.stateMu.Unlock()
+				a.retainInterruptedResponse(ctx, resp, &output)
+			}
 			if errors.Is(err, tools.ErrBudgetExceeded) ||
 				errors.Is(err, tools.ErrCostUnavailable) {
 				_, terminalOutput, _ := a.finishInvocationBudgetFailure(resp, &output, err)

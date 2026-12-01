@@ -2,13 +2,18 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"time"
+
+	"gokin/internal/mcpauth"
+	"gokin/internal/tools"
 )
 
 // JSON-RPC 2.0 types
 
 // JSONRPCMessage represents a JSON-RPC 2.0 message (request, response, or notification).
 type JSONRPCMessage struct {
+	budget  *rpcBudget
 	JSONRPC string `json:"jsonrpc"`
 	ID      any    `json:"id,omitempty"`     // Can be string, int, or nil for notifications
 	Method  string `json:"method,omitempty"` // For requests/notifications
@@ -63,9 +68,10 @@ type ServerInfo struct {
 
 // ServerCapability describes server capabilities.
 type ServerCapability struct {
-	Tools     *ToolsCapability     `json:"tools,omitempty"`
-	Resources *ResourcesCapability `json:"resources,omitempty"`
-	Prompts   *PromptsCapability   `json:"prompts,omitempty"`
+	Extensions map[string]any       `json:"extensions,omitempty"`
+	Tools      *ToolsCapability     `json:"tools,omitempty"`
+	Resources  *ResourcesCapability `json:"resources,omitempty"`
+	Prompts    *PromptsCapability   `json:"prompts,omitempty"`
 }
 
 // ToolsCapability describes tool capabilities.
@@ -106,9 +112,13 @@ type InitializeResult struct {
 
 // ToolInfo describes an MCP tool.
 type ToolInfo struct {
-	Name        string      `json:"name"`
-	Description string      `json:"description,omitempty"`
-	InputSchema *JSONSchema `json:"inputSchema,omitempty"`
+	Name           string           `json:"name"`
+	Description    string           `json:"description,omitempty"`
+	InputSchema    *JSONSchema      `json:"inputSchema,omitempty"`
+	Annotations    *ToolAnnotations `json:"annotations,omitempty"`
+	schemaDocument map[string]any
+	uiMeta         map[string]json.RawMessage
+	modelHidden    bool
 }
 
 // JSONSchema represents a JSON Schema object.
@@ -140,8 +150,10 @@ type CallToolParams struct {
 
 // CallToolResult is the result of the tools/call request.
 type CallToolResult struct {
-	Content []*ContentBlock `json:"content"`
-	IsError bool            `json:"isError,omitempty"`
+	Task              *tools.RemoteTaskInfo `json:"-"`
+	Content           []*ContentBlock       `json:"content"`
+	IsError           bool                  `json:"isError,omitempty"`
+	StructuredContent map[string]any        `json:"structuredContent,omitempty"`
 }
 
 // ContentBlock represents a content block in tool results.
@@ -223,8 +235,9 @@ type PromptMessage struct {
 
 // ServerConfig holds configuration for an MCP server connection.
 type ServerConfig struct {
+	BuiltIn   bool   `yaml:"-" json:"-"`                 // reserved runtime server
 	Name      string `yaml:"name" json:"name"`           // Unique identifier
-	Transport string `yaml:"transport" json:"transport"` // "stdio" or "http"
+	Transport string `yaml:"transport" json:"transport"` // "stdio", "http" or "sse"
 
 	// STDIO transport
 	Command string            `yaml:"command,omitempty" json:"command,omitempty"`  // e.g., "npx"
@@ -233,8 +246,10 @@ type ServerConfig struct {
 	WorkDir string            `yaml:"work_dir,omitempty" json:"workDir,omitempty"` // Absolute working directory for the process
 
 	// HTTP transport
-	URL     string            `yaml:"url,omitempty" json:"url,omitempty"`         // Server URL
-	Headers map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"` // Custom headers
+	URL        string            `yaml:"url,omitempty" json:"url,omitempty"`         // Server URL
+	Headers    map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"` // Custom headers
+	OAuth      *mcpauth.Config   `yaml:"oauth,omitempty" json:"oauth,omitempty"`
+	oauthStore mcpauth.Store
 
 	// Connection settings
 	AutoConnect bool          `yaml:"auto_connect" json:"autoConnect"`                   // Connect on startup
@@ -268,6 +283,7 @@ type ServerConfig struct {
 	literalEnv        bool
 	guard             func(context.Context) error
 	prepare           func() error
+	sdk               *sdkServer
 }
 
 func (c *ServerConfig) PluginExplicitlyEnabled() bool { return c != nil && c.pluginExplicit }
@@ -286,7 +302,11 @@ func (c *ServerConfig) CheckReady(ctx context.Context) error {
 }
 
 // MCP protocol version
-const ProtocolVersion = "2024-11-05"
+const ProtocolVersion = "2025-11-25"
+
+const ModernProtocolVersion = "2026-07-28"
+const MethodDiscover = "server/discover"
+const MethodSubscriptionsListen = "subscriptions/listen"
 
 // MCP method names
 const (

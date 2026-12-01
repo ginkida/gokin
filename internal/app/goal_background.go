@@ -30,6 +30,13 @@ func (a *App) runningGoalTasks() map[string]bool {
 			}
 		}
 	}
+	if runner := a.GetRemoteTaskRunner(); runner != nil {
+		for _, task := range runner.ListRemoteTasks() {
+			if !task.Completed {
+				running["mcp:"+task.ID] = true
+			}
+		}
+	}
 	return running
 }
 

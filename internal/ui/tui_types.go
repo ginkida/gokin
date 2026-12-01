@@ -219,10 +219,12 @@ type (
 	}
 	// QuestionRequestMsg requests user input for a question.
 	QuestionRequestMsg struct {
-		ID       string
-		Question string
-		Options  []string
-		Default  string
+		ID          string
+		Question    string
+		Options     []string
+		Default     string
+		DeferIfBusy bool            `json:"-"`
+		Done        <-chan struct{} `json:"-"`
 	}
 	// QuestionResponseMsg carries the user's answer.
 	QuestionResponseMsg struct {

@@ -153,15 +153,13 @@ func inspectionProgram(words []string, redirected bool) bool {
 	}
 	args := words[1:]
 	var switches, values string
+	if switches, values, ok := inspectionLiteralFileOptions(words[0]); ok {
+		_, valid := inspectionOptions(args, switches, values)
+		return valid
+	}
 	switch words[0] {
 	case "ls":
 		switches = "a A b B c C d f F g G h H i k l L m n N o p q Q r R s S t u U v w x 1 --all --almost-all --directory --human-readable --recursive --numeric-uid-gid --color --classify"
-	case "cat":
-		switches = "A b e E n s t T u v --show-all --number-nonblank --show-ends --number --squeeze-blank --show-tabs --show-nonprinting"
-	case "head", "tail":
-		switches, values = "q v --quiet --silent --verbose", "n c --lines --bytes"
-	case "wc":
-		switches = "c l m w L --bytes --lines --chars --words --max-line-length"
 	case "pwd":
 		switches = "L P --logical --physical"
 	case "stat":
@@ -216,6 +214,19 @@ func inspectionProgram(words []string, redirected bool) bool {
 	}
 	_, ok := inspectionOptions(args, switches, values)
 	return ok
+}
+
+func inspectionLiteralFileOptions(program string) (switches, values string, ok bool) {
+	switch program {
+	case "cat":
+		return "A b e E n s t T u v --show-all --number-nonblank --show-ends --number --squeeze-blank --show-tabs --show-nonprinting", "", true
+	case "head", "tail":
+		return "q v --quiet --silent --verbose", "n c --lines --bytes", true
+	case "wc":
+		return "c l m w L --bytes --lines --chars --words --max-line-length", "", true
+	default:
+		return "", "", false
+	}
 }
 
 func optionIn(options, option string) bool {

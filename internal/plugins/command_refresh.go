@@ -38,14 +38,22 @@ func (m *Manager) commandCandidate(id string, plan startupPlan) (InstallRecord, 
 		return InstallRecord{}, false, nil
 	}
 	best, rank := InstallRecord{}, 0
+	declaration := plan.Plugins[id]
+	managed := declaration.Scope == "managed" && declaration.Enabled
 	for _, raw := range installed[id] {
 		var record InstallRecord
 		if json.Unmarshal(raw, &record) != nil {
 			return best, false, fmt.Errorf("invalid plugin record")
 		}
 		candidateRank := map[string]int{"user": 1, "project": 2, "local": 3}[record.Scope]
+		if !(managed && record.Scope == "user") && !m.opts.SettingSources.IncludesName(record.Scope) {
+			continue
+		}
 		if candidateRank == 0 || !m.scopeMatches(record, record.Scope) || record.Scope != "user" && !m.opts.Trusted {
 			continue
+		}
+		if record.Scope == "local" && m.scopeMatchRank(record, "local") == 2 {
+			candidateRank++
 		}
 		if candidateRank > rank {
 			best, rank = record, candidateRank

@@ -3,6 +3,8 @@ package tools
 import (
 	"strings"
 
+	"gokin/internal/permission"
+
 	"google.golang.org/genai"
 )
 
@@ -86,9 +88,14 @@ func IsReadOnlyForPlanMode(name string) bool {
 // model then literally cannot emit a call for a write/execute tool,
 // because it doesn't know they exist.
 func (r *Registry) PlanModeDeclarations() []*genai.FunctionDeclaration {
+	return r.planModeDeclarations(false, false)
+}
+
+func (r *Registry) planModeDeclarations(reviewFiles, readShell bool) []*genai.FunctionDeclaration {
 	decls := make([]*genai.FunctionDeclaration, 0, len(planModeReadOnlyTools))
 	for _, snapshot := range r.cachedDeclarationSnapshots() {
-		if !IsReadOnlyForPlanMode(snapshot.name) {
+		if !IsReadOnlyForPlanMode(snapshot.name) && !(reviewFiles && permission.IsSDKPlanFileTool(snapshot.name)) &&
+			!(readShell && snapshot.name == "bash") {
 			continue
 		}
 		declaration := snapshot.declaration
@@ -107,9 +114,13 @@ func (r *Registry) PlanModeDeclarations() []*genai.FunctionDeclaration {
 // PlanModeGeminiTools wraps PlanModeDeclarations in the single-tool envelope
 // the client API expects.
 func (r *Registry) PlanModeGeminiTools() []*genai.Tool {
+	return r.PlanModeGeminiToolsForSDK(false, false)
+}
+
+func (r *Registry) PlanModeGeminiToolsForSDK(reviewFiles, readShell bool) []*genai.Tool {
 	return []*genai.Tool{
 		{
-			FunctionDeclarations: r.PlanModeDeclarations(),
+			FunctionDeclarations: r.planModeDeclarations(reviewFiles, readShell),
 		},
 	}
 }

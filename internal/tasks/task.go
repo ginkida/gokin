@@ -57,6 +57,10 @@ var SafeEnvVars = []string{
 	"GIT_AUTHOR_EMAIL",
 	"GIT_COMMITTER_NAME",
 	"GIT_COMMITTER_EMAIL",
+	// Agent socket paths are connection metadata, never private key material.
+	// Git-over-SSH and background SSH need the same agent as foreground calls.
+	"SSH_AUTH_SOCK",
+	"SSH_AGENT_PID",
 }
 
 // buildSafeEnv creates a sanitized environment for command execution.
@@ -138,6 +142,7 @@ type safeBuffer struct {
 	diskBytes  int64
 	truncated  bool
 	diskCut    bool
+	sdkTail    []byte
 	// fileFailed records a mid-stream write failure: filePath then points at
 	// an INCOMPLETE file and the truncation notice must not advertise it as
 	// the full output. Distinct from file==nil, which also happens on the
@@ -160,6 +165,7 @@ func (b *safeBuffer) Write(p []byte) (int, error) {
 	b.writeDiskLocked(p)
 
 	b.totalBytes += int64(len(p))
+	b.appendSDKOutput(p)
 
 	if !b.truncated {
 		remaining := int(maxMemoryOutputBytes) - b.buf.Len()
@@ -404,6 +410,7 @@ type Task struct {
 	sandboxCleanup func()
 	cancelFunc     context.CancelFunc
 	processStarted bool
+	detached       bool
 	done           chan struct{} // closed when task reaches a terminal state
 	doneOnce       sync.Once
 	summaryOnce    sync.Once
@@ -583,8 +590,17 @@ func (t *Task) run() {
 
 // Cancel cancels the task.
 func (t *Task) Cancel() {
+	t.cancel(false)
+}
+
+// CancelIfForeground leaves an already detached command with its new owner.
+func (t *Task) CancelIfForeground() {
+	t.cancel(true)
+}
+
+func (t *Task) cancel(foregroundOnly bool) {
 	t.mu.Lock()
-	if t.Status != StatusRunning || t.cancelFunc == nil {
+	if t.Status != StatusRunning || t.cancelFunc == nil || (foregroundOnly && t.detached) {
 		t.mu.Unlock()
 		return
 	}

@@ -1,0 +1,465 @@
+{
+  "schema_version": 1,
+  "observed_at": "2026-11-20",
+  "reference": {
+    "package": "@anthropic-ai/claude-agent-sdk",
+    "version": "0.3.328",
+    "source": "sdk.d.ts: SDKControlRequestInner",
+    "registry": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/0.3.328"
+  },
+  "scope": "All 41 variants declared in SDKControlRequestInner in SDK 0.3.328. This covers declared controls. Implemented means the named wire operation exists locally. Full product and live parity remain open.",
+  "declared_variants": 41,
+  "controls": [
+    {
+      "subtype": "interrupt",
+      "declared_type": "SDKControlInterruptRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Interrupts the active local SDK turn and returns a receipt for UUIDs still waiting in the stdin queue. It can cancel the queued prompts, including entries without UUIDs. A later prompt can run in the same process. First-turn startup parity, absorbed messages and external-host acceptance remain open.",
+      "evidence": [
+        "cmd/gokin/headless_control.go"
+      ]
+    },
+    {
+      "subtype": "can_use_tool",
+      "declared_type": "SDKControlPermissionRequest",
+      "direction": "cli_to_host",
+      "status": "partial",
+      "notes": "CLI-to-host, one-shot native ask approval, deny, updatedInput and cancellation. Exact offered Bash and file rules can be saved. A later local approval can remove exact allow rules from session or trusted localSettings. The local SDK supports offered session addDirectories, session removeDirectories, and selection of the offered acceptEdits mode on eligible workspace Edit and Write prompts. Broader permission operations and complete permission-mode parity remain open.",
+      "evidence": [
+        "cmd/gokin/sdk_permissions.go",
+        "internal/app/sdk_directory_grants.go",
+        "cmd/gokin/testdata/reference_agent_sdk_directory_grants.mjs"
+      ]
+    },
+    {
+      "subtype": "initialize",
+      "declared_type": "SDKControlInitializeRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Native catalog, supported hooks and connection-owned SDK MCP registration/policies. Local startup accepts external stdio/HTTP/SSE via argv or launch stdin and acknowledges identical replay without reloading. Declared settings and disallowedTools can arrive in the initial stdin request, with separate acknowledgements after validation and startup. Managed settings delivery, other startup fields, full precedence, resume and accounting acceptance remain open.",
+      "evidence": [
+        "internal/app/sdk_control.go",
+        "cmd/gokin/sdk_initialize_launch.go",
+        "cmd/gokin/testdata/reference_agent_sdk_flag_settings.mjs"
+      ]
+    },
+    {
+      "subtype": "set_permission_mode",
+      "declared_type": "SDKControlSetPermissionModeRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Local streaming changes default, acceptEdits, dontAsk, plan and launch-authorized bypassPermissions. Retained session ceilings, hard denies and sandbox still apply. Mode changes cancel pending approvals and fence root/delegated dispatch. Local Unix SDK plan exposes literal read-only Bash inspection and routes Edit and Write to a local host callback when present. SDK auto classifier, broader plan review, and remote acceptance remain open.",
+      "evidence": [
+        "internal/app/sdk_permission_mode.go",
+        "internal/permission/sdk_mode.go",
+        "cmd/gokin/testdata/reference_agent_sdk_permission_mode.mjs"
+      ]
+    },
+    {
+      "subtype": "set_model",
+      "declared_type": "SDKControlSetModelRequest",
+      "direction": "host_to_cli",
+      "status": "implemented",
+      "notes": "Local SDK process selection on the configured provider, applied at the next turn boundary. Omitted, null, or default restores the launch selection. History, launch endpoint, permissions and saved configuration are preserved. Real provider model availability and Claude-specific aliases require separate acceptance.",
+      "evidence": [
+        "internal/app/sdk_model.go",
+        "cmd/gokin/testdata/reference_agent_sdk_model.mjs"
+      ]
+    },
+    {
+      "subtype": "set_max_thinking_tokens",
+      "declared_type": "SDKControlSetMaxThinkingTokensRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Runtime budget applies to the next turn and its continuations. Null restores the launch option and omission retains the budget. Numeric where supported; GLM 5.3 and DeepSeek map to effort and Ollama maps to a toggle. Omitted display is accepted. Provider-generated summarized and highlights display and live provider acceptance remain open.",
+      "evidence": [
+        "cmd/gokin/sdk_thinking.go",
+        "internal/app/sdk_thinking.go",
+        "cmd/gokin/testdata/reference_agent_sdk_model.mjs",
+        "internal/client/thinking_budget_test.go"
+      ]
+    },
+    {
+      "subtype": "rename_session",
+      "declared_type": "SDKControlRenameSessionRequest",
+      "direction": "host_to_cli",
+      "status": "implemented",
+      "notes": "Active local session rename accepts host and remote source values. An explicitly stale target returns an error. Gokin commits persistent changes under its session writer lease and keeps ephemeral titles in memory. The SDK's standalone transcript-editing functions remain separate.",
+      "evidence": [
+        "internal/app/sdk_session_title.go",
+        "internal/chat/session_manager.go",
+        "cmd/gokin/testdata/reference_agent_sdk_title.mjs"
+      ]
+    },
+    {
+      "subtype": "set_color",
+      "declared_type": "SDKControlSetColorRequest",
+      "direction": "host_to_cli",
+      "status": "unsupported",
+      "notes": "No SDK control bridge. Existing native/slash-command functionality does not establish support for this wire subtype."
+    },
+    {
+      "subtype": "mcp_status",
+      "declared_type": "SDKControlMcpStatusRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Detached sorted snapshot, real private SDK/plugin provenance, same-owner SDK visibility, connection/auth classifications, raw tools/hints and bounded MCP Apps metadata. App-only tools are reported to the host and excluded from model registration and dispatch. Native config scopes and broader reconnect lifecycle acceptance remain open.",
+      "evidence": [
+        "internal/mcp/sdk_status.go",
+        "internal/mcp/tool_ui_metadata.go",
+        "internal/mcp/tool_ui_metadata_test.go",
+        "cmd/gokin/testdata/reference_agent_sdk_mcp_resource.mjs"
+      ]
+    },
+    {
+      "subtype": "get_context_usage",
+      "declared_type": "SDKControlGetContextUsageRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Local SDK reports the effective model window, estimated current instructions, committed history, published built-in and visible MCP schemas, free space, compaction reserve and latest root response API usage. Summary and full both use estimates with no provider calls. Native full counting and per-file, per-agent, skill and message-part attribution remain open.",
+      "evidence": [
+        "internal/app/sdk_context_usage.go",
+        "internal/client/context_footprint.go",
+        "cmd/gokin/testdata/reference_agent_sdk_model.mjs",
+        "cmd/gokin/testdata/reference_agent_sdk_mcp.mjs"
+      ]
+    },
+    {
+      "subtype": "get_session_cost",
+      "declared_type": "SDKControlGetSessionCostRequest",
+      "direction": "host_to_cli",
+      "status": "unsupported",
+      "notes": "No SDK control bridge. Existing native/slash-command functionality does not establish support for this wire subtype."
+    },
+    {
+      "subtype": "list_models",
+      "declared_type": "SDKControlListModelsRequest",
+      "direction": "host_to_cli",
+      "status": "unsupported",
+      "notes": "No SDK control bridge. Existing native/slash-command functionality does not establish support for this wire subtype."
+    },
+    {
+      "subtype": "get_usage",
+      "declared_type": "SDKControlGetUsageRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Returns saved per-model counters, observed API duration and estimated tracked cost. Resume and fork restore the recorded totals. Plan limits, behavioral attribution, edit-line counts and full internal-call coverage remain open.",
+      "evidence": [
+        "internal/app/sdk_usage.go",
+        "internal/chat/session_sdk_usage.go",
+        "internal/app/headless_sdk_json.go",
+        "cmd/gokin/testdata/reference_agent_sdk_model.mjs",
+        "cmd/gokin/testdata/reference_agent_sdk_title.mjs"
+      ]
+    },
+    {
+      "subtype": "get_binary_version",
+      "declared_type": "SDKControlGetBinaryVersionRequest",
+      "direction": "host_to_cli",
+      "status": "implemented",
+      "notes": "Returns the native Gokin version. Does not claim to be an Anthropic Claude Code binary.",
+      "evidence": [
+        "internal/app/sdk_control.go"
+      ]
+    },
+    {
+      "subtype": "mcp_call",
+      "declared_type": "SDKControlMcpCallRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Plain local pipe invocation of a published tool on a CLI-dialed server, including app-only MCP tools. A uniquely named, configured server can connect on demand within 30 seconds without a model turn. Disabled, disallowed and ambiguous targets do not trigger a dial. Supports raw host results and optional session permission checks, host approval, input changes and pre/post hooks. Staged files, full deferred plugin discovery, remote replay and complete upstream presentation and permission parity remain open.",
+      "evidence": [
+        "internal/app/sdk_mcp_call.go",
+        "internal/mcp/sdk_call.go",
+        "cmd/gokin/testdata/reference_agent_sdk_mcp_resource.mjs",
+        "cmd/gokin/testdata/reference_agent_sdk_mcp_cold.mjs"
+      ]
+    },
+    {
+      "subtype": "file_suggestions",
+      "declared_type": "SDKControlFileSuggestionsRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Local SDK returns cwd and up to 15 relative file or directory suggestions. Empty input lists the workspace root. Non-empty input supports case-insensitive prefix and fuzzy matching using tracked and non-ignored untracked Git paths, with a filesystem walk outside Git and a 500 ms name-index cache. Native read policy, credential protections and symlink containment apply to each response. Exact upstream ordering, configured suggestion hooks and hosted workspace behavior remain open.",
+      "evidence": [
+        "internal/app/sdk_file_suggestions.go",
+        "internal/app/sdk_file_suggestions_test.go",
+        "internal/gitexec/inventory.go",
+        "cmd/gokin/testdata/reference_agent_sdk_file_suggestions.mjs"
+      ]
+    },
+    {
+      "subtype": "hook_callback",
+      "declared_type": "SDKHookCallbackRequest",
+      "direction": "cli_to_host",
+      "status": "partial",
+      "notes": "CLI-to-host, six supported SDK event registrations. Other events, async/lifecycle/output controls and nested-agent external acceptance remain open.",
+      "evidence": [
+        "internal/hooks/sdk.go"
+      ]
+    },
+    {
+      "subtype": "mcp_message",
+      "declared_type": "SDKControlMcpMessageRequest",
+      "direction": "bidirectional",
+      "status": "partial",
+      "notes": "Bidirectional connection-owned embedded MCP transport with correlated replies and legacy handshake. Modern-only peers/subscriptions, complete reverse attribution and elicitation remain open.",
+      "evidence": [
+        "internal/mcp/sdk_transport.go"
+      ]
+    },
+    {
+      "subtype": "rewind_files",
+      "declared_type": "SDKControlRewindFilesRequest",
+      "direction": "host_to_cli",
+      "status": "unsupported",
+      "notes": "No SDK control bridge. Existing native/slash-command functionality does not establish support for this wire subtype."
+    },
+    {
+      "subtype": "cancel_async_message",
+      "declared_type": "SDKControlCancelAsyncMessageRequest",
+      "direction": "host_to_cli",
+      "status": "unsupported",
+      "notes": "No SDK control bridge. Existing native/slash-command functionality does not establish support for this wire subtype."
+    },
+    {
+      "subtype": "read_file",
+      "declared_type": "SDKControlReadFileRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Local SDK readFile returns bounded UTF-8 or base64 data from regular files in working directories. It checks Read policy and credential rules on both the requested and resolved path without asking for approval. Session-private tool artifacts and remote filesystem transport remain open.",
+      "evidence": [
+        "internal/app/sdk_read_file.go",
+        "internal/app/sdk_read_file_test.go",
+        "cmd/gokin/testdata/reference_agent_sdk_read_file.mjs"
+      ]
+    },
+    {
+      "subtype": "seed_read_state",
+      "declared_type": "SDKControlSeedReadStateRequest",
+      "direction": "host_to_cli",
+      "status": "unsupported",
+      "notes": "No SDK control bridge. Existing native/slash-command functionality does not establish support for this wire subtype."
+    },
+    {
+      "subtype": "mcp_set_servers",
+      "declared_type": "SDKControlMcpSetServersRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Manages embedded SDK and external stdio/HTTP/SSE servers registered by the connection. Reuses unchanged external clients and revokes old authority on replacement or removal. Preserves omitted launch-only external entries. Overrides configured and plugin names for external sets, preserving tool restrictions and plugin reload precedence. Refuses built-in and foreign names. Full external policy and cloud parity remain open.",
+      "evidence": [
+        "internal/mcp/sdk_servers.go",
+        "internal/mcp/sdk_servers_set_test.go",
+        "internal/app/sdk_mcp.go",
+        "cmd/gokin/testdata/reference_agent_sdk_mcp_set.mjs",
+        "internal/mcp/sdk_external.go"
+      ]
+    },
+    {
+      "subtype": "register_repo_root",
+      "declared_type": "SDKControlRegisterRepoRootRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Native subdirectory registration bounded by launch-time cwd/add-dir authority and current session ownership. External SDK and wider lifecycle acceptance remain open.",
+      "evidence": [
+        "internal/app/sdk_control.go"
+      ]
+    },
+    {
+      "subtype": "reload_plugins",
+      "declared_type": "SDKControlReloadPluginsRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Local reload refreshes already configured plugins and returns commands, agents, plugin metadata, MCP status and diagnostics count. An optional read-only preview holds changes to the plugin MCP list or LSP availability when the session has history. Foreground and queued turns can refuse with reload_plugins_busy. In-process agents and native remote tasks also participate in the busy check. Adding sideload roots, complete busy capability and remote hosting remain open.",
+      "evidence": [
+        "internal/app/sdk_plugin_reload.go",
+        "internal/app/plugin_reload_cache.go",
+        "cmd/gokin/testdata/reference_agent_sdk_plugin_reload.mjs",
+        "internal/app/plugin_command_refresh_test.go"
+      ]
+    },
+    {
+      "subtype": "reload_skills",
+      "declared_type": "SDKControlReloadSkillsRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Reloads the native user skill catalog and reports metadata. Full SDK/external lifecycle acceptance remains open.",
+      "evidence": [
+        "internal/app/sdk_control.go"
+      ]
+    },
+    {
+      "subtype": "reload_output_styles",
+      "declared_type": "SDKControlReloadOutputStylesRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Reloads the built-in, user, trusted project, local managed and selected plugin catalogs. New, edited and removed files affect the next turn. The nearest project definition wins within the Git tree. Plugin styles are namespaced and may be forced by an enabled plugin. Gokin retains its project-trust and regular-file boundaries. In-flight tool continuations and remote clients remain unverified.",
+      "evidence": [
+        "internal/claudesources/output_styles.go",
+        "internal/app/output_styles.go",
+        "internal/app/output_styles_test.go",
+        "cmd/gokin/testdata/reference_agent_sdk_flag_settings.mjs"
+      ]
+    },
+    {
+      "subtype": "mcp_reconnect",
+      "declared_type": "SDKControlMcpReconnectRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Local process supports embedded, external, ordinary configured and plugin MCP servers. Embedded connections manage only their own entries. Disable withdraws tools and state survives plugin reload. Reconnect and enable use the active configuration and retire the previous client. Cloud/remote acceptance remains open.",
+      "evidence": [
+        "internal/app/sdk_mcp.go",
+        "internal/mcp/sdk_servers.go",
+        "cmd/gokin/testdata/reference_agent_sdk_mcp_set.mjs",
+        "internal/mcp/plugin_servers_test.go"
+      ]
+    },
+    {
+      "subtype": "mcp_toggle",
+      "declared_type": "SDKControlMcpToggleRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Local process supports embedded, external, ordinary configured and plugin MCP servers. Embedded connections manage only their own entries. Disable withdraws tools and state survives plugin reload. Reconnect and enable use the active configuration and retire the previous client. Cloud/remote acceptance remains open.",
+      "evidence": [
+        "internal/app/sdk_mcp.go",
+        "internal/mcp/sdk_servers.go",
+        "cmd/gokin/testdata/reference_agent_sdk_mcp_set.mjs",
+        "internal/mcp/plugin_servers_test.go"
+      ]
+    },
+    {
+      "subtype": "set_has_subscribers",
+      "declared_type": "SDKControlSetHasSubscribersRequest",
+      "direction": "host_to_cli",
+      "status": "unsupported",
+      "notes": "No SDK control bridge. Existing native/slash-command functionality does not establish support for this wire subtype."
+    },
+    {
+      "subtype": "stop_task",
+      "declared_type": "SDKControlStopTaskRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Stops a background subagent or Bash process owned by the current SDK connection. The SDK sees terminal lifecycle frames. A subagent can resume with the same task ID. Task types beyond local_agent and local_bash remain open.",
+      "evidence": [
+        "internal/app/sdk_background_tasks.go",
+        "cmd/gokin/testdata/reference_agent_sdk_stop_task.mjs",
+        "cmd/gokin/testdata/reference_agent_sdk_background_bash.mjs"
+      ]
+    },
+    {
+      "subtype": "background_tasks",
+      "declared_type": "SDKControlBackgroundTasksRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Moves a foreground subagent or eligible Bash process by tool-use ID, or moves all eligible tasks in the connection. The original run continues and reports after the main turn proceeds. The control respects CLAUDE_CODE_DISABLE_BACKGROUND_TASKS. Scoped plan Bash and isolated apply-back commands stay foreground. External-host acceptance remains open.",
+      "evidence": [
+        "internal/app/sdk_background_tasks.go",
+        "internal/agent/foreground_task_test.go",
+        "cmd/gokin/testdata/reference_agent_sdk_background_running.mjs",
+        "cmd/gokin/testdata/reference_agent_sdk_background_bash.mjs"
+      ]
+    },
+    {
+      "subtype": "get_task_output",
+      "declared_type": "SDKControlGetTaskOutputRequest",
+      "direction": "host_to_cli",
+      "status": "unsupported",
+      "notes": "No SDK control bridge. Existing native/slash-command functionality does not establish support for this wire subtype."
+    },
+    {
+      "subtype": "apply_flag_settings",
+      "declared_type": "SDKControlApplyFlagSettingsRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Streaming hosts can update model, GLM 5.3 effort and allow/ask/deny rules for the next turn, and hooks for subsequent hook events. Omitted fields retain their values. Null clears the live permissions or hooks layer, or restores the model or effort default. Launch rules, launch hooks, explicit CLI denies and managed hook policy remain in force. Mid-turn model changes and live main-agent updates remain open.",
+      "evidence": [
+        "internal/app/sdk_model.go",
+        "internal/claudesources/flag_settings.go",
+        "internal/permission/sdk_tool_rules_test.go",
+        "internal/hooks/claude_flag_hooks_test.go",
+        "cmd/gokin/testdata/reference_agent_sdk_flag_settings.mjs",
+        "cmd/gokin/testdata/reference_agent_sdk_flag_permissions.mjs",
+        "cmd/gokin/testdata/reference_agent_sdk_flag_hooks.mjs"
+      ]
+    },
+    {
+      "subtype": "get_settings",
+      "declared_type": "SDKControlGetSettingsRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Read-only redacted settings projection with effective settings, per-source fields, selected model and effort, and committed Gokin run permissions. Live overlays, failed updates and null resets are covered. Raw settings fields and served settings remain open.",
+      "evidence": [
+        "internal/app/sdk_settings_report.go",
+        "internal/hooks/sdk_settings_report_test.go",
+        "cmd/gokin/testdata/reference_agent_sdk_flag_settings.mjs"
+      ]
+    },
+    {
+      "subtype": "get_hooks_listing",
+      "declared_type": "SDKControlGetHooksListingRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Read-only local hook listing with provenance, supported events, policy and bare mode. The SDK sees live settings updates and reset without a model turn. Managed-only policy hides definitions, unreadable policy is flagged, and HTTP URL and headers stay private. Editable settings rows, full upstream catalog and policy metadata remain open.",
+      "evidence": [
+        "internal/hooks/sdk_listing.go",
+        "internal/hooks/sdk_listing_test.go",
+        "cmd/gokin/testdata/reference_agent_sdk_hooks_listing.mjs"
+      ]
+    },
+    {
+      "subtype": "update_settings",
+      "declared_type": "SDKControlUpdateSettingsRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Local hosts can persist outputStyle in local settings and per-model effortLevel in user settings. Built-in styles and loaded custom styles take effect on the next turn. A later GLM 5.3 launch reads saved effort. Source exclusions, unsupported fields, deletion and remote transport are rejected. Max leaves the file intact. Bare mode preserves its filesystem isolation. Reasoning effort on additional providers remains open.",
+      "evidence": [
+        "internal/app/sdk_settings_update.go",
+        "internal/plugins/sdk_preference.go",
+        "internal/plugins/worktree_local_settings_test.go",
+        "cmd/gokin/testdata/reference_agent_sdk_flag_settings.mjs"
+      ]
+    },
+    {
+      "subtype": "elicitation",
+      "declared_type": "SDKControlElicitationRequest",
+      "direction": "cli_to_host",
+      "status": "unsupported",
+      "notes": "No SDK control bridge. Existing native/slash-command functionality does not establish support for this wire subtype."
+    },
+    {
+      "subtype": "request_user_dialog",
+      "declared_type": "SDKControlRequestUserDialogRequest",
+      "direction": "cli_to_host",
+      "status": "unsupported",
+      "notes": "No SDK control bridge. Existing native/slash-command functionality does not establish support for this wire subtype."
+    },
+    {
+      "subtype": "list_permission_rules",
+      "declared_type": "SDKControlListPermissionRulesRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Lists committed flag and CLI rules, supported user, trusted project, local and managed rules, local and session permissions added by SDK approvals, tool narrowing, MCP policies and workspace grants. Local managed-only policy marks ordinary file rules inactive. Embedded responses withhold workspace paths and scoped rule details. Full rule syntax and hosted acceptance remain open.",
+      "evidence": [
+        "internal/app/sdk_permission_listing.go",
+        "internal/app/sdk_permission_listing_test.go",
+        "internal/hooks/claude_permission_settings_test.go",
+        "internal/mcp/sdk_policy.go",
+        "cmd/gokin/testdata/reference_agent_sdk_flag_permissions.mjs",
+        "cmd/gokin/testdata/reference_agent_sdk_mcp.mjs"
+      ]
+    },
+    {
+      "subtype": "mcp_read_resource",
+      "declared_type": "SDKControlMcpReadResourceRequest",
+      "direction": "host_to_cli",
+      "status": "partial",
+      "notes": "Advertised on the local SDK process transport. Reads a ui:// resource by exact connected CLI-dialed server name without model use or interactive prompts. Preserves text, blobs and public resource metadata and rejects stale responses after server revocation. The companion mcp_status supplies the resource URI and tool visibility. Gokin keeps existing transport size limits, which can reject resources accepted by Claude Code. Browser rendering, cached reconnect and remote/cloud transports remain open.",
+      "evidence": [
+        "internal/mcp/sdk_resource.go",
+        "internal/mcp/sdk_resource_test.go",
+        "cmd/gokin/testdata/reference_agent_sdk_mcp_resource.mjs"
+      ]
+    }
+  ]
+}

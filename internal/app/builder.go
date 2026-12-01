@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"maps"
 	"os"
@@ -15,12 +16,14 @@ import (
 	"gokin/internal/audit"
 	"gokin/internal/cache"
 	"gokin/internal/chat"
+	"gokin/internal/claudesources"
 	"gokin/internal/client"
 	"gokin/internal/codeintel"
 	"gokin/internal/commands"
 	"gokin/internal/config"
 	appcontext "gokin/internal/context"
 	"gokin/internal/git"
+	"gokin/internal/gitexec"
 	"gokin/internal/harness"
 	"gokin/internal/hooks"
 	"gokin/internal/lifecycle"
@@ -50,12 +53,13 @@ import (
 // Builder provides a fluent interface for constructing App instances.
 // This breaks up the massive New() function and makes dependency injection clearer.
 type Builder struct {
-	cfg         *config.Config
-	workDir     string
-	ctx         context.Context
-	cancel      context.CancelFunc
-	options     BuildOptions
-	bashSandbox *security.SandboxPolicy
+	cfg                   *config.Config
+	workDir               string
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	options               BuildOptions
+	bashSandbox           *security.SandboxPolicy
+	restoreActiveWorktree func(context.Context) (string, error)
 
 	// Git snapshots belong to this builder's startup batch, never the App.
 	gitProbes *git.StartupProbes
@@ -186,6 +190,19 @@ type BuildOptions struct {
 	// MCP, skills, hooks, settings and project instructions.
 	NoPlugins  bool
 	PluginDirs []string
+	// AdditionalAgentDirs lists explicitly supplied startup --add-dir locations.
+	AdditionalAgentDirs       []string
+	ClaudeSessionAgents       agent.ClaudeSessionAgents
+	ClaudeSettingSources      claudesources.Selection
+	ClaudeFlagHooks           *hooks.ClaudeFlagHooks
+	ClaudeWorktreeBaseRef     claudesources.WorktreeBaseRef
+	ClaudeWorktreeSettingsDir string
+	WorktreeRuntimeKey        string
+	CreateSessionWorktree     func(context.Context, string, string) (string, gitexec.CreatedWorktree, error)
+	IdentifyActiveWorktree    func(context.Context, gitexec.RegisteredWorktree) (*chat.ActiveWorktree, error)
+	ValidateActiveWorktree    func(context.Context, string, *chat.ActiveWorktree) (gitexec.RegisteredWorktree, bool, error)
+	BindActiveWorktreeOwner   func(context.Context, string, gitexec.RegisteredWorktree, *chat.ActiveWorktree, gitexec.CreatedWorktree) (gitexec.CreatedWorktree, error)
+	ResumeActiveWorktree      bool
 	// StartupToolCapabilityAllowed/Denied are an early, deny-only view used to
 	// avoid initializing optional runtimes the invocation cannot call. Full
 	// validation and executor authority remain ConfigureToolCapability's job
@@ -264,6 +281,16 @@ func (b *Builder) Build() (*App, error) {
 	if err := b.initManagers(); err != nil {
 		b.addError(err)
 	}
+	if !b.options.Bare && b.hooksManager != nil && b.permManager != nil {
+		policy, err := b.hooksManager.ClaudeFileToolPolicy()
+		if err != nil {
+			b.addError(err)
+			return nil, b.finalizeError()
+		}
+		if len(policy.Rules) != 0 || policy.ManagedOnly || len(policy.Errors) != 0 {
+			b.permManager.InstallFileToolPolicy(policy)
+		}
+	}
 	b.options.Lifecycle.Phase("integrations_init")
 	if err := b.initIntegrations(); err != nil {
 		b.addError(err)
@@ -280,6 +307,7 @@ func (b *Builder) Build() (*App, error) {
 
 	b.options.Lifecycle.Phase("assemble_app")
 	application := b.assembleApp()
+	application.initializeOutputStyles(b.ctx)
 	application.startPluginStartupRefresh(b.pluginStartupRefresh)
 	return application, nil
 }
@@ -453,7 +481,10 @@ func (b *Builder) initTools() error {
 	if b.options.Bare {
 		b.registry = tools.BareRegistry(b.workDir)
 	} else {
-		b.registry = tools.DefaultRegistry(b.workDir)
+		b.registry = tools.DefaultRegistryWithClaudeSources(b.workDir, b.options.ClaudeSettingSources, b.options.AdditionalAgentDirs...)
+	}
+	if err := b.registerSessionWorktreeTools(); err != nil {
+		return err
 	}
 	b.bashSandbox = security.NewSandboxPolicy(b.workDir, bashSandboxConfig(b.cfg))
 	tools.SetSandboxPolicyOnRegistry(b.registry, b.bashSandbox)
@@ -478,7 +509,9 @@ func (b *Builder) initTools() error {
 	b.mainClient.SetTools(mainTools)
 
 	b.executor = tools.NewExecutor(b.registry, b.mainClient, b.cfg.Tools.Timeout)
-	b.executor.SetSandboxPolicy(b.bashSandbox)
+	if err := b.executor.BindWorkspace(tools.ExecutorWorkspace{Registry: b.registry, WorkDir: b.workDir, SandboxPolicy: b.bashSandbox}); err != nil {
+		return err
+	}
 	b.executor.SetCostCalculator(func(provider, model string, input, output, cacheRead int) (float64, bool) {
 		if strings.EqualFold(strings.TrimSpace(provider), "ollama") {
 			return 0, true
@@ -492,7 +525,6 @@ func (b *Builder) initTools() error {
 	// Give the executor the model's context window so it can pre-emptively prune
 	// old tool outputs mid-loop instead of overflowing and failing the turn.
 	b.executor.SetMaxInputTokens(effectiveMaxInputTokens(b.cfg))
-	b.executor.SetWorkDir(b.workDir)
 	b.executor.SetModelRoundTimeout(b.cfg.Tools.ModelRoundTimeout)
 	b.executor.SetDeltaCheckConfig(
 		b.cfg.Tools.DeltaCheck.Enabled && !b.options.Bare,
@@ -836,6 +868,11 @@ func (b *Builder) initSession() error {
 	// keep the pointer stable across resume (RestoreFromState mutates the ledger
 	// contents rather than replacing the object).
 	if b.registry != nil {
+		if registered, ok := b.registry.Get("ssh"); ok {
+			if sshTool, ok := registered.(*tools.SSHTool); ok {
+				sshTool.SetWorkspaceSource(b.session.SSHWorkspace)
+			}
+		}
 		if registered, ok := b.registry.Get("skill"); ok {
 			if skillTool, ok := registered.(*tools.SkillTool); ok {
 				skillTool.SetInvocationLedger(b.session.InvocationLedger())
@@ -858,7 +895,7 @@ func (b *Builder) initSession() error {
 	if b.options.Bare {
 		b.promptBuilder.SetPlanAutoDetect(false)
 	} else {
-		b.projectMemory = appcontext.NewProjectMemory(b.workDir)
+		b.projectMemory = appcontext.NewProjectMemoryWithClaudeSources(b.workDir, b.options.ClaudeSettingSources)
 		if err := b.projectMemory.Load(); err != nil {
 			logging.Debug("project memory not loaded", "error", err)
 		}
@@ -1001,6 +1038,7 @@ func (b *Builder) initBareManagers() error {
 	}
 
 	b.hooksManager = hooks.NewManager(false, b.workDir)
+	b.hooksManager.ConfigureClaudeFlagHooks(b.options.ClaudeFlagHooks)
 	b.executor.SetHooks(b.hooksManager)
 	b.taskManager = tasks.NewManager(b.workDir)
 	b.undoManager = undo.NewManager()
@@ -1042,6 +1080,9 @@ func (b *Builder) initBareManagers() error {
 // initManagers creates various manager components.
 func (b *Builder) initManagers() error {
 	if b.options.Bare {
+		if !b.options.ClaudeSessionAgents.Empty() {
+			return fmt.Errorf("--agents is unavailable in minimal bare mode")
+		}
 		if len(b.options.PluginDirs) > 0 {
 			return fmt.Errorf("--plugin-dir is unavailable in minimal bare mode")
 		}
@@ -1182,6 +1223,8 @@ func (b *Builder) initManagers() error {
 		return fmt.Errorf("resolve Claude settings directory: %w", settingsDirErr)
 	}
 	b.hooksManager.ConfigureClaudeManagedSettings(hooks.ClaudeManagedSettingsDir())
+	b.hooksManager.ConfigureClaudeSettingSources(b.options.ClaudeSettingSources)
+	b.hooksManager.ConfigureClaudeFlagHooks(b.options.ClaudeFlagHooks)
 	if b.options.NoPlugins {
 		if len(b.options.PluginDirs) > 0 {
 			return fmt.Errorf("--plugin-dir cannot be combined with --no-plugins")
@@ -1265,6 +1308,17 @@ func (b *Builder) initManagers() error {
 	b.agentRunner.SetDeferredSchemas(b.cfg.Tools.DeferredSchemas)
 	b.agentRunner.SetModelRoundTimeout(b.cfg.Tools.ModelRoundTimeout)
 	b.agentRunner.SetWorkspaceIsolationEnabled(b.cfg.Plan.WorkspaceIsolation)
+	if b.cfg.Plan.WorkspaceIsolation {
+		settingsDir := b.options.ClaudeWorktreeSettingsDir
+		if settingsDir == "" {
+			settingsDir = b.workDir
+		}
+		base, err := hooks.ReadClaudeWorktreeBaseRef(settingsDir, userSettingsDir, hooks.ClaudeManagedSettingsDir(), b.options.ClaudeSettingSources, b.options.ClaudeWorktreeBaseRef)
+		if err != nil {
+			return fmt.Errorf("resolve subagent worktree base: %w", err)
+		}
+		b.agentRunner.SetWorkspaceBaseRef(base)
+	}
 	b.agentRunner.SetDoneGateConfig(b.cfg.DoneGate)
 	if b.readTracker != nil {
 		tracker := b.readTracker
@@ -1383,6 +1437,20 @@ func (b *Builder) initManagers() error {
 		logging.Info("file agent types loaded", "count", len(fileAgentTypes))
 	}
 	if !b.cfg.Bare && !b.options.Bare {
+		workspace, userDir, additional := b.workDir, userSettingsDir, b.options.AdditionalAgentDirs
+		if !b.options.ClaudeSettingSources.Includes(claudesources.Project) {
+			workspace, additional = "", nil
+		}
+		if !b.options.ClaudeSettingSources.Includes(claudesources.User) {
+			userDir = ""
+		}
+		b.agentTypeRegistry.ConfigureClaudeAgentFiles(workspace, userDir, hooks.ClaudeManagedSettingsDir(), additional)
+		if !b.options.ClaudeSessionAgents.Empty() {
+			if err := agent.CheckClaudeAgentSideloads(hooks.ClaudeManagedSettingsDir()); err != nil {
+				return err
+			}
+			b.agentTypeRegistry.SetClaudeSessionAgents(b.options.ClaudeSessionAgents, false)
+		}
 		b.agentTypeRegistry.ConfigureClaudePlugins(b.hooksManager)
 		for _, warning := range b.agentTypeRegistry.PluginWarnings() {
 			logging.Warn("plugin agent type", "warning", warning)
@@ -1609,6 +1677,12 @@ func (b *Builder) initIntegrations() error {
 			}
 			et.SetRequireReadBeforeEdit(b.cfg.Tools.RequireReadBeforeEdit)
 		}
+	}
+
+	if tool, ok := b.registry.Get("notebook_edit"); ok {
+		editor := tool.(*tools.NotebookEditTool)
+		editor.SetReadTracker(b.readTracker)
+		editor.SetUndoManager(b.undoManager)
 	}
 
 	// Wire the same read-before guard onto the write tool (full-overwrite case),
@@ -2031,8 +2105,9 @@ func (b *Builder) initMCP() error {
 
 	mcpConfigs := make([]*mcp.ServerConfig, 0, len(servers))
 	permLevels := make(map[string]string, len(servers))
-	for _, s := range servers {
+	for index, s := range servers {
 		mcpConfigs = append(mcpConfigs, &mcp.ServerConfig{
+			BuiltIn:         glmAdded && index == len(servers)-1,
 			Name:            s.Name,
 			Transport:       s.Transport,
 			Command:         s.Command,
@@ -2040,6 +2115,7 @@ func (b *Builder) initMCP() error {
 			Env:             s.Env,
 			URL:             s.URL,
 			Headers:         s.Headers,
+			OAuth:           s.OAuth,
 			AutoConnect:     s.AutoConnect,
 			Timeout:         s.Timeout,
 			MaxRetries:      s.MaxRetries,
@@ -2066,6 +2142,23 @@ func (b *Builder) initMCP() error {
 	// notification arriving during initial connect handshakes is captured
 	// (queued if App not yet ready, delivered otherwise).
 	b.mcpManager.SetToolsChangedCallback(b.dispatchMCPToolsChanged)
+	b.mcpManager.SetElicitationHandler(func(ctx context.Context, server string, request *mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
+		b.mcpDispatchMu.Lock()
+		app := b.mcpDispatchApp
+		b.mcpDispatchMu.Unlock()
+		if app == nil {
+			return &mcp.ElicitationResult{Action: "cancel"}, nil
+		}
+		return app.handleMCPElicitation(ctx, server, request)
+	})
+	b.mcpManager.SetElicitationCompletedCallback(func(server string) {
+		b.mcpDispatchMu.Lock()
+		app := b.mcpDispatchApp
+		b.mcpDispatchMu.Unlock()
+		if app != nil && app.hasProgram() {
+			app.safeSendToProgram(ui.StreamTextMsg(fmt.Sprintf("MCP server %q reports that the browser interaction is complete. You can retry the original operation.\n", server)))
+		}
+	})
 	if len(pluginConfigs) > 0 {
 		b.mcpManager.StartPluginPolicyWatch(b.ctx, b.hooksManager, b.workDir, b.cfg.MCP.Enabled)
 	}
@@ -2433,6 +2526,7 @@ func (b *Builder) wireDependencies() error {
 	// server can't flood the status area with cascading toasts.
 	if b.mcpManager != nil {
 		healthToasts := newHealthToastLimiter()
+		app.configureMCPTasks(b.mcpManager)
 		b.mcpManager.SetHealthChangeCallback(func(name string, healthy bool) {
 			if !healthToasts.ShouldEmit(name, time.Now()) {
 				return
@@ -2470,6 +2564,9 @@ func (b *Builder) wireDependencies() error {
 	// in buildExecutionHandler so headless and interactive modes can't
 	// drift — see agent_events.go.
 	app.setPresenter(&tuiPresenter{app: app})
+	if b.projectMemory != nil {
+		b.executor.SetPathRuleLookup(b.projectMemory.InstructionsForFile)
+	}
 	b.executor.SetHandler(app.buildExecutionHandler(b.projectMemory))
 
 	// Wire pin_context: updater must be set BEFORE LoadPersistedPin —
@@ -2948,6 +3045,7 @@ func (b *Builder) assembleApp() *App {
 		registry:                      b.registry,
 		executor:                      b.executor,
 		bashSandbox:                   b.bashSandbox,
+		restoreActiveWorktree:         b.restoreActiveWorktree,
 		session:                       b.session,
 		tui:                           b.tuiModel,
 		ctx:                           b.ctx,
@@ -3037,7 +3135,12 @@ func (b *Builder) assembleApp() *App {
 	}
 
 	if !b.cfg.Bare {
-		j, err := newExecutionJournalForWorkDir(b.workDir)
+		journalDir := ""
+		if key := b.options.WorktreeRuntimeKey; key != "" && b.configDirErr == nil {
+			identity := sha256.Sum256([]byte(key))
+			journalDir = filepath.Join(b.configDir, "worktree-runtime", fmt.Sprintf("%x", identity))
+		}
+		j, err := newExecutionJournalForWorkDir(b.workDir, journalDir)
 		if err == nil {
 			b.cachedApp.journal = j
 		} else {
@@ -3078,6 +3181,7 @@ func (b *Builder) assembleApp() *App {
 
 	if b.contextManager != nil {
 		b.contextManager.SetCompactionCommitter(b.cachedApp.commitRewindCompaction)
+		b.contextManager.SetCompactionHooks(appcontext.CompactionHooks{Before: b.cachedApp.prepareCompactionHooks, After: b.cachedApp.completeCompactionHooks})
 	}
 	if b.session != nil && b.sessionManager.PersistenceEnabled() {
 		b.session.SetHistoryWindowHandler(b.cachedApp.flushHistoryWindowArchives)

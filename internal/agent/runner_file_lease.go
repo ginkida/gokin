@@ -32,7 +32,10 @@ func (s *AgentStore) acquireAgentRunFileLease(agentID string) (*agentRunFileLeas
 	}
 
 	digest := sha256.Sum256([]byte(agentID))
-	path := filepath.Join(lockDir, hex.EncodeToString(digest[:])+".lock")
+	return acquireAgentFileLease(filepath.Join(lockDir, hex.EncodeToString(digest[:])+".lock"))
+}
+
+func acquireAgentFileLease(path string) (*agentRunFileLease, error) {
 	file, err := securefs.OpenPrivateReadWrite(path)
 	if err != nil {
 		return nil, fmt.Errorf("open agent run lock: %w", err)

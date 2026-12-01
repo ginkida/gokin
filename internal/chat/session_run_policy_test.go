@@ -10,7 +10,7 @@ import (
 func TestSessionRunPolicyRoundTrip(t *testing.T) {
 	for _, ceiling := range [][]string{nil, {}, {"read", "grep"}} {
 		s := NewSession()
-		want := &SessionRunPolicy{ToolCeiling: ceiling, DeniedRules: []string{"bash(git push*)"}, PermissionMode: "default"}
+		want := &SessionRunPolicy{ToolCeiling: ceiling, SubagentCeiling: ceiling, DeniedRules: []string{"bash(git push*)"}, PermissionMode: "default"}
 		s.SetRunPolicy(want)
 		encoded, err := json.Marshal(s.GetState())
 		if err != nil {
@@ -44,9 +44,10 @@ func TestSessionRunPolicyRoundTrip(t *testing.T) {
 
 func TestSessionRunPolicyOwnershipClearAndFork(t *testing.T) {
 	s := NewSession()
-	input := &SessionRunPolicy{ToolCeiling: []string{"read"}, DeniedRules: []string{"write"}, PermissionMode: "plan"}
+	input := &SessionRunPolicy{ToolCeiling: []string{"read"}, SubagentCeiling: []string{"reviewer"}, DeniedRules: []string{"write"}, PermissionMode: "plan"}
 	s.SetRunPolicy(input)
 	input.ToolCeiling[0] = "bash"
+	input.SubagentCeiling[0] = "general"
 	snapshot := s.RunPolicy()
 	snapshot.DeniedRules[0] = "read"
 	s.Clear()
@@ -60,10 +61,12 @@ func TestSessionRunPolicyOwnershipClearAndFork(t *testing.T) {
 			}
 		}
 		if state.RunPolicy == nil || !reflect.DeepEqual(state.RunPolicy.ToolCeiling, []string{"read"}) ||
+			!reflect.DeepEqual(state.RunPolicy.SubagentCeiling, []string{"reviewer"}) ||
 			!reflect.DeepEqual(state.RunPolicy.DeniedRules, []string{"write"}) {
 			t.Fatalf("snapshot/fork lost or aliased policy: %+v", state.RunPolicy)
 		}
 		state.RunPolicy.ToolCeiling[0] = "edit"
+		state.RunPolicy.SubagentCeiling[0] = "plan"
 	}
 	branch := s.Fork("branch")
 	if !reflect.DeepEqual(branch.RunPolicy(), s.RunPolicy()) {

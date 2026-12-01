@@ -34,6 +34,16 @@ func (a *App) reloadClaudePlugins(ctx context.Context, force, automatic bool) (s
 }
 
 func (a *App) reloadClaudePluginsLocked(ctx context.Context, force, automatic bool) (string, error) {
+	return a.applyPluginReloadLocked(ctx, force, automatic, nil)
+}
+
+type pluginReloadReport struct {
+	hold   bool
+	impact *pluginReloadCacheImpact
+	issues int
+}
+
+func (a *App) applyPluginReloadLocked(ctx context.Context, force, automatic bool, report *pluginReloadReport) (string, error) {
 	a.mu.Lock()
 	busy, stopped := a.processing, a.shuttingDown
 	a.mu.Unlock()
@@ -66,10 +76,25 @@ func (a *App) reloadClaudePluginsLocked(ctx context.Context, force, automatic bo
 	if authority == nil {
 		return "", fmt.Errorf("plugin authority is unavailable")
 	}
+	if report != nil && report.hold {
+		impact, err := a.pluginReloadCacheChanges(authority, manager, workDir, allowDefault)
+		if err != nil {
+			return "", err
+		}
+		report.impact = impact
+		if impact != nil {
+			return "", errPluginReloadCache
+		}
+	}
 	var issues []string
 	userDir, managedDir := authority.ClaudeSettingsDirectories()
-	if userDir != "" {
-		installer, err := plugins.NewManager(plugins.Options{UserDir: userDir, ManagedDir: managedDir, WorkDir: workDir, Trusted: authority.ClaudeWorkspaceTrusted()})
+	// A checked SDK reload adopts existing files only. Maintenance can fetch
+	// or restore tools that the read-only cache preview could not inspect.
+	if userDir != "" && (report == nil || !report.hold) {
+		installer, err := plugins.NewManager(plugins.Options{
+			UserDir: userDir, ManagedDir: managedDir, WorkDir: workDir,
+			Trusted: authority.ClaudeWorkspaceTrusted(), SettingSources: authority.ClaudeSettingSources(),
+		})
 		if err != nil {
 			return "", err
 		}
@@ -109,7 +134,7 @@ func (a *App) reloadClaudePluginsLocked(ctx context.Context, force, automatic bo
 		if err != nil {
 			return "", err
 		}
-		if len(changes) > 0 {
+		if changes != nil {
 			return pluginReloadCacheMessage(changes), errPluginReloadCache
 		}
 	}
@@ -134,8 +159,13 @@ func (a *App) reloadClaudePluginsLocked(ctx context.Context, force, automatic bo
 				seen[issue] = true
 			}
 		}
+		if report != nil {
+			report.issues = len(seen)
+		}
 		return message
 	}
+	// A removed plugin can no longer supply a selected output style.
+	_, _ = a.reloadOutputStyles(ctx)
 	if a.agentTypeRegistry != nil {
 		_ = a.agentTypeRegistry.SnapshotAgentTypes()
 	}
@@ -158,6 +188,7 @@ func (a *App) reloadClaudePluginsLocked(ctx context.Context, force, automatic bo
 			return formatResult(0), nil
 		}
 		manager = mcp.NewManager(nil)
+		a.configureMCPTasks(manager)
 		manager.SetToolsChangedCallback(a.SyncMCPToolsForServer)
 		a.wireMCPManagerHealth(manager, lifetimeCtx, healthInterval)
 		a.mu.Lock()

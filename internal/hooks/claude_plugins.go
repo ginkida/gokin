@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"gokin/internal/claudesources"
 	"gokin/internal/plugindeps"
 	"gokin/internal/pluginpolicy"
 	"gokin/internal/pluginsecrets"
@@ -346,6 +347,10 @@ func (m *Manager) refreshPluginSources(sources []claudeSettingsSource, enabled, 
 	}
 	m.keepPinnedPluginFlags(ordinary, false)
 	m.keepPinnedPluginFlags(managed, true)
+	for _, id := range []string{currentInstructionPlugin, legacyInstructionPlugin} {
+		delete(ordinary, id)
+		delete(managed, id)
+	}
 	for old := range managedOriginal {
 		target, changed, _ := aliases.Resolve(old)
 		if changed {
@@ -436,7 +441,7 @@ func (m *Manager) refreshPluginSources(sources []claudeSettingsSource, enabled, 
 						// managed plugin after its required source changes.
 						continue
 					}
-					candidateRank, err := m.claudePluginInstallRank(record)
+					candidateRank, err := m.claudePluginInstallRank(record, managed[id])
 					if err != nil {
 						return nil, err
 					}
@@ -487,11 +492,13 @@ func (m *Manager) refreshPluginSources(sources []claudeSettingsSource, enabled, 
 	// Automatic skills-directory plugins respect the same project trust floor.
 	if (m.claudePluginDiscovery || enabled && !only && !disabled || hasForced) && marketplacePolicy.Check(pluginpolicy.Source{Kind: "skills-dir"}) == nil {
 		directories := []string{}
-		if m.claudeUserDir != "" {
+		if m.claudeUserDir != "" && m.claudeSettingSources.Includes(claudesources.User) {
 			directories = append(directories, filepath.Join(m.claudeUserDir, "skills"))
 		}
-		for _, directory := range m.claudeProjectRoots() {
-			directories = append(directories, filepath.Join(directory, ".claude", "skills"))
+		if m.claudeSettingSources.Includes(claudesources.Project) {
+			for _, directory := range m.claudeProjectRoots() {
+				directories = append(directories, filepath.Join(directory, ".claude", "skills"))
+			}
 		}
 		for i, directory := range directories {
 			roots, err := pluginChildRoots(directory, false)
@@ -673,7 +680,7 @@ func (m *Manager) refreshPluginSources(sources []claudeSettingsSource, enabled, 
 				}
 			}
 		}
-		*selected = append(*selected, ClaudePlugin{Name: manifest.Name, Version: version, Dependencies: dependencies, Skills: append(json.RawMessage(nil), manifest.Skills...), Commands: append(json.RawMessage(nil), manifest.Commands...), Agents: append(json.RawMessage(nil), manifest.Agents...), MCPServers: append(json.RawMessage(nil), manifest.MCPServers...), LSPServers: append(json.RawMessage(nil), manifest.LSPServers...), runtime: runtime})
+		*selected = append(*selected, ClaudePlugin{Name: manifest.Name, Version: version, ManifestVersion: manifest.Version, Dependencies: dependencies, Skills: append(json.RawMessage(nil), manifest.Skills...), Commands: append(json.RawMessage(nil), manifest.Commands...), Agents: append(json.RawMessage(nil), manifest.Agents...), MCPServers: append(json.RawMessage(nil), manifest.MCPServers...), LSPServers: append(json.RawMessage(nil), manifest.LSPServers...), runtime: runtime})
 		hookManifests[id] = struct {
 			path string
 			raw  json.RawMessage
@@ -921,7 +928,7 @@ func (m *Manager) pluginOptions(id string, schema map[string]claudePluginOption,
 	for _, source := range sources {
 		hasUser = hasUser || source.provenance == "claude:user"
 	}
-	if !hasUser && m.claudeUserDir != "" {
+	if !hasUser && m.claudeUserDir != "" && m.claudeSettingSources.Includes(claudesources.User) {
 		path := filepath.Join(m.claudeUserDir, "settings.json")
 		data, err := read(path)
 		if err != nil {

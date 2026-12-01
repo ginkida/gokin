@@ -13,7 +13,7 @@ func TestFinalizeAgentWorkspaceHonorsPerFileReview(t *testing.T) {
 		"approved.txt": "old approved\n",
 		"rejected.txt": "old rejected\n",
 	})
-	workspace, err := prepareGitWorktree(base, true)
+	workspace, err := prepareGitWorktree(t.Context(), base, true, "head")
 	if err != nil {
 		t.Fatalf("prepareGitWorktree: %v", err)
 	}
@@ -49,7 +49,7 @@ func TestFinalizeAgentWorkspaceHonorsPerFileReview(t *testing.T) {
 
 func TestFinalizeAgentWorkspaceReviewHonorsRunCancellation(t *testing.T) {
 	base := initGitRepo(t, map[string]string{"tracked.txt": "original\n"})
-	workspace, err := prepareGitWorktree(base, true)
+	workspace, err := prepareGitWorktree(t.Context(), base, true, "head")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestIsolatedWorkspaceApplyBackFilesAppliesOnlyReviewedSubset(t *testing.T) 
 		"approved.txt": "old approved\n",
 		"rejected.txt": "old rejected\n",
 	})
-	workspace, err := prepareGitWorktree(base, true)
+	workspace, err := prepareGitWorktree(t.Context(), base, true, "head")
 	if err != nil {
 		t.Fatalf("prepareGitWorktree: %v", err)
 	}
@@ -134,6 +134,31 @@ func TestValidateReviewedWorkspaceFilesRejectsUnreviewedPaths(t *testing.T) {
 	got, err := validateReviewedWorkspaceFiles([]WorkspaceChangePreview{{FilePath: spaced}}, []string{spaced})
 	if err != nil || len(got) != 1 || got[0] != spaced {
 		t.Fatalf("valid spaced filename was changed or rejected: got=%q err=%v", got, err)
+	}
+}
+
+func TestWorkspaceReviewPreviewsSymlinkTargetPath(t *testing.T) {
+	base := initGitRepo(t, map[string]string{"tracked.txt": "original\n"})
+	workspace, err := prepareGitWorktree(t.Context(), base, true, "head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = workspace.Cleanup() }()
+
+	linkPath := filepath.Join(workspace.Root, "tracked.txt")
+	if err := os.Remove(linkPath); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(base, "tracked.txt")
+	if err := os.Symlink(target, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	previews, err := collectGitWorkspaceChangePreviews(workspace.Root, workspace.BaseCommit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(previews) != 1 || previews[0].OldContent != "original\n" || previews[0].NewContent != target {
+		t.Fatalf("unexpected symlink change preview: %+v", previews)
 	}
 }
 

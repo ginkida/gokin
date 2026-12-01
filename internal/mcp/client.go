@@ -1,9 +1,12 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,14 +21,20 @@ type NotificationHandler func(method string, params any)
 
 // Client handles JSON-RPC communication with an MCP server.
 type Client struct {
-	transport  Transport
-	serverInfo *ServerInfo
-	tools      []*ToolInfo
-	resources  []*Resource
+	transport        Transport
+	serverInfo       *ServerInfo
+	tools            []*ToolInfo
+	modelHiddenTools map[string]bool
+	resources        []*Resource
 
 	// Connection state
-	initialized bool
-	mu          sync.RWMutex
+	initialized     bool
+	protocolVersion string
+	forceLegacy     bool
+	taskRuntime     *TaskRuntime
+	taskBinding     string
+	subscription    *modernSubscription
+	mu              sync.RWMutex
 
 	// initMu serializes Initialize() calls so we send exactly one
 	// initialize request per client. It must be SEPARATE from c.mu:
@@ -39,9 +48,17 @@ type Client struct {
 	initMu sync.Mutex
 
 	// Request tracking
-	nextID    int64
-	pending   map[int64]chan *JSONRPCMessage
-	pendingMu sync.Mutex
+	nextID             int64
+	pending            map[int64]chan *JSONRPCMessage
+	pendingMu          sync.Mutex
+	pendingBudgets     map[int64]*rpcBudget
+	incomingMu         sync.Mutex
+	incoming           map[string]*incomingRequest
+	incomingActive     int
+	urlElicitations    map[string]time.Time
+	modernInputs       map[*rpcBudget]context.CancelFunc
+	elicitationHandler ElicitationHandler
+	generation         atomic.Uint64
 
 	// Configuration
 	serverName string
@@ -100,16 +117,36 @@ func createServerTransport(ctx context.Context, cfg *ServerConfig) (Transport, e
 	var err error
 
 	switch cfg.Transport {
+	case "sdk":
+		transport, err = newSDKTransport(cfg)
 	case "stdio":
 		transport, err = newStdioTransport(cfg.Command, cfg.Args, cfg.Env, cfg.WorkDir, cfg.literalEnv)
 	case "http":
 		transport, err = NewHTTPTransport(ctx, cfg.URL, cfg.Headers, cfg.Timeout)
+	case "sse":
+		transport, err = NewSSETransport(ctx, cfg.URL, cfg.Headers, cfg.Timeout)
 	default:
 		return nil, fmt.Errorf("unknown transport type: %s", cfg.Transport)
 	}
 
 	if err != nil {
 		return nil, fmt.Errorf("failed to create transport: %w", err)
+	}
+	if cfg.Transport != "stdio" && cfg.Transport != "sdk" && !hasAuthorization(cfg.Headers) {
+		provider, err := cfg.OAuthClient(ctx)
+		if err != nil {
+			if cfg.OAuth != nil {
+				transport.Close()
+				return nil, err
+			}
+		} else if cfg.OAuth != nil || provider.HasCredentials() {
+			switch value := transport.(type) {
+			case *HTTPTransport:
+				value.oauth = provider
+			case *SSETransport:
+				value.oauth = provider
+			}
+		}
 	}
 
 	return transport, nil
@@ -138,8 +175,12 @@ func newClientWithTransport(ctx context.Context, cfg *ServerConfig, transport Tr
 	c := &Client{
 		transport:            transport,
 		serverName:           cfg.Name,
+		forceLegacy:          os.Getenv("MCP_PROTOCOL_NEGOTIATION") == "legacy",
 		config:               cfg,
+		taskBinding:          taskFingerprint(cfg),
 		pending:              make(map[int64]chan *JSONRPCMessage),
+		pendingBudgets:       make(map[int64]*rpcBudget),
+		incoming:             make(map[string]*incomingRequest),
 		ctx:                  ctx,
 		cancel:               cancel,
 		done:                 make(chan struct{}),
@@ -165,7 +206,10 @@ func (c *Client) receiveLoop() {
 		default:
 		}
 
-		msg, err := c.transport.Receive()
+		c.mu.RLock()
+		transport := c.transport
+		c.mu.RUnlock()
+		msg, err := transport.Receive()
 		if err != nil {
 			if c.ctx.Err() != nil {
 				return
@@ -192,13 +236,14 @@ func (c *Client) receiveLoop() {
 		c.consecutiveFails = 0
 		c.reconnectMu.Unlock()
 
-		c.handleMessage(msg)
+		c.handleMessageFrom(msg, transport)
 	}
 }
 
 // reconnect attempts to recreate the transport with exponential backoff.
 // Returns true if reconnection should continue, false to stop the receive loop.
 func (c *Client) reconnect() bool {
+	c.cancelServerRequests()
 	c.reconnectMu.Lock()
 	// Check if we've exceeded max reconnect attempts
 	if c.consecutiveFails >= c.maxReconnectAttempts {
@@ -223,7 +268,7 @@ func (c *Client) reconnect() bool {
 	// c.config is set once in newClientWithTransport and never reassigned, so
 	// reading fields on it is safe without a lock.
 	cfg := c.config
-	if cfg.Transport != "stdio" && cfg.Transport != "http" {
+	if cfg.Transport != "stdio" && cfg.Transport != "http" && cfg.Transport != "sse" {
 		return false
 	}
 
@@ -256,6 +301,7 @@ func (c *Client) reconnect() bool {
 	}
 	oldTransport := c.transport
 	c.transport = transport
+	c.generation.Add(1)
 	c.initialized = false
 	c.mu.Unlock()
 
@@ -271,6 +317,9 @@ func (c *Client) reconnect() bool {
 	// receiveLoop — so that would deadlock.
 	if err := c.initializeDirect(); err != nil {
 		logging.Warn("MCP re-initialize failed", "error", err, "consecutive_fails", fails)
+		// A handshake rejection can leave the connection idle but open.
+		// Closing it lets receiveLoop count the failure and retry.
+		_ = transport.Close()
 		return true // Keep trying (consecutiveFails will be checked next iteration)
 	}
 
@@ -283,7 +332,51 @@ func (c *Client) reconnect() bool {
 // Initialize() → request() path would deadlock because request() waits for
 // receiveLoop to route the response, but receiveLoop is the caller.
 func (c *Client) initializeDirect() error {
-	if err := c.config.CheckReady(c.ctx); err != nil {
+	timeout := c.config.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, timeout)
+	defer cancel()
+	if err := c.config.CheckReady(ctx); err != nil {
+		return err
+	}
+	c.mu.RLock()
+	transport := c.transport
+	c.mu.RUnlock()
+	watchDone := make(chan struct{})
+	stopWatch := context.AfterFunc(ctx, func() {
+		_ = transport.Close()
+		close(watchDone)
+	})
+	defer func() {
+		if !stopWatch() {
+			<-watchDone
+		}
+	}()
+	if c.isModern() {
+		_, err := c.discoverModern(ctx, func(ctx context.Context, method string, params any) (*JSONRPCMessage, error) {
+			id := atomic.AddInt64(&c.nextID, 1)
+			if err := sendOn(ctx, transport, &JSONRPCMessage{ID: id, Method: method, Params: params}); err != nil {
+				return nil, err
+			}
+			for {
+				message, err := transport.Receive()
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if err != nil {
+					return nil, err
+				}
+				if message != nil && message.IsResponse() && sameJSONRPCID(message.ID, id) {
+					if message.Error != nil {
+						return nil, message.Error
+					}
+					return message, nil
+				}
+				c.handleMessageFrom(message, transport)
+			}
+		}, false)
 		return err
 	}
 	params := &InitializeParams{
@@ -292,7 +385,7 @@ func (c *Client) initializeDirect() error {
 			Name:    "gokin",
 			Version: "1.0.0",
 		},
-		Capabilities: map[string]any{},
+		Capabilities: c.clientCapabilities(),
 	}
 
 	id := atomic.AddInt64(&c.nextID, 1)
@@ -302,16 +395,28 @@ func (c *Client) initializeDirect() error {
 		Params: params,
 	}
 
-	if err := c.transport.Send(msg); err != nil {
+	if err := transport.Send(msg); err != nil {
 		return fmt.Errorf("initialize send failed: %w", err)
 	}
 
 	// Read response directly from transport.
 	// We're in receiveLoop, so we're the sole reader — no concurrent access.
 	// The server was just started, so the initialize response should arrive quickly.
-	resp, err := c.transport.Receive()
-	if err != nil {
-		return fmt.Errorf("initialize receive failed: %w", err)
+	var resp *JSONRPCMessage
+	for {
+		var err error
+		resp, err = transport.Receive()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			return fmt.Errorf("initialize receive failed: %w", err)
+		}
+		if resp != nil && resp.IsResponse() && sameJSONRPCID(resp.ID, id) {
+			break
+		}
+		// Notifications can precede the initialize response during reconnect too.
+		c.handleMessage(resp)
 	}
 
 	if resp.Error != nil {
@@ -327,6 +432,9 @@ func (c *Client) initializeDirect() error {
 	var result InitializeResult
 	if err := json.Unmarshal(resultBytes, &result); err != nil {
 		return fmt.Errorf("failed to parse initialize result: %w", err)
+	}
+	if err := c.acceptProtocol(&result); err != nil {
+		return err
 	}
 
 	// Send initialized notification
@@ -350,6 +458,13 @@ func (c *Client) initializeDirect() error {
 
 // handleMessage routes an incoming message to the appropriate handler.
 func (c *Client) handleMessage(msg *JSONRPCMessage) {
+	c.mu.RLock()
+	transport := c.transport
+	c.mu.RUnlock()
+	c.handleMessageFrom(msg, transport)
+}
+
+func (c *Client) handleMessageFrom(msg *JSONRPCMessage, transport Transport) {
 	if msg == nil {
 		logging.Warn("MCP received nil message")
 		return
@@ -357,16 +472,22 @@ func (c *Client) handleMessage(msg *JSONRPCMessage) {
 
 	if msg.IsResponse() {
 		// Route to pending request
-		id, ok := msg.ID.(float64) // JSON numbers are float64
-		if !ok {
+		key, ok := rpcIDKey(msg.ID)
+		var id int64
+		if ok && len(key) > 2 && key[:2] == "n:" {
+			var err error
+			id, err = strconv.ParseInt(key[2:], 10, 64)
+			ok = err == nil
+		}
+		if !ok || id <= 0 {
 			logging.Warn("MCP response with invalid ID type", "id", msg.ID)
 			return
 		}
 
 		c.pendingMu.Lock()
-		ch, exists := c.pending[int64(id)]
+		ch, exists := c.pending[id]
 		if exists {
-			delete(c.pending, int64(id))
+			delete(c.pending, id)
 		}
 		c.pendingMu.Unlock()
 
@@ -379,7 +500,28 @@ func (c *Client) handleMessage(msg *JSONRPCMessage) {
 		} else {
 			logging.Warn("MCP response for unknown request", "id", id)
 		}
+	} else if msg.IsRequest() {
+		if c.isModern() {
+			// Modern servers cannot send reverse JSON-RPC requests.
+			c.cancel()
+			c.cancelServerRequests()
+			_ = transport.Close()
+			return
+		}
+		c.handleServerRequest(msg, transport)
 	} else if msg.IsNotification() {
+		if c.isModern() && !c.acceptModernNotification(msg) {
+			return
+		}
+		if msg.Method == "notifications/elicitation/complete" && !c.completeURLElicitation(msg.Params) {
+			return
+		}
+		if msg.Method == "notifications/cancelled" {
+			if p, ok := msg.Params.(map[string]any); ok {
+				c.cancelIncoming(p["requestId"])
+			}
+			return
+		}
 		logging.Debug("MCP notification received", "method", msg.Method)
 		c.mu.RLock()
 		h := c.notificationHandler
@@ -413,12 +555,17 @@ func (c *Client) handleMessage(msg *JSONRPCMessage) {
 // Passing nil removes the handler.
 func (c *Client) SetNotificationHandler(h NotificationHandler) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.notificationHandler = h
+	c.mu.Unlock()
+	if h != nil {
+		c.startModernSubscription()
+	} else {
+		c.stopModernSubscription()
+	}
 }
 
 // request sends a request and waits for a response.
-func (c *Client) request(ctx context.Context, method string, params any) (*JSONRPCMessage, error) {
+func (c *Client) requestOnce(ctx context.Context, method string, params any) (*JSONRPCMessage, error) {
 	if err := c.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -426,17 +573,43 @@ func (c *Client) request(ctx context.Context, method string, params any) (*JSONR
 		return nil, err
 	}
 	id := atomic.AddInt64(&c.nextID, 1)
+	timeout := c.config.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	budget := rpcBudgetFrom(ctx)
+	if budget == nil {
+		budget = newRPCBudget(ctx, timeout)
+		budget.canElicit = canElicitDuring(ctx, method)
+		defer budget.close()
+		ctx = budget
+	}
+	stopClient := context.AfterFunc(c.ctx, func() { budget.cancel(context.Canceled) })
+	defer stopClient()
+	modern := method == MethodDiscover || method != MethodInitialize && c.isModern()
+	if modern {
+		var err error
+		params, err = c.modernParams(ctx, method, params)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	// Create response channel
 	respCh := make(chan *JSONRPCMessage, 1)
 	c.pendingMu.Lock()
 	c.pending[id] = respCh
+	if c.pendingBudgets == nil {
+		c.pendingBudgets = make(map[int64]*rpcBudget)
+	}
+	c.pendingBudgets[id] = budget
 	c.pendingMu.Unlock()
 
 	// Clean up on return
 	defer func() {
 		c.pendingMu.Lock()
 		delete(c.pending, id)
+		delete(c.pendingBudgets, id)
 		c.pendingMu.Unlock()
 	}()
 
@@ -453,6 +626,16 @@ func (c *Client) request(ctx context.Context, method string, params any) (*JSONR
 	c.mu.RLock()
 	transport := c.transport
 	c.mu.RUnlock()
+	defer func() {
+		if budget.Err() != nil || ctx.Err() != nil {
+			c.cancelRequestsForBudget(budget)
+			if c.ctx.Err() == nil && method != MethodInitialize && (!modern || c.config.Transport == "stdio") && c.config.CheckReady(c.ctx) == nil {
+				notifyCtx, stop := context.WithTimeout(c.ctx, 300*time.Millisecond)
+				defer stop()
+				_ = sendOn(notifyCtx, transport, &JSONRPCMessage{Method: "notifications/cancelled", Params: map[string]any{"requestId": id, "reason": "Client request cancelled"}})
+			}
+		}
+	}()
 
 	var sendErr error
 	if sender, ok := transport.(interface {
@@ -463,28 +646,26 @@ func (c *Client) request(ctx context.Context, method string, params any) (*JSONR
 		sendErr = transport.Send(msg)
 	}
 	if sendErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("failed to send request: %w", sendErr)
 	}
 
 	// Wait for response with timeout
-	timeout := c.config.Timeout
-	if timeout == 0 {
-		timeout = 30 * time.Second
-	}
-
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
 	select {
 	case resp := <-respCh:
 		if resp.Error != nil {
+			if !modern && resp.Error.Code == -32042 && budget.canElicit {
+				return nil, c.handleURLElicitationRequired(ctx, resp.Error)
+			}
 			return nil, resp.Error
 		}
 		return resp, nil
-	case <-timer.C:
-		return nil, fmt.Errorf("request timeout after %v", timeout)
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-c.ctx.Done():
+		return nil, c.ctx.Err()
 	}
 }
 
@@ -522,6 +703,9 @@ func (c *Client) Initialize(ctx context.Context) error {
 	if already {
 		return nil
 	}
+	if modern, err := c.discoverModern(ctx, c.requestOnce, true); modern || err != nil {
+		return err
+	}
 
 	// Send initialize request
 	params := &InitializeParams{
@@ -530,7 +714,7 @@ func (c *Client) Initialize(ctx context.Context) error {
 			Name:    "gokin",
 			Version: "1.0.0",
 		},
-		Capabilities: map[string]any{}, // We don't advertise any client capabilities yet
+		Capabilities: c.clientCapabilities(),
 	}
 
 	resp, err := c.request(ctx, MethodInitialize, params)
@@ -547,6 +731,9 @@ func (c *Client) Initialize(ctx context.Context) error {
 	var result InitializeResult
 	if err := json.Unmarshal(resultBytes, &result); err != nil {
 		return fmt.Errorf("failed to parse initialize result: %w", err)
+	}
+	if err := c.acceptProtocol(&result); err != nil {
+		return err
 	}
 
 	// Send initialized notification before publishing state — if the
@@ -568,6 +755,27 @@ func (c *Client) Initialize(ctx context.Context) error {
 		"server", result.ServerInfo.Name,
 		"version", result.ServerInfo.Version)
 
+	return nil
+}
+
+func (c *Client) acceptProtocol(result *InitializeResult) error {
+	if result.ServerInfo == nil || result.ServerInfo.Name == "" {
+		return fmt.Errorf("MCP initialize result is missing serverInfo.name")
+	}
+	switch result.ProtocolVersion {
+	case "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25":
+	default:
+		return fmt.Errorf("unsupported MCP protocol version %q", result.ProtocolVersion)
+	}
+	c.mu.RLock()
+	transport := c.transport
+	c.mu.RUnlock()
+	if setter, ok := transport.(interface{ SetProtocolVersion(string) }); ok {
+		setter.SetProtocolVersion(result.ProtocolVersion)
+	}
+	c.mu.Lock()
+	c.protocolVersion = result.ProtocolVersion
+	c.mu.Unlock()
 	return nil
 }
 
@@ -605,9 +813,47 @@ func (c *Client) ListTools(ctx context.Context) ([]*ToolInfo, error) {
 	if err := c.callTyped(ctx, MethodToolsList, nil, &result); err != nil {
 		return nil, err
 	}
+	if c.isModern() {
+		c.mu.RLock()
+		transport := c.transport
+		c.mu.RUnlock()
+		if httpTransport, ok := transport.(*HTTPTransport); ok {
+			plans := map[string][]headerBinding{}
+			invalid := map[string]bool{}
+			valid := make([]*ToolInfo, 0, len(result.Tools))
+			for _, tool := range result.Tools {
+				if tool == nil {
+					continue
+				}
+				document := tool.schemaDocument
+				if document == nil && tool.InputSchema != nil {
+					document, _ = jsonObject(tool.InputSchema)
+				}
+				bindings, err := compileHeaderBindings(document)
+				if err != nil {
+					invalid[tool.Name] = true
+					logging.Warn("MCP tool excluded: invalid header annotations", "server", c.serverName, "tool", tool.Name)
+					continue
+				}
+				plans[tool.Name] = bindings
+				valid = append(valid, tool)
+			}
+			result.Tools = valid
+			httpTransport.mu.Lock()
+			httpTransport.toolHeaders = plans
+			httpTransport.invalidToolHeaders = invalid
+			httpTransport.mu.Unlock()
+		}
+	}
 
+	hidden := make(map[string]bool)
+	for _, tool := range result.Tools {
+		if tool != nil && tool.modelHidden {
+			hidden[tool.Name] = true
+		}
+	}
 	c.mu.Lock()
-	c.tools = result.Tools
+	c.tools, c.modelHiddenTools = result.Tools, hidden
 	c.mu.Unlock()
 
 	logging.Debug("MCP tools listed",
@@ -619,13 +865,82 @@ func (c *Client) ListTools(ctx context.Context) ([]*ToolInfo, error) {
 
 // CallTool calls a tool on the MCP server.
 func (c *Client) CallTool(ctx context.Context, name string, args map[string]any) (*CallToolResult, error) {
+	if err := c.config.checkSDKToolPolicy(ctx, name, args); err != nil {
+		return nil, err
+	}
+	c.mu.RLock()
+	runtime := c.taskRuntime
+	c.mu.RUnlock()
+	var owner string
+	if runtime != nil && c.tasksSupported() && canElicitDuring(ctx, MethodToolsCall) {
+		owner = runtime.prepareCall(ctx)
+		if owner != "" {
+			defer runtime.finishCall()
+			callCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			stop := context.AfterFunc(runtime.ctx, cancel)
+			defer stop()
+			ctx = callCtx
+			authentication, err := c.taskAuthenticationBinding(ctx)
+			if err != nil {
+				owner = ""
+			} else {
+				ctx = context.WithValue(ctx, taskRequestKey{}, taskRequestScope{owner: owner, authentication: authentication, foreground: runtime.waitForTasks})
+			}
+		}
+	}
+	if c.isModern() {
+		c.mu.RLock()
+		transport := c.transport
+		c.mu.RUnlock()
+		if httpTransport, ok := transport.(*HTTPTransport); ok {
+			httpTransport.mu.Lock()
+			unknown := httpTransport.toolHeaders == nil
+			httpTransport.mu.Unlock()
+			if unknown {
+				if _, err := c.ListTools(ctx); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	params := &CallToolParams{
 		Name:      name,
 		Arguments: args,
 	}
 
+	var rawJSON json.RawMessage
+	if !c.modelCanCallTool(name) {
+		return nil, fmt.Errorf("MCP tool is unavailable to the model")
+	}
+	if err := c.callTyped(ctx, MethodToolsCall, params, &rawJSON); err != nil {
+		return nil, err
+	}
+	raw, err := jsonObject(rawJSON)
+	if err != nil {
+		return nil, err
+	}
+	if raw["resultType"] == "task" {
+		if runtime == nil || owner == "" {
+			return nil, fmt.Errorf("MCP server returned a task without client permission; do not repeat the original operation")
+		}
+		info, err := runtime.adopt(ctx, owner, c, name, raw)
+		if err != nil {
+			return nil, err
+		}
+		if runtime.waitForTasks {
+			return runtime.waitForToolTask(ctx, info.ID)
+		}
+		return &CallToolResult{Task: &info}, nil
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
 	var result CallToolResult
-	if err := c.callTyped(ctx, MethodToolsCall, params, &result); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&result); err != nil {
 		return nil, err
 	}
 
@@ -635,6 +950,12 @@ func (c *Client) CallTool(ctx context.Context, name string, args map[string]any)
 		"is_error", result.IsError)
 
 	return &result, nil
+}
+
+func (c *Client) modelCanCallTool(name string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !c.modelHiddenTools[name]
 }
 
 // ListResources retrieves the list of resources from the server.
@@ -720,6 +1041,7 @@ func (c *Client) ConsecutiveFails() int {
 // Close closes the client and releases resources.
 func (c *Client) Close() error {
 	c.cancel()
+	c.cancelServerRequests()
 	// Receive may be blocked in pipe/socket I/O. Close the owned transport
 	// before waiting for receiveLoop; cancellation alone cannot unblock it.
 	c.mu.RLock()

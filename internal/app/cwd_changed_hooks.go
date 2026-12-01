@@ -11,15 +11,15 @@ import (
 )
 
 func (a *App) mainShellWorkingDirectory() string {
-	cwd := a.workDir
-	if a.registry != nil {
-		if registered, ok := a.registry.Get("bash"); ok {
-			if bash, ok := registered.(*tools.BashTool); ok {
-				cwd = bash.WorkingDirectory()
-			}
+	if a.executor != nil {
+		if cwd := a.executor.WorkspaceBinding().ShellWorkingDirectory(); cwd != "" {
+			return cwd
 		}
 	}
-	return cwd
+	if a.registry == nil {
+		return a.workDir
+	}
+	return (tools.ExecutorWorkspace{Registry: a.registry, WorkDir: a.workDir}).ShellWorkingDirectory()
 }
 
 func sameShellDirectory(first, second string) bool {
@@ -53,6 +53,7 @@ func (a *App) withCwdChanges(ctx context.Context, owner *sessionStartOwner) cont
 // a private environment path and cancellation context so a previous hook can
 // never refill the new directory's environment or update its watch list.
 func (a *App) cwdChangedLocked(owner *sessionStartOwner, oldCwd, newCwd string, info hooks.RuntimeInfo) {
+	a.session.UpdateActiveWorktreeShellDirectory(newCwd)
 	owner.cwd = newCwd
 	a.ensureFileHooksLocked(owner, nil, false)
 	owner.fileHooksMu.Lock()

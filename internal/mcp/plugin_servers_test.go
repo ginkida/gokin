@@ -75,7 +75,7 @@ func TestPluginMCPRejectsMalformedAndUnsupportedSources(t *testing.T) {
 		{"bundle-url", `"https://example.org/server.mcpb"`, "{}"},
 		{"invalid-json", `"./config.json"`, "broken"},
 		{"duplicate", `"./config.json"`, `{"db":{"command":"first","command":"second"}}`},
-		{"unsupported-transport", `{"db":{"type":"sse","url":"https://example.org/mcp"}}`, "{}"},
+		{"unsupported-transport", `{"db":{"type":"websocket","url":"https://example.org/mcp"}}`, "{}"},
 		{"foreign-field", `{"db":{"command":"node","permissionLevel":"low"}}`, "{}"},
 		{"missing-option", `{"db":{"command":"${user_config.missing}"}}`, "{}"},
 		{"insecure-url", `{"db":{"type":"http","url":"http://example.org/mcp"}}`, "{}"},
@@ -105,6 +105,10 @@ func pluginHTTPServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	calls := &atomic.Int32{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		var request JSONRPCMessage
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Error(err)
@@ -291,6 +295,124 @@ func TestPluginMCPHTTPCallerCancellationBoundsSend(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("HTTP Send ignored caller cancellation")
+	}
+}
+
+func TestPluginMCPReloadPreservesSDKExternalOverride(t *testing.T) {
+	server, calls := pluginHTTPServer(t)
+	defer server.Close()
+	manifest := func(version string) string {
+		return fmt.Sprintf(`{"name":"suite","mcpServers":{"db":{"type":"http","url":%q,"headers":{"X-Version":%q}}}}`, server.URL, version)
+	}
+	authority, plugin, _, work := pluginMCPFixture(t, manifest("plugin"))
+	configs, err := LoadClaudePluginServers(authority, work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager(configs)
+	defer manager.Shutdown(t.Context())
+	ctx, cancel := context.WithTimeout(sdkSetOwner(t), 5*time.Second)
+	defer cancel()
+	name := "plugin:suite:db"
+	if err := manager.Connect(ctx, name); err != nil {
+		t.Fatal(err)
+	}
+	old := manager.GetTools()[0].(*MCPTool)
+	raw := fmt.Sprintf(`{"type":"http","url":%q,"headers":{"X-Version":"sdk"}}`, server.URL)
+	replacement, err := NewSDKExternalServerConfig(ctx, name, work, json.RawMessage(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := manager.ReplaceSDKServers(ctx, []*ServerConfig{replacement})
+	if err != nil || len(result.Added) != 1 || len(result.Errors) != 0 {
+		t.Fatal(result, err)
+	}
+	before := calls.Load()
+	if response, _ := old.Execute(ctx, nil); response.Success || before != calls.Load() {
+		t.Fatal("displaced plugin tool still callable", response)
+	}
+	if err := manager.ConnectSDKServer(ctx, replacement); err != nil {
+		t.Fatal(err)
+	}
+	current := manager.GetTools()[0].(*MCPTool)
+	if current.ClaudeToolName() != old.ClaudeToolName() || current.PermissionMCPServer().Source != "dynamic" {
+		t.Fatal("wrong override identity", current.ClaudeToolName(), current.PermissionMCPServer())
+	}
+	writePluginMCPFile(t, plugin, ".claude-plugin/plugin.json", manifest("reloaded"))
+	if affected, err := manager.ReconcileClaudePlugins(ctx, authority, work); err != nil || len(affected) != 0 {
+		t.Fatal(affected, err)
+	}
+	if response, err := current.Execute(ctx, nil); err != nil || !response.Success || response.Content != "answer-sdk" {
+		t.Fatal(response, err)
+	}
+	result, err = manager.ReplaceSDKServers(ctx, nil)
+	if err != nil || len(result.Removed) != 1 || result.Removed[0] != name {
+		t.Fatal(result, err)
+	}
+	if affected, err := manager.ReconcileClaudePlugins(ctx, authority, work); err != nil || len(affected) != 0 || len(manager.GetTools()) != 0 {
+		t.Fatal("reload restored an omitted override", affected, err)
+	}
+}
+
+func TestPluginMCPLocalSDKToggleSurvivesReload(t *testing.T) {
+	server, calls := pluginHTTPServer(t)
+	defer server.Close()
+	manifest := func(version string) string {
+		return fmt.Sprintf(`{"name":"suite","mcpServers":{"db":{"type":"http","url":%q,"headers":{"X-Version":%q}}}}`, server.URL, version)
+	}
+	authority, plugin, _, work := pluginMCPFixture(t, manifest("first"))
+	configs, err := LoadClaudePluginServers(authority, work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager(configs)
+	defer manager.Shutdown(t.Context())
+	owner := sdkSetOwner(t)
+	ctx, cancel := context.WithTimeout(ContextWithLocalSDKMCPControl(owner), 5*time.Second)
+	defer cancel()
+	name := "plugin:suite:db"
+	if err := manager.Connect(ctx, name); err != nil {
+		t.Fatal(err)
+	}
+	tool := manager.GetTools()[0].(*MCPTool)
+	disabled := false
+	if _, err := manager.RotateSDKServer(owner, name, &disabled); err == nil {
+		t.Fatal("embedded host changed an installation server")
+	}
+	paused, err := manager.RotateSDKServer(ctx, name, &disabled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.ConnectSDKServer(ctx, paused); err != nil || len(manager.GetTools()) != 0 {
+		t.Fatal("disabled server exposed tools", err)
+	}
+	before := calls.Load()
+	if result, _ := tool.Execute(ctx, nil); result.Success || before != calls.Load() {
+		t.Fatal("old plugin client remained callable", result)
+	}
+	writePluginMCPFile(t, plugin, ".claude-plugin/plugin.json", manifest("latest"))
+	if _, err := manager.ReconcileClaudePlugins(ctx, authority, work); err != nil {
+		t.Fatal(err)
+	}
+	status := manager.SDKServerStatuses(ctx)
+	if len(status) != 1 || status[0].Status != "disabled" || status[0].Source != "plugin" {
+		t.Fatal(status)
+	}
+	if _, err := manager.RotateSDKServer(ctx, name, nil); err == nil {
+		t.Fatal("reconnect bypassed disabled state")
+	}
+	enabled := true
+	ready, err := manager.RotateSDKServer(ctx, name, &enabled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.ConnectSDKServer(ctx, ready); err != nil {
+		t.Fatal(err)
+	}
+	live := manager.GetTools()[0].(*MCPTool)
+	if result, err := live.Execute(ctx, nil); err != nil || !result.Success || result.Content != "answer-latest" ||
+		live.PermissionMCPServer().Source != "plugin" {
+		t.Fatal(result, err)
 	}
 }
 

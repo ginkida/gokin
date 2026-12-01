@@ -448,7 +448,7 @@ func TestApplyAddDirFlags(t *testing.T) {
 	work := t.TempDir()
 
 	// A valid directory is appended in-memory.
-	if err := applyAddDirFlags(cfg, []string{work}); err != nil {
+	if _, err := applyAddDirFlags(cfg, []string{work}); err != nil {
 		t.Fatalf("valid dir should be accepted: %v", err)
 	}
 	if len(cfg.Tools.AllowedDirs) != 1 {
@@ -456,7 +456,7 @@ func TestApplyAddDirFlags(t *testing.T) {
 	}
 
 	// Duplicate is deduped (AddAllowedDir).
-	if err := applyAddDirFlags(cfg, []string{work}); err != nil {
+	if _, err := applyAddDirFlags(cfg, []string{work}); err != nil {
 		t.Fatal(err)
 	}
 	if len(cfg.Tools.AllowedDirs) != 1 {
@@ -465,7 +465,7 @@ func TestApplyAddDirFlags(t *testing.T) {
 
 	// An ungrantable location is refused (and nothing is appended).
 	before := len(cfg.Tools.AllowedDirs)
-	if err := applyAddDirFlags(cfg, []string{"/etc"}); err == nil {
+	if _, err := applyAddDirFlags(cfg, []string{"/etc"}); err == nil {
 		t.Error("/etc must be refused")
 	}
 	if len(cfg.Tools.AllowedDirs) != before {
@@ -473,12 +473,12 @@ func TestApplyAddDirFlags(t *testing.T) {
 	}
 
 	// A non-existent path errors.
-	if err := applyAddDirFlags(cfg, []string{work + "/does-not-exist"}); err == nil {
+	if _, err := applyAddDirFlags(cfg, []string{work + "/does-not-exist"}); err == nil {
 		t.Error("non-existent path should error")
 	}
 
 	// Empty entries are skipped without error.
-	if err := applyAddDirFlags(cfg, []string{"", "   "}); err != nil {
+	if _, err := applyAddDirFlags(cfg, []string{"", "   "}); err != nil {
 		t.Errorf("empty entries should be skipped: %v", err)
 	}
 }
@@ -1319,12 +1319,12 @@ func TestValidateResumeSelection(t *testing.T) {
 	if _, err := validateResumeSelection(true, "saved-work"); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
 		t.Fatalf("continue+resume error = %v", err)
 	}
-	for _, id := range []string{"../escape", "-option", "two words", " trailing ", "CON"} {
+	for _, id := range []string{"../escape", "-option", "../two words", "-two words", "one\ntwo", " trailing ", "CON"} {
 		if _, err := validateResumeSelection(false, id); err == nil {
 			t.Errorf("unsafe session ID %q was accepted", id)
 		}
 	}
-	for _, id := range []string{"session-123", "saved.work", "задача_42"} {
+	for _, id := range []string{"session-123", "saved.work", "задача_42", "Saved project review"} {
 		got, err := validateResumeSelection(false, id)
 		if err != nil || got != id {
 			t.Errorf("valid session ID %q => %q, %v", id, got, err)
@@ -1408,7 +1408,7 @@ func TestPrepareSessionForRun_AcquiresLeaseBeforeExactRestore(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	fake := newFakeResumableApplication("new-session")
 
-	lease, selected, err := prepareSessionForRun(fake, true, "saved-session", false, "", false)
+	lease, selected, err := prepareSessionForRun(fake, true, "saved-session", false, "", false, nil)
 	if err != nil {
 		t.Fatalf("prepareSessionForRun: %v", err)
 	}
@@ -1436,7 +1436,7 @@ func TestPrepareSessionForRun_ContinueReloadsSelectedIDUnderLease(t *testing.T) 
 	fake := newFakeResumableApplication("new-session")
 	fake.lastID = "latest-session"
 
-	lease, selected, err := prepareSessionForRun(fake, true, "", true, "", false)
+	lease, selected, err := prepareSessionForRun(fake, true, "", true, "", false, nil)
 	if err != nil {
 		t.Fatalf("prepareSessionForRun: %v", err)
 	}
@@ -1455,7 +1455,7 @@ func TestPrepareSessionForRun_BusyOrFailedResumeCannotProceed(t *testing.T) {
 		t.Fatal(err)
 	}
 	fakeBusy := newFakeResumableApplication("new-session")
-	if _, _, err := prepareSessionForRun(fakeBusy, true, "busy-session", false, "", false); !errors.Is(err, chat.ErrSessionWriterLeaseBusy) {
+	if _, _, err := prepareSessionForRun(fakeBusy, true, "busy-session", false, "", false, nil); !errors.Is(err, chat.ErrSessionWriterLeaseBusy) {
 		t.Fatalf("busy error = %v", err)
 	}
 	if fakeBusy.exactCalls != 0 {
@@ -1465,7 +1465,7 @@ func TestPrepareSessionForRun_BusyOrFailedResumeCannotProceed(t *testing.T) {
 
 	fakeFailed := newFakeResumableApplication("new-session")
 	fakeFailed.exactErr = errors.New("corrupt snapshot")
-	if lease, _, err := prepareSessionForRun(fakeFailed, true, "corrupt-session", false, "", false); err == nil || lease != nil {
+	if lease, _, err := prepareSessionForRun(fakeFailed, true, "corrupt-session", false, "", false, nil); err == nil || lease != nil {
 		t.Fatalf("failed resume = lease %v error %v", lease, err)
 	}
 	// The lease acquired before the failing restore must not leak.
@@ -1481,7 +1481,7 @@ func TestPrepareSessionForRun_ExplicitNewIDIsExclusiveAndCannotOverwrite(t *test
 	const id = "67c220a6-5ba6-4d36-95bd-2df9a9f49d94"
 	fake := newFakeResumableApplication("generated")
 
-	lease, selected, err := prepareSessionForRun(fake, true, "", false, id, false)
+	lease, selected, err := prepareSessionForRun(fake, true, "", false, id, false, nil)
 	if err != nil {
 		t.Fatalf("prepare explicit ID: %v", err)
 	}
@@ -1502,7 +1502,7 @@ func TestPrepareSessionForRun_ExplicitNewIDIsExclusiveAndCannotOverwrite(t *test
 		t.Fatal(err)
 	}
 	other := newFakeResumableApplication("other")
-	if lease, _, err := prepareSessionForRun(other, true, "", false, id, false); !errors.Is(err, errSessionIDInUse) || lease != nil {
+	if lease, _, err := prepareSessionForRun(other, true, "", false, id, false, nil); !errors.Is(err, errSessionIDInUse) || lease != nil {
 		t.Fatalf("persisted ID reuse = lease %v error %v", lease, err)
 	}
 }
@@ -1511,7 +1511,7 @@ func TestPrepareSessionForRun_ForkMovesWriterToFreshIdentity(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	fake := newFakeResumableApplication("generated")
 
-	lease, selected, err := prepareSessionForRun(fake, true, "source-session", false, "", true)
+	lease, selected, err := prepareSessionForRun(fake, true, "source-session", false, "", true, nil)
 	if err != nil {
 		t.Fatalf("prepare fork: %v", err)
 	}

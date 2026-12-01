@@ -62,7 +62,13 @@ func Open(root, sessionID, workDir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{dir: filepath.Join(root, sessionID), doc: index{Version: 1, SessionID: sessionID, WorkDir: resolved}}
+	return openJournal(root, sessionID, resolved)
+}
+
+// An empty workDir is used for read-only transcript export. That operation
+// opens only session-owned blobs and must also work after the checkout is gone.
+func openJournal(root, sessionID, workDir string) (*Store, error) {
+	s := &Store{dir: filepath.Join(root, sessionID), doc: index{Version: 1, SessionID: sessionID, WorkDir: workDir}}
 	for _, path := range []string{root, s.dir} {
 		if info, err := os.Lstat(path); err == nil && !info.IsDir() {
 			return nil, fmt.Errorf("checkpoint directory is not a real directory")
@@ -81,7 +87,7 @@ func Open(root, sessionID, workDir string) (*Store, error) {
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, err
 	}
-	if doc.Version != 1 || doc.SessionID != sessionID || doc.WorkDir != resolved || len(doc.Points) > MaxPoints {
+	if doc.Version != 1 || doc.SessionID != sessionID || workDir != "" && doc.WorkDir != workDir || len(doc.Points) > MaxPoints {
 		return nil, fmt.Errorf("checkpoint journal identity or version mismatch")
 	}
 	seen := map[string]bool{}

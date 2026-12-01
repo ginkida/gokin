@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gokin/internal/securefs"
 )
 
 // SecretPaths is the shared credential-location inventory for tool paths,
@@ -39,7 +41,7 @@ var secretPathsCache struct {
 func secretPathsCacheKey() string {
 	home, _ := os.UserHomeDir()
 	configDir, _ := os.UserConfigDir()
-	return strings.Join([]string{home, configDir, os.Getenv("XDG_CONFIG_HOME"), os.Getenv("CLAUDE_CONFIG_DIR")}, "\x00")
+	return strings.Join([]string{home, configDir, os.Getenv("XDG_CONFIG_HOME"), os.Getenv("XDG_DATA_HOME"), os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("GOKIN_SSH_RUNTIME_DIR")}, "\x00")
 }
 
 func computeSecretPaths() []string {
@@ -60,6 +62,12 @@ func computeSecretPaths() []string {
 	}
 	if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
 		paths = append(paths, filepath.Join(dir, ".credentials.json"))
+	}
+	if dir := os.Getenv("GOKIN_SSH_RUNTIME_DIR"); dir != "" {
+		paths = append(paths, dir)
+	}
+	if dir, err := securefs.WorktreeOwnerStorageDir(); err == nil {
+		paths = append(paths, dir)
 	}
 	return resolveSecretPaths(paths)
 }

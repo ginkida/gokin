@@ -11,7 +11,7 @@ func TestExecutionJournalUsesTrustedEvalRuntimeDirectory(t *testing.T) {
 	runtimeDir := filepath.Join(t.TempDir(), "runtime")
 	t.Setenv(evalRuntimeDirEnv, runtimeDir)
 
-	journal, err := newExecutionJournalForWorkDir(workspace)
+	journal, err := newExecutionJournalForWorkDir(workspace, filepath.Join(filepath.Dir(runtimeDir), "unused"))
 	if err != nil {
 		t.Fatalf("newExecutionJournalForWorkDir: %v", err)
 	}
@@ -28,7 +28,7 @@ func TestExecutionJournalUsesTrustedEvalRuntimeDirectory(t *testing.T) {
 
 func TestExecutionJournalRejectsRelativeEvalRuntimeDirectory(t *testing.T) {
 	t.Setenv(evalRuntimeDirEnv, "relative/runtime")
-	if _, err := newExecutionJournalForWorkDir(t.TempDir()); err == nil {
+	if _, err := newExecutionJournalForWorkDir(t.TempDir(), ""); err == nil {
 		t.Fatal("relative trusted runtime directory was accepted")
 	}
 }

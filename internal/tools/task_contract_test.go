@@ -2,11 +2,45 @@ package tools
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 )
 
 type staticAgentTypeProvider []AgentTypeDefinition
+
+func TestTaskAgentTypeCeilingFiltersSchemaAndRejectsCalls(t *testing.T) {
+	task := NewTaskTool()
+	task.SetAgentTypeProvider(staticAgentTypeProvider{
+		{Name: "reviewer", Description: "Reviews changes"},
+		{Name: "hidden", Description: "Hidden agent prompt"},
+	})
+	before := task.Declaration()
+	task.SetAgentTypeCeiling([]string{"reviewer"})
+	after := task.Declaration()
+	if before == after || !slices.Equal(after.Parameters.Properties["subagent_type"].Enum, []string{"reviewer"}) ||
+		strings.Contains(after.Description, "Hidden agent") {
+		t.Fatalf("unexpected restricted declaration: %+v", after)
+	}
+	if err := task.Validate(map[string]any{"prompt": "review", "subagent_type": "reviewer"}); err != nil {
+		t.Fatal(err)
+	}
+	clone := task.clone()
+	for _, name := range []string{"hidden", "explore"} {
+		result, err := clone.Execute(t.Context(), map[string]any{"prompt": "review", "subagent_type": name})
+		if err != nil || result.Success || !strings.Contains(result.Error, "unknown agent type") {
+			t.Fatalf("execute %s: result=%+v err=%v", name, result, err)
+		}
+	}
+	task.SetAgentTypeCeiling([]string{})
+	if _, ok := task.Declaration().Parameters.Properties["subagent_type"]; ok {
+		t.Fatal("empty ceiling still permits a model to select a type")
+	}
+	task.SetAgentTypeCeiling(nil)
+	if got := task.Declaration().Parameters.Properties["subagent_type"].Enum; !slices.Contains(got, "hidden") {
+		t.Fatalf("reset did not restore the catalog: %v", got)
+	}
+}
 
 func (p staticAgentTypeProvider) SnapshotAgentTypes() []AgentTypeDefinition {
 	return append([]AgentTypeDefinition(nil), p...)

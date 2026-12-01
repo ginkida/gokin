@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gokin/internal/config"
+	"gokin/internal/hooks"
 	"gokin/internal/testkit"
 	"gokin/internal/tools"
 )
@@ -130,6 +131,62 @@ func TestResumeAsyncCancellationPublishesCancelledStatus(t *testing.T) {
 	if result.Status != AgentStatusCancelled {
 		t.Fatalf("status after explicit resume cancellation = %s, want cancelled (error %q)", result.Status, result.Error)
 	}
+}
+
+func TestResumeAsyncCanBeCancelledAtTaskStarted(t *testing.T) {
+	const agentID = "resume-start-cancel-agent"
+	mock := testkit.NewMockClient().EnqueueText("unexpected model call")
+	runner, store := newRunLeaseFixture(t, &runLeaseTestClient{MockClient: mock}, agentID)
+	ctx := hooks.ContextWithRuntimeInfo(t.Context(), hooks.RuntimeInfo{ToolUseID: "resume-task"})
+	var started bool
+	ctx = WithBackgroundTaskObserver(ctx, func(task BackgroundTask) func(*AgentResult) {
+		started = true
+		if task.ID != agentID || task.ToolUseID != "resume-task" || task.Promote != nil {
+			t.Fatalf("unexpected background task: %+v", task)
+		}
+		task.Cancel()
+		return nil
+	})
+	gotID, err := runner.ResumeAsync(ctx, agentID, "continue")
+	if err != nil || gotID != agentID || !started {
+		t.Fatalf("ResumeAsync = %q, %v; task started = %t", gotID, err, started)
+	}
+	result, err := runner.WaitWithTimeout(gotID, 2*time.Second)
+	if err != nil || result.Status != AgentStatusCancelled || len(mock.Calls()) != 0 {
+		t.Fatalf("resume after task stop: result=%+v err=%v model calls=%d", result, err, len(mock.Calls()))
+	}
+	state, err := store.Load(gotID)
+	if err != nil || state.Status != AgentStatusCancelled {
+		t.Fatalf("persisted resume state: %+v, %v", state, err)
+	}
+	waitForRunLeaseRelease(t, runner, gotID)
+}
+
+func TestResumeAsyncPersistsFailureBeforeRunStarts(t *testing.T) {
+	const agentID = "resume-invalid-worktree-agent"
+	mock := testkit.NewMockClient().EnqueueText("unexpected model call")
+	runner, store := newRunLeaseFixture(t, &runLeaseTestClient{MockClient: mock}, agentID)
+	invalidPath := filepath.Join(t.TempDir(), "missing-checkout")
+	if err := store.SaveState(&AgentState{
+		ID: agentID, Type: AgentTypeGeneral, Status: AgentStatusCompleted, MaxTurns: 3,
+		Worktree: &agentWorktreeState{Path: invalidPath},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotID, err := runner.ResumeAsync(t.Context(), agentID, "continue")
+	if err != nil {
+		t.Fatalf("ResumeAsync: %v", err)
+	}
+	result, err := runner.WaitWithTimeout(gotID, 2*time.Second)
+	if err != nil || result.Status != AgentStatusFailed || len(mock.Calls()) != 0 {
+		t.Fatalf("resume with invalid worktree: result=%+v err=%v model calls=%d", result, err, len(mock.Calls()))
+	}
+	state, err := store.Load(gotID)
+	if err != nil || state.Status != AgentStatusFailed || state.EndTime.IsZero() ||
+		state.Worktree == nil || state.Worktree.Path != invalidPath {
+		t.Fatalf("persisted failed resume state: %+v, %v", state, err)
+	}
+	waitForRunLeaseRelease(t, runner, gotID)
 }
 
 func TestDetachedResumeRunContextHonorsAgentTimeout(t *testing.T) {

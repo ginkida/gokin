@@ -22,6 +22,9 @@ func (a *App) ClearConversationForRewind(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := a.finishSDKBackgroundBeforeSessionReset(ctx); err != nil {
+		return err
+	}
 	return a.clearConversationChecked(func() (int, error) { return a.rotateClearedConversation(ctx) })
 }
 
@@ -42,6 +45,13 @@ func (a *App) rotateClearedConversation(ctx context.Context) (int, error) {
 	fresh := freshSession.GetState()
 	fresh.WorkDir, fresh.Provider = previous.WorkDir, previous.Provider
 	fresh.RunPolicy = chat.CloneRunPolicy(previous.RunPolicy)
+	if previous.ActiveWorktree != nil {
+		binding := *previous.ActiveWorktree
+		// The checkout stays active, but its persisted removal record belongs
+		// to the old session ID.
+		binding.OwnershipID = ""
+		fresh.ActiveWorktree = &binding
+	}
 	fresh.Version = previous.Version + 1
 	persistent := a.sessionManager.PersistenceEnabled()
 	var targetLease *chat.SessionWriterLease
@@ -76,6 +86,7 @@ func (a *App) rotateClearedConversation(ctx context.Context) (int, error) {
 		}
 		return 0, rotateErr
 	}
+	tools.ResetSDKQueryBudget(ctx)
 	a.resetConversationCache()
 	a.invalidateSessionStartLocked()
 	a.advanceConversationEpoch()

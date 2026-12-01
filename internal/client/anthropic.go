@@ -216,7 +216,7 @@ func (c *AnthropicClient) SendMessageWithHistory(ctx context.Context, history []
 		requestBody["system"] = systemPrompt
 	}
 
-	c.applyReasoningSettings(requestBody, model, enableThinking, thinkingBudget, reasoningEffort, maxTokens, temperature)
+	c.applyReasoningSettings(ctx, requestBody, model, enableThinking, thinkingBudget, reasoningEffort, maxTokens, temperature)
 
 	if len(tools) > 0 {
 		// Convert tools to Anthropic format (uses snapshot)
@@ -284,7 +284,7 @@ func (c *AnthropicClient) SendFunctionResponse(ctx context.Context, history []*g
 		requestBody["system"] = systemPrompt
 	}
 
-	c.applyReasoningSettings(requestBody, model, enableThinking, thinkingBudget, reasoningEffort, maxTokens, temperature)
+	c.applyReasoningSettings(ctx, requestBody, model, enableThinking, thinkingBudget, reasoningEffort, maxTokens, temperature)
 
 	if len(tools) > 0 {
 		requestBody["tools"] = c.convertToolsToAnthropicFrom(tools)
@@ -636,15 +636,17 @@ func (c *AnthropicClient) estimateTokens(contents []*genai.Content, model, sysIn
 		}
 	}
 
-	multiplier := 4.0
-	if strings.HasPrefix(strings.ToLower(model), "glm") {
-		multiplier = 3.5
-	}
-
-	estimatedTokens := int32(float64(totalChars)/multiplier) + int32(len(contents))*4
+	estimatedTokens := int32(float64(totalChars)/anthropicCharsPerToken(model)) + int32(len(contents))*4
 	return &genai.CountTokensResponse{
 		TotalTokens: estimatedTokens,
 	}, nil
+}
+
+func anthropicCharsPerToken(model string) float64 {
+	if strings.HasPrefix(strings.ToLower(model), "glm") {
+		return 3.5
+	}
+	return 4
 }
 
 // projectHistoryForCount uses the send serializer without inventing another

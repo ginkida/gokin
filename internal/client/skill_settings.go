@@ -32,6 +32,9 @@ func (c *AnthropicClient) EffectiveReasoningEffort(ctx context.Context) string {
 	if !c.isProvider("glm") || !config.GLMAlwaysOnReasoning(cfg.Model) {
 		return ""
 	}
+	if budget, ok := ThinkingBudgetFromContext(ctx); ok {
+		return config.GLMEffortForBudget(budget)
+	}
 	effort, err := c.requestReasoningEffort(ctx, cfg.Model, cfg.ReasoningEffort)
 	if err != nil {
 		return ""

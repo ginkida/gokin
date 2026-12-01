@@ -19,6 +19,7 @@ import (
 	"gokin/internal/hooks"
 	"gokin/internal/hybrid"
 	"gokin/internal/logging"
+	"gokin/internal/permission"
 	"gokin/internal/plan"
 	"gokin/internal/router"
 	"gokin/internal/tools"
@@ -477,7 +478,7 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 	a.pushTurnContext()
 
 	// Group all file changes from this message for atomic undo.
-	if !recoveryTurn {
+	if !recoveryTurn && !isSDKTaskReport(ctx) {
 		a.captureTurnRewind(memoryQuery)
 	}
 	if a.undoManager != nil {
@@ -589,7 +590,14 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 	if a.executor != nil && headlessDirect {
 		ctx = a.executor.PreparePermissionTurn(ctx)
 	}
-	turnTools := a.toolsForMessageDecision(message, policyDecision)
+	sdkPlan := a.permManager.SDKMode() == "plan"
+	reviewPlanFiles := sdkPlan && permission.SDKPlanFileReviewAvailable(ctx)
+	readPlanShell := sdkPlan && permission.SDKPlanShellAvailable(ctx)
+	turnTools := a.toolsForMessageDecisionWithSDKPlan(message, policyDecision, reviewPlanFiles, readPlanShell)
+	if a.promptBuilder != nil {
+		a.promptBuilder.SetSDKPlanCapabilities(reviewPlanFiles, readPlanShell)
+		defer a.promptBuilder.SetSDKPlanCapabilities(false, false)
+	}
 	// The App has now applied feature, plan, invocation, and lazy-hybrid gates.
 	// Make that exact schema a request capability ceiling: Router retries may
 	// narrow it by strategy, but cannot re-add a declaration the authoritative
@@ -689,6 +697,7 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 	}
 	originalMessage := message
 	retryMessage := originalMessage
+	submittedUUID, _ := ctx.Value(sdkUserMessageUUIDKey{}).(string)
 
 	var newHistory []*genai.Content
 	var response string
@@ -722,7 +731,7 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 		usageCommitted = true
 	}()
 
-	if headlessDirect && goalTurn == nil {
+	if _, override := client.ThinkingBudgetFromContext(ctx); headlessDirect && goalTurn == nil && !override {
 		a.applyHeadlessThinking(memoryQuery)
 	}
 
@@ -791,6 +800,12 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 			return
 		}
 
+		if submittedUUID != "" && retryMessage == originalMessage && len(newHistory) > len(history) {
+			if user := newHistory[len(history)]; user != nil && user.Role == genai.RoleUser {
+				a.session.BindMessageUUID(turnLineage.sessionID, user, submittedUUID)
+				submittedUUID = ""
+			}
+		}
 		if err == nil {
 			// Detect empty response from model (possible with weak models
 			// when context is too large — they return 200 OK with empty text instead
@@ -799,7 +814,7 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 				strings.HasPrefix(response, "⚠ Model returned an empty response") {
 				history := a.session.GetHistory()
 				tokens := appcontext.EstimateContentsTokens(history)
-				limits := appcontext.GetModelLimits(a.config.Model.Name)
+				limits := appcontext.GetModelLimits(a.turnPrimaryModel())
 				// If context is >50% of limit, try compaction + retry
 				if limits.MaxInputTokens > 0 && tokens > limits.MaxInputTokens/2 {
 					contextTruncated = true
@@ -819,7 +834,11 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 							_ = a.sessionManager.SaveAfterMessage()
 						}
 					}
-					removed := a.contextManager.EmergencyTruncate()
+					removed, compactErr := a.contextManager.EmergencyTruncateWithContext(ctx)
+					if compactErr != nil {
+						err = compactErr
+						break
+					}
 					if removed > 0 {
 						a.safeSendToProgram(ui.StatusUpdateMsg{
 							Type:    ui.StatusRetry,
@@ -867,16 +886,31 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 			break
 		}
 
-		// Context too long — emergency truncate and retry (once only)
+		// Recover context with a guided summary, then retry at most once.
 		if client.IsContextTooLongError(err) && a.contextManager != nil && !contextTruncated {
 			contextTruncated = true
 			if a.executor != nil {
 				a.executor.SetSideEffectDedup(true)
 			}
-			removed := a.contextManager.EmergencyTruncate()
+			recovery, compactErr := a.contextManager.RecoverFromContextLimit(ctx)
+			if compactErr != nil {
+				// A refused recovery must surface the original provider error;
+				// neither truncation nor another request may bypass the hook.
+				if !errors.Is(compactErr, appcontext.ErrCompactionBlocked) {
+					err = errors.Join(err, compactErr)
+				}
+				break
+			}
+			if !recovery.Changed {
+				break
+			}
+			action := "compacted"
+			if recovery.Summarized {
+				action = "summarized"
+			}
 			a.safeSendToProgram(ui.StatusUpdateMsg{
 				Type:    ui.StatusRetry,
-				Message: fmt.Sprintf("Context too long — truncated %d messages, retrying", removed),
+				Message: fmt.Sprintf("Context too long — %s %d messages, retrying", action, recovery.Removed),
 				Details: map[string]any{"attempt": 1, "maxAttempts": 1},
 			})
 			continue
@@ -1640,7 +1674,7 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 	a.safeSendToProgram(ui.ResponseDoneMsg{})
 
 	// Send response metadata with the cost already committed above.
-	metadataModel := a.config.Model.Name
+	metadataModel := a.turnPrimaryModel()
 	metadataProvider := ""
 	fallbackUsed := false
 	if turnUsage.samples > 0 && a.executor != nil {

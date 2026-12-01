@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+
+	"gokin/internal/securefs"
 )
 
 // PathValidator validates file paths to prevent directory traversal attacks.
@@ -25,6 +27,7 @@ type PathValidator struct {
 
 	// allowSymlinks is set once and never changes, so it needs no guard.
 	allowSymlinks bool
+	baseDir       string
 }
 
 // AllowedDirs returns a snapshot for OS sandbox launch scopes.
@@ -50,6 +53,16 @@ func NewPathValidator(allowedDirs []string, allowSymlinks bool) *PathValidator {
 		allowedDirs:   normalizeAllowedDirs(allowedDirs),
 		allowSymlinks: allowSymlinks,
 	}
+}
+
+// NewWorkspacePathValidator anchors relative paths to the tool's workspace.
+// Additional directory grants change the allowed set without moving its base.
+func NewWorkspacePathValidator(workDir string, allowedDirs []string, allowSymlinks bool) *PathValidator {
+	validator := NewPathValidator(allowedDirs, allowSymlinks)
+	if workDir != "" {
+		validator.baseDir = normalizeAllowedDirs([]string{workDir})[0]
+	}
+	return validator
 }
 
 func normalizeAllowedDirs(dirs []string) []string {
@@ -81,6 +94,12 @@ func (v *PathValidator) Validate(path string) (string, error) {
 
 	// Clean the path
 	cleanPath := filepath.Clean(path)
+	if v.baseDir != "" && !filepath.IsAbs(cleanPath) {
+		if filepath.VolumeName(cleanPath) != "" {
+			return "", fmt.Errorf("a drive-relative path has no workspace base")
+		}
+		cleanPath = filepath.Join(v.baseDir, cleanPath)
+	}
 
 	// Convert to absolute path for validation
 	absPath, err := filepath.Abs(cleanPath)
@@ -335,6 +354,9 @@ func IsBlockedWritePath(path string) error {
 	// that can point to a directory with malicious hooks).
 	if strings.Contains(cleanPath, gitComponent) || strings.HasSuffix(cleanPath, gitSuffix) {
 		return fmt.Errorf("writing to .git/ directory is blocked for security reasons")
+	}
+	if dir, err := securefs.WorktreeOwnerStorageDir(); err == nil && pathWithin(cleanPath, dir) {
+		return fmt.Errorf("writing to the worktree owner store is blocked")
 	}
 	return nil
 }

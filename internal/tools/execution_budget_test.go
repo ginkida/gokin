@@ -29,6 +29,31 @@ func TestContextWithMaxBudgetUSDIsInvocationScoped(t *testing.T) {
 	}
 }
 
+func TestSDKQueryBudgetSharesSpendAndRotatesOnClear(t *testing.T) {
+	query := ContextWithSDKQueryBudget(t.Context(), 1)
+	first := ContextWithSDKTurnBudget(query, 1)
+	firstLedger, _ := InvocationBudgetLedgerFromContext(first)
+	firstLedger.AddSpend(1)
+
+	second := ContextWithSDKTurnBudget(query, 1)
+	secondLedger, _ := InvocationBudgetLedgerFromContext(second)
+	if firstLedger != secondLedger || !errors.Is(secondLedger.BeginRound(second), ErrBudgetExceeded) {
+		t.Fatal("next turn regained the SDK query allowance")
+	}
+
+	ResetSDKQueryBudget(second)
+	next := ContextWithSDKTurnBudget(query, 1)
+	nextLedger, _ := InvocationBudgetLedgerFromContext(next)
+	firstLedger.AddSpend(0.25)
+	if limit, spent := nextLedger.Snapshot(); limit != 1 || spent != 0 {
+		t.Fatalf("new budget inherited spend from old turn: limit=%v spent=%v", limit, spent)
+	}
+	if err := nextLedger.BeginRound(next); err != nil {
+		t.Fatal(err)
+	}
+	nextLedger.EndRound()
+}
+
 func TestInvocationBudgetLedgerRoundLeaseIsCancellableAndReusable(t *testing.T) {
 	ctx := ContextWithMaxBudgetUSD(context.Background(), 1)
 	ledger, ok := InvocationBudgetLedgerFromContext(ctx)

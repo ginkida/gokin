@@ -7,6 +7,8 @@ import (
 	"gokin/internal/pluginpolicy"
 	"os"
 	"path/filepath"
+
+	"gokin/internal/claudesources"
 )
 
 // PreviewClaudePluginInstalls reads pending installed versions through a
@@ -23,10 +25,12 @@ func (m *Manager) PreviewClaudePluginInstalls() (*Manager, error) {
 	directories := append([]string(nil), m.claudePluginDirs...)
 	repositories := append([]string(nil), m.claudeRepositoryDirs...)
 	secrets := m.claudeSecretOptions
+	sources := m.claudeSettingSources
 	m.claudeMu.Unlock()
 	preview := NewManager(false, project)
 	preview.ConfigureClaudeManagedSettings(managed)
 	preview.ConfigureClaudeSettings(project, user, trusted)
+	preview.ConfigureClaudeSettingSources(sources)
 	preview.ConfigureClaudeRepositoryDirs(repositories)
 	if disabled {
 		preview.DisableClaudePlugins()
@@ -91,7 +95,7 @@ func (m *Manager) pinClaudePluginInstalls(cachedOnly bool) error {
 			}
 			best, rank := -1, 0
 			for i, record := range records {
-				candidateRank, err := m.claudePluginInstallRank(record)
+				candidateRank, err := m.claudePluginInstallRank(record, false)
 				if err != nil {
 					return err
 				}
@@ -111,10 +115,8 @@ func (m *Manager) pinClaudePluginInstalls(cachedOnly bool) error {
 	// New ordinary declarations belong to the next explicit reload. Remember
 	// existing declarations on explicit reload, where missing plugins fail closed.
 	// Cache-only startup selects just the available copies for this session.
-	paths := []string{filepath.Join(m.claudeUserDir, "settings.json")}
-	paths = append(paths, m.claudeProjectSettingsPaths()...)
-	for _, path := range paths {
-		settings, err := readClaudeSettings(path)
+	for _, source := range m.claudeOrdinarySettings(m.claudeProjectRoots()) {
+		settings, err := readClaudeSettings(source.path)
 		if err != nil {
 			return err
 		}
@@ -135,7 +137,7 @@ func (m *Manager) pinClaudePluginInstalls(cachedOnly bool) error {
 			}
 			pinnedFlags[id] = on
 		}
-		if path == filepath.Join(m.claudeUserDir, "settings.json") && fields.pluginConfigs != nil {
+		if source.provenance == "claude:user" && fields.pluginConfigs != nil {
 			var configs map[string]any
 			if err := fields.pluginConfigs.Decode(&configs); err != nil {
 				return err
@@ -238,17 +240,27 @@ func (m *Manager) keepPinnedPluginFlags(flags map[string]bool, managed bool) {
 
 // Callers hold claudeMu. Cache pinning and runtime discovery must select the
 // same effective scope, including trust and repository membership.
-func (m *Manager) claudePluginInstallRank(record claudePluginInstall) (int, error) {
+func (m *Manager) claudePluginInstallRank(record claudePluginInstall, managed bool) (int, error) {
 	switch record.Scope {
 	case "user":
-		return 1, nil
+		if managed || m.claudeSettingSources.IncludesName(record.Scope) {
+			return 1, nil
+		}
 	case "project":
-		if m.claudeMatchesProject(record.ProjectPath) {
+		if m.claudeSettingSources.IncludesName(record.Scope) && m.claudeMatchesProject(record.ProjectPath) {
 			return 2, nil
 		}
 	case "local":
-		if m.claudeMatchesProject(record.ProjectPath) {
-			return 3, nil
+		if m.claudeSettingSources.Includes(claudesources.Local) {
+			for _, project := range m.claudeProjectRoots() {
+				paths := claudesources.LocalSettingsPaths(project)
+				if len(paths) > 1 && samePluginProject(record.ProjectPath, filepath.Dir(filepath.Dir(paths[len(paths)-1]))) {
+					return 4, nil
+				}
+			}
+			if m.claudeMatchesProject(record.ProjectPath) {
+				return 3, nil
+			}
 		}
 	default:
 		return 0, fmt.Errorf("unsupported plugin install scope %q", record.Scope)

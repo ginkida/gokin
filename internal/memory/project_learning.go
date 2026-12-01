@@ -89,8 +89,15 @@ func NewProjectLearning(projectRoot string) (*ProjectLearning, error) {
 	gokinDir := filepath.Join(projectRoot, ".gokin")
 	path := filepath.Join(gokinDir, "learning.yaml")
 	markdownPath := filepath.Join(gokinDir, "project-memory.md")
-	if err := ensureProjectLearningStorage(gokinDir, path, markdownPath); err != nil {
-		return nil, err
+	// An existing workspace without learning storage stays untouched until
+	// the first write. This also lets a newly created checkout remain empty.
+	_, storageErr := os.Lstat(gokinDir)
+	root, rootErr := os.Stat(projectRoot)
+	initializeOnWrite := errors.Is(storageErr, os.ErrNotExist) && rootErr == nil && root.IsDir()
+	if !initializeOnWrite {
+		if err := ensureProjectLearningStorage(gokinDir, path, markdownPath); err != nil {
+			return nil, err
+		}
 	}
 
 	pl := &ProjectLearning{
@@ -102,14 +109,16 @@ func NewProjectLearning(projectRoot string) (*ProjectLearning, error) {
 	}
 
 	// Load existing data
-	if err := pl.load(); err != nil && !errors.Is(err, os.ErrNotExist) {
-		var storageErr *projectLearningStorageError
-		if errors.As(err, &storageErr) {
-			return nil, err
-		}
-		// Non-fatal: start fresh if load fails
-		pl.data = &ProjectData{
-			Preferences: make(map[string]string),
+	if !initializeOnWrite {
+		if err := pl.load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+			var storageErr *projectLearningStorageError
+			if errors.As(err, &storageErr) {
+				return nil, err
+			}
+			// Non-fatal: start fresh if load fails
+			pl.data = &ProjectData{
+				Preferences: make(map[string]string),
+			}
 		}
 	}
 

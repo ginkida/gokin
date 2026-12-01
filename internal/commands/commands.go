@@ -240,6 +240,8 @@ func NewHandler() *Handler {
 	// Register built-in commands
 	h.Register(&HelpCommand{handler: h})
 	h.Register(&ClearCommand{})
+	h.Register(&ExitCommand{})
+	h.Register(&SSHWorkspaceCommand{})
 	h.Register(&CompactCommand{})
 	h.Register(&SaveCommand{})
 	h.Register(&ResumeCommand{})

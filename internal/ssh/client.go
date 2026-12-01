@@ -30,6 +30,11 @@ type SSHConfig struct {
 	Password       string // Fallback if no key
 	Timeout        time.Duration
 	KnownHostsPath string
+	// SystemSSH delegates config, agent and jump-host support to OpenSSH.
+	// Zero-valued Port/User/KeyPath then inherit the user's SSH configuration.
+	SystemSSH  bool
+	ConfigPath string // optional explicit trusted SSH config; never model-supplied
+	system     *systemSettings
 }
 
 // DefaultSSHConfig returns a configuration with sensible defaults.
@@ -53,15 +58,22 @@ func DefaultSSHConfig() *SSHConfig {
 
 // SSHClient manages SSH connections.
 type SSHClient struct {
-	config      *SSHConfig
-	conn        *ssh.Client
-	mu          sync.Mutex
-	lastUseNano atomic.Int64 // Unix nano, accessed without mu
+	config           *SSHConfig
+	conn             *ssh.Client
+	native           *systemClient
+	retired          bool
+	mu               sync.Mutex
+	lastUseNano      atomic.Int64 // Unix nano, accessed without mu
+	latestResolution uint64       // guarded by the owning SessionManager mutex
 }
 
 // NewSSHClient creates a new SSH client.
 func NewSSHClient(config *SSHConfig) *SSHClient {
-	c := &SSHClient{config: config}
+	snapshot := *config
+	c := &SSHClient{config: &snapshot}
+	if snapshot.system != nil {
+		c.latestResolution = snapshot.system.resolution
+	}
 	c.lastUseNano.Store(time.Now().UnixNano())
 	return c
 }
@@ -70,6 +82,24 @@ func NewSSHClient(config *SSHConfig) *SSHClient {
 func (c *SSHClient) Connect(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.retired {
+		return fmt.Errorf("SSH session was closed or replaced")
+	}
+	if c.config.SystemSSH {
+		if c.native != nil && c.native.alive() {
+			return nil
+		}
+		if c.native != nil {
+			c.native.close()
+			c.native = nil
+		}
+		var err error
+		c.native, err = connectSystem(ctx, c.config)
+		if err == nil {
+			c.lastUseNano.Store(time.Now().UnixNano())
+		}
+		return err
+	}
 
 	if c.conn != nil {
 		// Check if connection is still alive
@@ -89,21 +119,44 @@ func (c *SSHClient) Connect(ctx context.Context) error {
 		return fmt.Errorf("failed to build SSH config: %w", err)
 	}
 
+	// ClientConfig.Timeout is only honored by ssh.Dial, not NewClientConn.
+	// Bound both the TCP dial and handshake, and close the socket on explicit
+	// cancellation so a peer that never sends its SSH banner cannot pin us.
+	connectCtx := ctx
+	if c.config.Timeout > 0 {
+		var cancel context.CancelFunc
+		connectCtx, cancel = context.WithTimeout(ctx, c.config.Timeout)
+		defer cancel()
+	}
+
 	// Dial with timeout
-	addr := fmt.Sprintf("%s:%d", c.config.Host, c.config.Port)
+	addr := net.JoinHostPort(c.config.Host, fmt.Sprint(c.config.Port))
 	logging.Info("connecting to SSH", "addr", addr, "user", c.config.User)
 
 	// Create connection with context deadline
 	var conn net.Conn
 	dialer := &net.Dialer{Timeout: c.config.Timeout}
 
-	conn, err = dialer.DialContext(ctx, "tcp", addr)
+	conn, err = dialer.DialContext(connectCtx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("failed to connect to %s: %w", addr, err)
 	}
 
-	// Perform SSH handshake
+	watchDone := make(chan struct{})
+	stopWatch := context.AfterFunc(connectCtx, func() {
+		_ = conn.Close()
+		close(watchDone)
+	})
+	// Perform SSH handshake. Join a fired cancellation callback before publishing
+	// the connection, so it cannot close a successfully pooled client later.
 	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, sshConfig)
+	if !stopWatch() {
+		<-watchDone
+	}
+	if connectCtx.Err() != nil {
+		_ = conn.Close()
+		return fmt.Errorf("SSH handshake failed: %w", connectCtx.Err())
+	}
 	if err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("SSH handshake failed: %w", err)
@@ -179,22 +232,18 @@ func (c *SSHClient) buildSSHConfig() (*ssh.ClientConfig, error) {
 	}, nil
 }
 
-// buildHostKeyCallback creates a host key callback using known_hosts file.
-// Falls back to InsecureIgnoreHostKey if known_hosts file is not available.
+// buildHostKeyCallback requires a readable known_hosts file. An unavailable or
+// malformed trust store must never silently disable server authentication.
 func (c *SSHClient) buildHostKeyCallback() (ssh.HostKeyCallback, error) {
-	if c.config.KnownHostsPath != "" {
-		khPath := expandPath(c.config.KnownHostsPath)
-		if _, err := os.Stat(khPath); err == nil {
-			callback, err := knownhosts.New(khPath)
-			if err != nil {
-				logging.Warn("failed to parse known_hosts, falling back to insecure", "path", khPath, "error", err)
-				return ssh.InsecureIgnoreHostKey(), nil
-			}
-			return callback, nil
-		}
-		logging.Warn("known_hosts file not found, host key verification disabled", "path", khPath)
+	if strings.TrimSpace(c.config.KnownHostsPath) == "" {
+		return nil, fmt.Errorf("known_hosts path is required for SSH host key verification")
 	}
-	return ssh.InsecureIgnoreHostKey(), nil
+	khPath := expandPath(c.config.KnownHostsPath)
+	callback, err := knownhosts.New(khPath)
+	if err != nil {
+		return nil, fmt.Errorf("cannot load known_hosts %q: %w; verify the server fingerprint and add its key before connecting", khPath, err)
+	}
+	return callback, nil
 }
 
 // maxCapturedOutputBytes bounds how much of a remote command's stdout/stderr
@@ -240,7 +289,16 @@ func (c *SSHClient) Execute(ctx context.Context, command string) (string, int, e
 
 	c.mu.Lock()
 	conn := c.conn
+	native := c.native
 	c.mu.Unlock()
+	if native != nil {
+		output, code, err := native.execute(ctx, command)
+		c.lastUseNano.Store(time.Now().UnixNano())
+		return output, code, err
+	}
+	if conn == nil {
+		return "", -1, fmt.Errorf("SSH connection is closed")
+	}
 
 	session, err := conn.NewSession()
 	if err != nil {
@@ -288,22 +346,58 @@ func (c *SSHClient) Execute(ctx context.Context, command string) (string, int, e
 	}
 }
 
+func (c *SSHClient) newSFTP(ctx context.Context) (*sftp.Client, func(), error) {
+	c.mu.Lock()
+	conn, native := c.conn, c.native
+	c.mu.Unlock()
+	if native != nil {
+		return native.sftp(ctx)
+	}
+	if conn == nil {
+		return nil, nil, fmt.Errorf("SSH connection is closed")
+	}
+	// Closing the Go session also bounds subsystem negotiation and transfers,
+	// which sftp.NewClient by itself cannot cancel.
+	session, err := conn.NewSession()
+	if err != nil {
+		return nil, nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { session.Close() })
+	cleanup := func() { stop(); session.Close() }
+	input, err := session.StdinPipe()
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	output, err := session.StdoutPipe()
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	if err := session.RequestSubsystem("sftp"); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	client, err := sftp.NewClientPipe(output, input)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return client, func() { cleanup(); client.Close() }, nil
+}
+
 // Upload copies a local file to remote host via SFTP.
 func (c *SSHClient) Upload(ctx context.Context, localPath, remotePath string) error {
 	if err := c.Connect(ctx); err != nil {
 		return err
 	}
 
-	c.mu.Lock()
-	conn := c.conn
-	c.mu.Unlock()
-
 	// Create SFTP client
-	sftpClient, err := sftp.NewClient(conn)
+	sftpClient, cleanup, err := c.newSFTP(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to create SFTP client: %w", err)
 	}
-	defer sftpClient.Close()
+	defer cleanup()
 
 	// Open local file
 	localFile, err := os.Open(expandPath(localPath))
@@ -347,16 +441,12 @@ func (c *SSHClient) Download(ctx context.Context, remotePath, localPath string) 
 		return err
 	}
 
-	c.mu.Lock()
-	conn := c.conn
-	c.mu.Unlock()
-
 	// Create SFTP client
-	sftpClient, err := sftp.NewClient(conn)
+	sftpClient, cleanup, err := c.newSFTP(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to create SFTP client: %w", err)
 	}
-	defer sftpClient.Close()
+	defer cleanup()
 
 	// Open remote file
 	remoteFile, err := sftpClient.Open(remotePath)
@@ -398,6 +488,24 @@ func (c *SSHClient) Download(ctx context.Context, remotePath, localPath string) 
 func (c *SSHClient) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.closeLocked()
+}
+
+// retire closes a pooled client permanently. Another operation may still
+// have a pointer to it after the pool switches to a new configuration.
+func (c *SSHClient) retire() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.retired = true
+	return c.closeLocked()
+}
+
+func (c *SSHClient) closeLocked() error {
+	if c.native != nil {
+		err := c.native.close()
+		c.native = nil
+		return err
+	}
 
 	if c.conn != nil {
 		err := c.conn.Close()
@@ -411,6 +519,9 @@ func (c *SSHClient) Close() error {
 func (c *SSHClient) IsConnected() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.native != nil {
+		return c.native.done != nil && c.native.alive()
+	}
 
 	if c.conn == nil {
 		return false
@@ -428,7 +539,18 @@ func (c *SSHClient) LastUse() time.Time {
 
 // SessionKey returns a unique key for this session.
 func (c *SSHClient) SessionKey() string {
-	return fmt.Sprintf("%s@%s:%d", c.config.User, c.config.Host, c.config.Port)
+	_, user, port := c.config.Destination()
+	return fmt.Sprintf("%s@%s:%d", user, c.config.Host, port)
+}
+
+// CommandInDirectory starts a POSIX command in dir. A failed cd stops the
+// whole command, including any later shell statements.
+func CommandInDirectory(dir, command string) string {
+	if dir == "" {
+		return command
+	}
+	quoted := "'" + strings.ReplaceAll(dir, "'", "'\\''") + "'"
+	return "cd " + quoted + " || exit $?\n" + command
 }
 
 // expandPath expands ~ to home directory.

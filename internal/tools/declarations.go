@@ -1010,24 +1010,7 @@ func GitCommitToolDeclaration() *genai.FunctionDeclaration {
 
 // SSHToolDeclaration returns the declaration for the ssh tool.
 func SSHToolDeclaration() *genai.FunctionDeclaration {
-	return &genai.FunctionDeclaration{
-		Name:        "ssh",
-		Description: "Executes a command on a remote server via SSH.",
-		Parameters: &genai.Schema{
-			Type: genai.TypeObject,
-			Properties: map[string]*genai.Schema{
-				"host": {
-					Type:        genai.TypeString,
-					Description: "The remote host (user@host or host)",
-				},
-				"command": {
-					Type:        genai.TypeString,
-					Description: "The command to execute",
-				},
-			},
-			Required: []string{"host", "command"},
-		},
-	}
+	return NewSSHTool().Declaration()
 }
 
 // CoordinateToolDeclaration returns the declaration for the coordinate tool.
@@ -1181,6 +1164,7 @@ func getAllDeclarationsForWorkDir(workDir string) map[string]*genai.FunctionDecl
 		"read":                 NewReadTool(workDir).Declaration(),
 		"write":                NewWriteTool(workDir).Declaration(),
 		"edit":                 NewEditTool(workDir).Declaration(),
+		"notebook_edit":        NewNotebookEditTool(workDir).Declaration(),
 		"bash":                 NewBashTool(workDir).Declaration(),
 		"glob":                 NewGlobTool(workDir).Declaration(),
 		"grep":                 NewGrepTool(workDir).Declaration(),
@@ -1220,7 +1204,7 @@ func getAllDeclarationsForWorkDir(workDir string) map[string]*genai.FunctionDecl
 		"git_status":           NewGitStatusTool(workDir).Declaration(),
 		"git_add":              NewGitAddTool(workDir).Declaration(),
 		"git_commit":           NewGitCommitTool(workDir).Declaration(),
-		"ssh":                  NewSSHTool().Declaration(),
+		"ssh":                  SSHToolDeclaration(),
 		"coordinate":           NewCoordinateTool().Declaration(),
 		"shared_memory":        NewSharedMemoryTool().Declaration(),
 		"update_scratchpad":    NewUpdateScratchpadTool(nil).Declaration(),

@@ -4,14 +4,18 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 // ---------------------------------------------------------------------------
@@ -22,10 +26,16 @@ import (
 // It supports exec requests (with a customizable handler) and the SFTP
 // subsystem (via sftp.InMemHandler with a shared in-memory filesystem).
 type testSSHServer struct {
-	listener net.Listener
-	config   *ssh.ServerConfig
-	sftpH    sftp.Handlers
-	execFn   func(ch ssh.Channel, cmd string) int
+	listener       net.Listener
+	config         *ssh.ServerConfig
+	sftpH          sftp.Handlers
+	execFn         func(ch ssh.Channel, cmd string) int
+	knownHostsPath string
+	connections    atomic.Int32
+	active         atomic.Int32
+	forwarded      atomic.Int32
+	allowForward   bool
+	stallSFTP      bool
 }
 
 type testServerOpt func(*testSSHServer)
@@ -53,11 +63,17 @@ func newTestSSHServer(t *testing.T, opts ...testServerOpt) *testSSHServer {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
+	t.Cleanup(func() { lis.Close() })
+	knownHostsPath := filepath.Join(t.TempDir(), "known_hosts")
+	if err := os.WriteFile(knownHostsPath, []byte(knownhosts.Line([]string{lis.Addr().String()}, signer.PublicKey())+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 
 	ts := &testSSHServer{
-		listener: lis,
-		config:   config,
-		sftpH:    sftp.InMemHandler(),
+		listener:       lis,
+		config:         config,
+		sftpH:          sftp.InMemHandler(),
+		knownHostsPath: knownHostsPath,
 		execFn: func(ch ssh.Channel, cmd string) int {
 			ch.Write([]byte("ok\n"))
 			return 0
@@ -68,7 +84,6 @@ func newTestSSHServer(t *testing.T, opts ...testServerOpt) *testSSHServer {
 	}
 
 	go ts.serve()
-	t.Cleanup(func() { lis.Close() })
 	return ts
 }
 
@@ -93,9 +108,16 @@ func (ts *testSSHServer) handleConn(nConn net.Conn) {
 		return
 	}
 	defer conn.Close()
+	ts.connections.Add(1)
+	ts.active.Add(1)
+	defer ts.active.Add(-1)
 	go ssh.DiscardRequests(reqs)
 
 	for newCh := range chans {
+		if newCh.ChannelType() == "direct-tcpip" && ts.allowForward {
+			go ts.handleForward(newCh)
+			continue
+		}
 		if newCh.ChannelType() != "session" {
 			newCh.Reject(ssh.UnknownChannelType, "only session")
 			continue
@@ -106,6 +128,37 @@ func (ts *testSSHServer) handleConn(nConn net.Conn) {
 		}
 		go ts.handleSession(ch, chReqs)
 	}
+}
+
+func (ts *testSSHServer) handleForward(request ssh.NewChannel) {
+	var target struct {
+		Host       string
+		Port       uint32
+		OriginHost string
+		OriginPort uint32
+	}
+	if ssh.Unmarshal(request.ExtraData(), &target) != nil || net.ParseIP(target.Host) == nil || !net.ParseIP(target.Host).IsLoopback() {
+		request.Reject(ssh.Prohibited, "test forwards only loopback")
+		return
+	}
+	remote, err := net.DialTimeout("tcp", net.JoinHostPort(target.Host, fmt.Sprint(target.Port)), time.Second)
+	if err != nil {
+		request.Reject(ssh.ConnectionFailed, "unavailable")
+		return
+	}
+	defer remote.Close()
+	channel, reqs, err := request.Accept()
+	if err != nil {
+		return
+	}
+	defer channel.Close()
+	ts.forwarded.Add(1)
+	go ssh.DiscardRequests(reqs)
+	done := make(chan struct{})
+	go func() { io.Copy(remote, channel); remote.Close(); close(done) }()
+	io.Copy(channel, remote)
+	channel.Close()
+	<-done
 }
 
 func (ts *testSSHServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
@@ -126,6 +179,10 @@ func (ts *testSSHServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request)
 			ssh.Unmarshal(req.Payload, &payload)
 			if payload.Name == "sftp" {
 				req.Reply(true, nil)
+				if ts.stallSFTP {
+					io.Copy(io.Discard, ch)
+					return
+				}
 				sftp.NewRequestServer(ch, ts.sftpH).Serve()
 				return
 			}
@@ -139,11 +196,12 @@ func (ts *testSSHServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request)
 
 func testClientConfig(ts *testSSHServer) *SSHConfig {
 	return &SSHConfig{
-		Host:     "127.0.0.1",
-		Port:     ts.port(),
-		User:     "test",
-		Password: "test",
-		Timeout:  5 * time.Second,
+		Host:           "127.0.0.1",
+		Port:           ts.port(),
+		User:           "test",
+		Password:       "test",
+		Timeout:        5 * time.Second,
+		KnownHostsPath: ts.knownHostsPath,
 	}
 }
 

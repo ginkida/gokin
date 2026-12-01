@@ -2,12 +2,14 @@ package chat
 
 import "slices"
 
-// SessionRunPolicy records limits, never invocation pre-approvals. A nil
-// ToolCeiling is unrestricted; an empty non-nil ceiling permits no tools.
+// SessionRunPolicy records capability limits. Nil ceilings are unrestricted,
+// and empty non-nil ceilings permit no tools or subagent types respectively.
 type SessionRunPolicy struct {
-	ToolCeiling    []string `json:"tool_ceiling"`
-	DeniedRules    []string `json:"denied_rules,omitempty"`
-	PermissionMode string   `json:"permission_mode"`
+	ToolCeiling     []string `json:"tool_ceiling"`
+	SubagentCeiling []string `json:"subagent_ceiling"`
+	DeniedRules     []string `json:"denied_rules,omitempty"`
+	PermissionMode  string   `json:"permission_mode"`
+	MainAgent       string   `json:"main_agent,omitempty"`
 }
 
 func CloneRunPolicy(policy *SessionRunPolicy) *SessionRunPolicy {
@@ -16,6 +18,7 @@ func CloneRunPolicy(policy *SessionRunPolicy) *SessionRunPolicy {
 	}
 	copy := *policy
 	copy.ToolCeiling = slices.Clone(policy.ToolCeiling)
+	copy.SubagentCeiling = slices.Clone(policy.SubagentCeiling)
 	copy.DeniedRules = slices.Clone(policy.DeniedRules)
 	return &copy
 }

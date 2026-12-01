@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"gokin/internal/claudesources"
 	"gokin/internal/client"
 	"gokin/internal/config"
 	"gokin/internal/donegate"
@@ -151,6 +153,7 @@ type Runner struct {
 
 	// Workspace isolation for supported sub-agents
 	workspaceIsolationEnabled bool
+	workspaceBaseRef          claudesources.WorktreeBaseRef
 	workspaceReviewHandler    func(context.Context, []WorkspaceChangePreview) ([]string, error)
 
 	// Rate limiting callback (adaptive)
@@ -243,6 +246,7 @@ type runnerAgentDeps struct {
 	exampleStore        ExampleStoreInterface
 	promptOptimizer     *PromptOptimizer
 	workspaceIsolation  bool
+	workspaceBaseRef    claudesources.WorktreeBaseRef
 	doneGatePolicy      *donegate.Policy
 }
 
@@ -721,6 +725,12 @@ func (r *Runner) SetWorkspaceIsolationEnabled(enabled bool) {
 	r.mu.Unlock()
 }
 
+func (r *Runner) SetWorkspaceBaseRef(base claudesources.WorktreeBaseRef) {
+	r.mu.Lock()
+	r.workspaceBaseRef = base
+	r.mu.Unlock()
+}
+
 // SetDoneGateConfig applies the foreground done-gate config to future
 // sub-agents. Existing agents keep their snapshot.
 func (r *Runner) SetDoneGateConfig(cfg config.DoneGateConfig) {
@@ -853,6 +863,7 @@ func (r *Runner) snapshotAgentDeps() runnerAgentDeps {
 		exampleStore:        r.exampleStore,
 		promptOptimizer:     r.promptOptimizer,
 		workspaceIsolation:  r.workspaceIsolationEnabled,
+		workspaceBaseRef:    r.workspaceBaseRef,
 		doneGatePolicy:      r.doneGatePolicy,
 	}
 }
@@ -890,6 +901,18 @@ func (r *Runner) newConfiguredAgent(
 	model string,
 	perms *permission.Manager,
 ) *Agent {
+	return r.configureAgent(ctx, deps, agentType, maxTurns, model, perms, nil)
+}
+
+func (r *Runner) configureAgent(
+	ctx context.Context,
+	deps runnerAgentDeps,
+	agentType string,
+	maxTurns int,
+	model string,
+	perms *permission.Manager,
+	savedWorktree *agentWorktreeState,
+) *Agent {
 	agentBaseRegistry := deps.baseRegistry
 	agentWorkDir := strings.TrimSpace(deps.workDir)
 	agentClient := deps.client
@@ -905,9 +928,33 @@ func (r *Runner) newConfiguredAgent(
 			deps.baseRegistry, "", parentToolCeiling)
 	}
 
-	isolationMode := resolveWorkspaceIsolationMode(agentType, deps)
+	var definition *DynamicAgentType
+	if deps.typeRegistry != nil {
+		definition, _ = deps.typeRegistry.GetDynamic(agentType)
+	}
+	allowedTools := AgentType(agentType).AllowedTools()
+	if definition != nil {
+		allowedTools = definition.AllowedTools
+		if definition.claudeDefinition || definition.plugin != nil {
+			allowedTools, _ = claudeAgentToolNames(definition, agentBaseRegistry)
+		}
+	}
+	isolationMode := resolveWorkspaceIsolationMode(allowedTools, deps)
+	if savedWorktree != nil || tools.TaskWorktreeRequested(ctx) || (definition != nil && definition.Isolation == "worktree") {
+		isolationMode = workspaceIsolationWorktree
+	}
 	if isolationMode != workspaceIsolationDisabled {
-		ws, err := prepareIsolatedWorkspace(agentWorkDir, isolationMode)
+		var ws *isolatedWorkspace
+		var err error
+		if savedWorktree != nil {
+			ws, err = restoreAgentWorktree(ctx, agentWorkDir, savedWorktree)
+		}
+		if ws == nil && err == nil && isolationMode == workspaceIsolationWorktree {
+			ws, err = createHookWorktree(ctx, deps.hooks, agentWorkDir)
+		}
+		if ws == nil && err == nil {
+			ws, err = prepareIsolatedWorkspace(ctx, agentWorkDir, isolationMode, deps.workspaceBaseRef)
+		}
 		if err != nil {
 			isolationErr = fmt.Errorf("workspace isolation failed: %w", err)
 			logging.Debug("failed to prepare isolated workspace", "agent_type", agentType, "workdir", agentWorkDir, "mode", isolationMode, "error", err)
@@ -925,49 +972,43 @@ func (r *Runner) newConfiguredAgent(
 			r.mu.RLock()
 			grants := append([]string(nil), r.grantedDirs...)
 			r.mu.RUnlock()
-			if len(grants) > 0 {
+			if len(grants) > 0 && isolationMode != workspaceIsolationWorktree {
 				tools.SetAllowedDirsOnRegistry(agentBaseRegistry, grants)
 			}
 		}
 	}
 
 	var agent *Agent
-	if deps.typeRegistry != nil {
-		if dynType, ok := deps.typeRegistry.GetDynamic(agentType); ok {
-			agent = NewAgentWithDynamicType(
-				dynType,
-				agentClient,
-				agentBaseRegistry,
-				agentWorkDir,
-				maxTurns,
-				model,
-				perms,
-				deps.ctxCfg,
-			)
-		}
+	if definition != nil {
+		agent = NewAgentWithDynamicType(
+			definition, agentClient, agentBaseRegistry, agentWorkDir, maxTurns, model, perms, deps.ctxCfg,
+		)
 	}
 	if agent == nil {
-		agent = NewAgent(
-			// Preserve an unknown name as a zero-tool AgentType instead of
-			// ParseAgentType's historical general-agent fallback. TaskTool
-			// rejects unknown names before this point; this defense in depth
-			// prevents a concurrent registry removal or direct caller typo from
-			// silently widening authority to every tool.
-			AgentType(agentType),
-			agentClient,
-			agentBaseRegistry,
-			agentWorkDir,
-			maxTurns,
-			model,
-			perms,
-			deps.ctxCfg,
-		)
-		if strings.Contains(agentType, ":") {
-			agent.definitionError = fmt.Errorf("plugin agent %q is unavailable", agentType)
+		kind := AgentType(agentType)
+		if ParseAgentType(agentType) != kind {
+			// A catalog entry may disappear between Task validation and
+			// dispatch or while a persisted agent is waiting to resume.
+			agent = NewAgent(kind, agentClient, tools.NewRegistry(), agentWorkDir, maxTurns, model, perms, deps.ctxCfg)
+			agent.definitionError = fmt.Errorf("agent type %q is unavailable", agentType)
+		} else {
+			agent = NewAgent(kind, agentClient, agentBaseRegistry, agentWorkDir, maxTurns, model, perms, deps.ctxCfg)
 		}
 	}
+
 	if isolationErr != nil {
 		agent.definitionError = isolationErr
+	}
+	if isolationMode == workspaceIsolationWorktree {
+		switch {
+		case isolated != nil:
+			agent.worktreeState = &agentWorktreeState{Path: isolated.Root, BaseCommit: isolated.BaseCommit, HookCreated: isolated.Strategy == "hook_worktree"}
+		case savedWorktree != nil:
+			binding := *savedWorktree
+			agent.worktreeState = &binding
+		default:
+			agent.worktreeState = &agentWorktreeState{}
+		}
 	}
 	agent.SetModelRoundTimeout(deps.modelRoundTimeout)
 	agent.defaultDeferredSchemas = deps.deferredSchemas
@@ -1013,10 +1054,16 @@ func (r *Runner) newConfiguredAgent(
 	if isolated != nil {
 		agent.workDir = isolated.Root
 		agent.isolatedWorkspace = isolated
-		agent.SetAllowedRequestedTools(allowedRequestedToolsForIsolationMode(isolationMode))
+		if isolationMode != workspaceIsolationWorktree {
+			agent.SetAllowedRequestedTools(allowedRequestedToolsForIsolationMode(isolationMode))
+		}
 		if bt, ok := agent.registry.Get("bash"); ok {
-			if bashTool, ok := bt.(*tools.BashTool); ok && isolated.ApplyBackOnSuccess {
-				bashTool.EnableManagedWorkspaceApplyBackMode(agent.workDir)
+			if bashTool, ok := bt.(*tools.BashTool); ok {
+				if isolated.ApplyBackOnSuccess {
+					bashTool.EnableManagedWorkspaceApplyBackMode(agent.workDir)
+				} else {
+					bashTool.SetWorkspaceBoundary(agent.workDir)
+				}
 			}
 		}
 	}
@@ -1143,7 +1190,7 @@ func (r *Runner) newRestoredAgent(
 	state *AgentState,
 	perms *permission.Manager,
 ) *Agent {
-	agent := r.newConfiguredAgent(ctx, deps, string(state.Type), state.MaxTurns, state.Model, perms)
+	agent := r.configureAgent(ctx, deps, string(state.Type), state.MaxTurns, state.Model, perms, state.Worktree)
 	agent.ID = state.ID
 	return agent
 }
@@ -1188,7 +1235,7 @@ var workspaceIsolationApplyBackTools = toolNameSet(
 	"task_output",
 	"shared_memory", "update_scratchpad", "pin_context", "history_search",
 	"memory", "memorize",
-	"write", "edit", "batch", "refactor", "copy", "move", "delete", "mkdir",
+	"write", "edit", "notebook_edit", "batch", "refactor", "copy", "move", "delete", "mkdir",
 	"bash",
 )
 
@@ -1220,39 +1267,26 @@ func toolNameList(set map[string]struct{}) []string {
 	return names
 }
 
-func resolveAgentAllowedTools(agentType string, deps runnerAgentDeps) []string {
-	if deps.typeRegistry != nil {
-		if dynType, ok := deps.typeRegistry.GetDynamic(agentType); ok {
-			return dynType.AllowedTools
-		}
-	}
-	return ParseAgentType(agentType).AllowedTools()
-}
-
-func supportedWorkspaceIsolationMode(agentType string, deps runnerAgentDeps, supported map[string]struct{}, mode workspaceIsolationMode) workspaceIsolationMode {
-	if !deps.workspaceIsolation || strings.TrimSpace(deps.workDir) == "" {
-		return workspaceIsolationDisabled
-	}
-
-	allowedTools := resolveAgentAllowedTools(agentType, deps)
-	if len(allowedTools) == 0 {
-		return workspaceIsolationDisabled
-	}
-
-	for _, name := range allowedTools {
+func workspaceIsolationSupports(names []string, supported map[string]struct{}) bool {
+	for _, name := range names {
 		if _, ok := supported[name]; !ok {
-			return workspaceIsolationDisabled
+			return false
 		}
 	}
-
-	return mode
+	return true
 }
 
-func resolveWorkspaceIsolationMode(agentType string, deps runnerAgentDeps) workspaceIsolationMode {
-	if mode := supportedWorkspaceIsolationMode(agentType, deps, workspaceIsolationReadOnlyTools, workspaceIsolationReadOnly); mode != workspaceIsolationDisabled {
-		return mode
+func resolveWorkspaceIsolationMode(allowedTools []string, deps runnerAgentDeps) workspaceIsolationMode {
+	if !deps.workspaceIsolation || strings.TrimSpace(deps.workDir) == "" || len(allowedTools) == 0 {
+		return workspaceIsolationDisabled
 	}
-	return supportedWorkspaceIsolationMode(agentType, deps, workspaceIsolationApplyBackTools, workspaceIsolationApplyBack)
+	if workspaceIsolationSupports(allowedTools, workspaceIsolationReadOnlyTools) {
+		return workspaceIsolationReadOnly
+	}
+	if workspaceIsolationSupports(allowedTools, workspaceIsolationApplyBackTools) {
+		return workspaceIsolationApplyBack
+	}
+	return workspaceIsolationDisabled
 }
 
 func (r *Runner) finalizeAgentWorkspace(agent *Agent, result *AgentResult) error {
@@ -1293,6 +1327,9 @@ func (r *Runner) finalizeAgentWorkspace(agent *Agent, result *AgentResult) error
 
 	result.Metadata["isolated_workspace"] = true
 	result.Metadata["isolated_workspace_strategy"] = agent.isolatedWorkspace.Strategy
+	if agent.isolatedWorkspace.keepChanges {
+		return finalizeExplicitAgentWorktree(agent.isolatedWorkspace, result)
+	}
 	if agent.isolatedWorkspace.ApplyBackOnSuccess {
 		result.Metadata["isolated_workspace_apply_back_enabled"] = true
 	}
@@ -1407,6 +1444,29 @@ func (r *Runner) finalizeAgentWorkspace(agent *Agent, result *AgentResult) error
 	} else {
 		result.Metadata["isolated_workspace_cleaned"] = true
 	}
+	return nil
+}
+
+func finalizeExplicitAgentWorktree(workspace *isolatedWorkspace, result *AgentResult) error {
+	if workspace.Strategy == "hook_worktree" {
+		result.Metadata["isolated_workspace_dir"] = workspace.Root
+		result.Metadata["isolated_workspace_retained"] = true
+		return nil
+	}
+	changed, err := workspace.HasWorktreeChanges(context.Background())
+	if err == nil && !changed {
+		err = workspace.Cleanup()
+		if err == nil {
+			result.Metadata["isolated_workspace_cleaned"] = true
+			return nil
+		}
+	}
+	err = errors.Join(err, workspace.releaseWorktreeLock())
+	if err != nil {
+		result.Metadata["isolated_workspace_cleanup_error"] = err.Error()
+	}
+	result.Metadata["isolated_workspace_dir"] = workspace.Root
+	result.Metadata["isolated_workspace_retained"] = true
 	return nil
 }
 

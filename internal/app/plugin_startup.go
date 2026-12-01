@@ -24,7 +24,10 @@ func (b *Builder) syncStartupPlugins(userDir string, trusted bool) {
 	if b.hooksManager != nil {
 		_, managed = b.hooksManager.ClaudeSettingsDirectories()
 	}
-	manager, err := plugins.NewManager(plugins.Options{UserDir: userDir, ManagedDir: managed, WorkDir: b.workDir, Trusted: trusted})
+	manager, err := plugins.NewManager(plugins.Options{
+		UserDir: userDir, ManagedDir: managed, WorkDir: b.workDir, Trusted: trusted,
+		SettingSources: b.options.ClaudeSettingSources,
+	})
 	if err != nil {
 		b.pluginStartupSummary = "Plugin startup: " + err.Error()
 		logging.Warn("plugin startup", "error", err)

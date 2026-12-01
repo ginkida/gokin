@@ -892,7 +892,7 @@ func shouldRunDoneGateToolTests(userMessage string, toolsUsed []string, profile 
 
 func IsMutationTool(toolName string) bool {
 	switch toolName {
-	case "write", "edit", "move", "copy", "delete", "mkdir", "batch", "refactor":
+	case "write", "edit", "notebook_edit", "move", "copy", "delete", "mkdir", "batch", "refactor":
 		return true
 	default:
 		return false

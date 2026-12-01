@@ -20,6 +20,9 @@ func (a *App) commitRewindCompaction(ctx context.Context, history []*genai.Conte
 	if !a.sessionManager.PersistenceEnabled() {
 		a.sessionLeaseMu.Lock()
 		defer a.sessionLeaseMu.Unlock()
+		if err := a.compactionLineageCurrentLocked(ctx); err != nil {
+			return nil, false, err
+		}
 		committed, ok := a.session.SetHistoryIfVersionWithSkillCarry(history, version, carryAt)
 		if ok {
 			a.startSessionStartLocked("compact", false)
@@ -28,6 +31,9 @@ func (a *App) commitRewindCompaction(ctx context.Context, history []*genai.Conte
 	}
 	a.sessionLeaseMu.Lock()
 	defer a.sessionLeaseMu.Unlock()
+	if err := a.compactionLineageCurrentLocked(ctx); err != nil {
+		return nil, false, err
+	}
 	initial := a.session.GetState()
 	if initial.Version != version {
 		return nil, false, nil
@@ -53,21 +59,17 @@ func (a *App) commitRewindCompaction(ctx context.Context, history []*genai.Conte
 		return nil, false, err
 	}
 	probe.SetHistoryWithSkillCarry(history, carryAt)
-	archived, err := store.ArchiveCompaction(initial.History, probe.GetState().History)
+	archived, err := store.ArchiveCompaction(initial.History, a.session.SerializeTranscript(probe.GetHistory()))
 	if err != nil {
 		return nil, false, fmt.Errorf("preserve original context before %s: %w", reason, err)
-	}
-	history = make([]*genai.Content, len(archived))
-	for i, item := range archived {
-		history[i], err = chat.DeserializeContent(item)
-		if err != nil {
-			return nil, false, err
-		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	committed, ok := a.session.SetHistoryIfVersionWithSkillCarry(history, version, carryAt)
+	committed, ok, err := a.session.ApplyArchivedHistory(archived, version, carryAt)
+	if err != nil {
+		return nil, false, err
+	}
 	if !ok {
 		return nil, false, nil
 	}

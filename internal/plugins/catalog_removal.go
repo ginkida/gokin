@@ -132,7 +132,7 @@ func (m *Manager) stageCatalogRemovals(ctx context.Context, catalog Catalog) ([]
 			}
 			notice := removedPlugin{ID: id, Scope: scope}
 			if scope != "user" {
-				notice.ProjectPath = m.opts.WorkDir
+				notice.ProjectPath = m.scopeProjectPath(scope)
 			}
 			notices = append(notices, notice)
 			removed = append(removed, id+" ["+scope+"]")

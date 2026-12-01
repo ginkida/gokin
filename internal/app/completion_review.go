@@ -119,8 +119,12 @@ func (a *App) runCompletionReviewIfNeeded(
 
 	// A shell restoration can write a file back to HEAD, leaving it clean in
 	// Git. Keep confirmed turn writes alongside the current dirty-path list.
-	gitChangedPaths := donegate.DiscoverTouchedPaths(a.workDir)
-	gitChangedPaths = donegate.NormalizeTouchedPaths(a.workDir, append(gitChangedPaths, a.snapshotResponseMutatedPaths()...))
+	workDir := a.executor.WorkspaceBinding().WorkDir
+	if workDir == "" {
+		workDir = a.workDir
+	}
+	gitChangedPaths := pathsFromToolWorkspace(workDir, donegate.DiscoverTouchedPaths(workDir))
+	gitChangedPaths = mergeToolWorkspacePaths(a.workDir, workDir, a.snapshotResponseMutatedPaths(), gitChangedPaths)
 	falselyClaimed := donegate.DetectFalselyClaimedPaths(*response, gitChangedPaths)
 
 	ledgerSummary := a.snapshotResponseEvidence().FormatForCompletionReview()

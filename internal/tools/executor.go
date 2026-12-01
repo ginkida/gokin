@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -215,11 +216,14 @@ type ToolRegistry interface {
 type Executor struct {
 	workspaceWrites WorkspaceWriteTracker
 
-	registry  ToolRegistry
-	client    client.Client
-	workDir   string
-	timeout   time.Duration
-	timeoutMu sync.RWMutex
+	registry            ToolRegistry
+	client              client.Client
+	workspace           atomic.Pointer[ExecutorWorkspace]
+	workspaceMu         sync.Mutex
+	workspaceCalls      int
+	workspaceTransition *executorWorkspaceTransition
+	timeout             time.Duration
+	timeoutMu           sync.RWMutex
 	// toolWaitBudgetResolver overrides the outer executor deadline for tools
 	// whose dominant work is an app-owned interactive wait. A resolved
 	// non-positive budget means no executor deadline; the parent context still
@@ -242,15 +246,6 @@ type Executor struct {
 	notificationMgr  *NotificationManager     // User notifications
 	redactor         *security.SecretRedactor // Redact secrets from output
 	unrestrictedMode atomic.Bool              // Full freedom when both sandbox and permissions are off
-
-	// Out-of-workspace access gate (Claude-Code-style ask-on-access). Both nil
-	// in non-app harnesses -> gate disabled (the tool's own PathValidator still
-	// enforces default-deny). dirAccessChecker reports whether an absolute path
-	// is already inside the workspace or a granted dir; dirGrantHandler prompts
-	// the user and returns whether access is now allowed (granting propagates to
-	// the shared registry, rebuilding the live tool's validator).
-	dirAccessChecker func(path string) bool
-	dirGrantHandler  func(ctx context.Context, toolName, path string) (bool, error)
 
 	// Discuss-mode action gate (foreground interactive only). discussGate reports
 	// whether the CURRENT turn is an analysis/discussion the user has NOT yet
@@ -319,8 +314,7 @@ type Executor struct {
 	toolStatsLookup func(tool string) (p95 time.Duration, successRate float64, ok bool)
 
 	// Auto-formatter for write/edit operations
-	formatter     *Formatter
-	sandboxPolicy *security.SandboxPolicy
+	formatter *Formatter
 
 	// Delta-check guardrail for mutating operations.
 	deltaCheckEnabled     bool
@@ -387,7 +381,6 @@ type Executor struct {
 	semanticValidators *SemanticValidatorRegistry
 
 	// Smart validation: context enrichment for post-write hints.
-	contextEnricher *ContextEnricher
 
 	// Smart validation: self-review injection for multi-file mutations.
 	// selfReviewThreshold is atomic and its map reset takes mutatedFilesMu:
@@ -733,28 +726,30 @@ func (e *Executor) SetClient(c client.Client) {
 	e.clientMu.Unlock()
 }
 
-// SetWorkDir sets the working directory used by guardrails that need repository context.
+// SetWorkDir supplies the initial directory for an independently configured executor.
+// Active workspace changes use BindWorkspace to update the registry and policy together.
 func (e *Executor) SetWorkDir(workDir string) {
-	e.workDir = strings.TrimSpace(workDir)
+	e.updateWorkspace(func(binding *ExecutorWorkspace) { binding.WorkDir = strings.TrimSpace(workDir) })
 }
 
 // readTrackerPath uses the same path identity as Read/Edit validation. Model
 // calls often use workspace-relative paths, while the edit guard checks the
 // resolved absolute path. Recording the raw argument records an alias the
 // guard cannot find, even when Read returned the complete file successfully.
-func (e *Executor) readTrackerPath(path string) string {
+func (e *Executor) readTrackerPath(ctx context.Context, path string) string {
+	workspace := e.workspaceFor(ctx)
 	if path == "" {
 		return ""
 	}
-	if tool, ok := e.registry.Get("read"); ok {
+	if tool, ok := workspace.Registry.Get("read"); ok {
 		if reader, ok := tool.(*ReadTool); ok && reader.pathValidator != nil {
 			if resolved, err := reader.pathValidator.ValidateFile(path); err == nil {
 				return resolved
 			}
 		}
 	}
-	if !filepath.IsAbs(path) && e.workDir != "" {
-		path = filepath.Join(e.workDir, path)
+	if !filepath.IsAbs(path) && workspace.WorkDir != "" {
+		path = filepath.Join(workspace.WorkDir, path)
 	}
 	if absolute, err := filepath.Abs(path); err == nil {
 		path = absolute
@@ -786,7 +781,7 @@ func (e *Executor) SetDeltaCheckConfig(enabled bool, timeout time.Duration, warn
 // Registry returns the executor's tool registry (read-only use: e.g. the
 // app's end-of-turn incomplete-todo check for budget auto-continuation).
 func (e *Executor) Registry() ToolRegistry {
-	return e.registry
+	return e.currentWorkspace().Registry
 }
 
 func (e *Executor) SetSemanticValidators(r *SemanticValidatorRegistry) {
@@ -794,7 +789,7 @@ func (e *Executor) SetSemanticValidators(r *SemanticValidatorRegistry) {
 }
 
 // SetGoDiagnosticsProvider configures managed post-mutation Go diagnostics.
-// Passing nil disables the check. The provider must be scoped to e.workDir;
+// Passing nil disables the check. The provider must be scoped to e.currentWorkspace().WorkDir;
 // isolated agent executors deliberately receive no provider unless they create
 // one for their own workspace.
 func (e *Executor) SetGoDiagnosticsProvider(provider GoDiagnosticsProvider) {
@@ -812,12 +807,12 @@ func (e *Executor) SetGoDiagnosticsProvider(provider GoDiagnosticsProvider) {
 
 // SetContextEnricher configures post-write context enrichment.
 func (e *Executor) SetContextEnricher(ce *ContextEnricher) {
-	e.contextEnricher = ce
+	e.updateWorkspace(func(binding *ExecutorWorkspace) { binding.ContextEnricher = ce })
 }
 
 // GetContextEnricher returns the context enricher for late-binding (e.g. predictor wiring).
 func (e *Executor) GetContextEnricher() *ContextEnricher {
-	return e.contextEnricher
+	return e.currentWorkspace().ContextEnricher
 }
 
 // ErrorLearner persists error/warning patterns for future prevention.
@@ -882,7 +877,7 @@ func (e *Executor) SetToolTimeout(timeout time.Duration) {
 // safety. Tool failures remain structured ToolResults; Go errors are reserved
 // for an invalid dispatcher invocation or an invocation-wide strict stop.
 func (e *Executor) InvokeTool(ctx context.Context, name string, args map[string]any) (ToolResult, error) {
-	if e == nil || e.registry == nil {
+	if e == nil || e.Registry() == nil {
 		return ToolResult{}, fmt.Errorf("tool executor is unavailable")
 	}
 	name = strings.TrimSpace(name)
@@ -1173,13 +1168,13 @@ func (e *Executor) SetHooks(mgr *hooks.Manager) {
 // SetDirAccessChecker wires the out-of-workspace access pre-filter (reports
 // whether an absolute path is already inside the workspace or a granted dir).
 func (e *Executor) SetDirAccessChecker(fn func(path string) bool) {
-	e.dirAccessChecker = fn
+	e.updateWorkspace(func(binding *ExecutorWorkspace) { binding.AllowsPath = fn })
 }
 
 // SetDirGrantHandler wires the ask-on-access prompt (prompts the user to grant
 // access to an out-of-workspace path; returns whether access is now allowed).
 func (e *Executor) SetDirGrantHandler(fn func(ctx context.Context, toolName, path string) (bool, error)) {
-	e.dirGrantHandler = fn
+	e.updateWorkspace(func(binding *ExecutorWorkspace) { binding.RequestAccess = fn })
 }
 
 // SetDiscussGate wires the discuss-mode predicate (reports whether the current
@@ -1245,7 +1240,7 @@ func (e *Executor) GetReadTracker() *FileReadTracker {
 // starts fresh. Circuit breakers and tool caches are intentionally preserved
 // (connection failures and cache hits persist across /clear).
 func (e *Executor) ResetSession() {
-	ClearSkillHooks(e.registry)
+	ClearSkillHooks(e.Registry())
 	if e.readTracker != nil {
 		e.readTracker.Reset()
 	}
@@ -1373,7 +1368,7 @@ func (e *Executor) PreparePermissionTurn(ctx context.Context) context.Context {
 	// Skill tool rules are scoped to this user request. Durable instructions
 	// remain in the invocation ledger, but grants and denies must be
 	// re-established by an explicit/model skill load every turn.
-	BeginSkillPermissionTurn(e.registry)
+	BeginSkillPermissionTurn(e.Registry())
 	ctx = e.ContextWithHeadlessToolPolicy(ctx)
 	return context.WithValue(ctx, executorPermissionTurnKey{}, e)
 }
@@ -1382,6 +1377,17 @@ func (e *Executor) PreparePermissionTurn(ctx context.Context) context.Context {
 // its skill permission rules. Reviews and Stop-hook follow-ups are internal
 // exchanges, so their tool calls must retain the request's permission floor.
 func (e *Executor) ExecuteContinuation(ctx context.Context, history []*genai.Content, message string) ([]*genai.Content, string, error) {
+	binding := e.workspaceFor(ctx)
+	lookup := binding.PathRules
+	if _, switchable := binding.Registry.Get(EnterWorktreeName); switchable {
+		lookup = func(file string, discover bool) []PathRuleContext {
+			if current := e.currentWorkspace().PathRules; current != nil {
+				return current(file, discover)
+			}
+			return nil
+		}
+	}
+	ctx = ContextWithPathRuleDelivery(ctx, lookup, history, "", "")
 	ctx = e.SkillInvocationContext(ctx)
 	if err := SkillHooksError(ctx); err != nil {
 		// This preflight performed no provider round; do not reuse prior usage.
@@ -1405,8 +1411,8 @@ func (e *Executor) executeLoop(ctx context.Context, history []*genai.Content) ([
 	ctx = client.ContextWithOutputRecoveryBudget(ctx)
 	// Snapshot client once per executeLoop to avoid racing with SetClient.
 	baseClient := e.getClient()
-	cl := SkillScopedClient(client.WithRequestGuard(baseClient, hooks.AsyncRewakeRequestGuard), e.registry)
-	ctx = ContextWithSkillModelClient(ctx, e.registry, baseClient)
+	cl := SkillScopedClient(client.WithRequestGuard(baseClient, hooks.AsyncRewakeRequestGuard), e.Registry())
+	ctx = ContextWithSkillModelClient(ctx, e.Registry(), baseClient)
 	defer client.ReleaseRequestSettings(cl)
 	e.userSteerMu.Lock()
 	e.userSteerActive = true
@@ -1580,7 +1586,8 @@ func (e *Executor) executeLoop(ctx context.Context, history []*genai.Content) ([
 	toolBudgetFinalizationRounds := 0
 	amnesiaWarned := map[string]bool{}
 	stagnationRecoveries := map[string]int{}
-	coverage := newExecutorCoverageTracker(e.workDir)
+	coverageWorkspace := e.currentWorkspace()
+	coverage := newExecutorCoverageTracker(coverageWorkspace.WorkDir)
 	const (
 		stagnationLimit           = 5  // Consecutive identical tool patterns before aborting
 		stagnationWindowSize      = 15 // Rolling window for amnesia (non-consecutive) repeats
@@ -1801,16 +1808,7 @@ func (e *Executor) executeLoop(ctx context.Context, history []*genai.Content) ([
 				}
 				continue // retry outer loop
 			}
-			// Preserve partial response in history — include all structured content
-			// (text, thinking, function calls) not just text.
-			if resp != nil {
-				if parts := e.buildResponsePartsRaw(resp); len(parts) > 0 {
-					history = append(history, &genai.Content{
-						Role:  genai.RoleModel,
-						Parts: parts,
-					})
-				}
-			}
+			history = e.retainIncompleteResponse(ctx, history, cl.GetModel(), resp, err)
 			if budgetEnabled && resp != nil {
 				if !responseCostTracked {
 					return costUnavailableFailure(resp.FunctionCalls, provider, modelName)
@@ -1867,10 +1865,14 @@ func (e *Executor) executeLoop(ctx context.Context, history []*genai.Content) ([
 
 		// Handle chained function calls in an inner loop
 		for len(resp.FunctionCalls) > 0 {
+			if current := e.currentWorkspace(); current.generation != coverageWorkspace.generation {
+				coverageWorkspace = current
+				coverage = newExecutorCoverageTracker(current.WorkDir)
+			}
 			wireCalls := resp.FunctionCalls
 			ownedResponse := *resp
 			resp = &ownedResponse
-			resp.FunctionCalls = ResolveDeferredCalls(ctx, e.registry, wireCalls)
+			resp.FunctionCalls = ResolveDeferredCalls(ctx, e.deferredCatalogRegistry(ctx), wireCalls)
 			// Check context cancellation between chained tool calls (Esc pressed)
 			select {
 			case <-ctx.Done():
@@ -2275,7 +2277,7 @@ func (e *Executor) executeLoop(ctx context.Context, history []*genai.Content) ([
 				modelTurns++
 				roundCtx, roundCancel := e.withModelRoundTimeout(ctx)
 				roundCtx = ContextWithClaimedModelTurn(roundCtx)
-				roundCtx, finishObservation := client.BeginObservedMessage(roundCtx, cl.GetModel())
+				roundCtx, finishObservation := client.BeginObservedMessage(roundCtx, cl)
 				var stream *client.StreamingResponse
 				var err error
 				if retryingDegenerate {
@@ -2375,16 +2377,7 @@ func (e *Executor) executeLoop(ctx context.Context, history []*genai.Content) ([
 					client.StreamRetryOptions{AllowPartial: false}, // partial continuation is handled at App level
 				)
 				if !decision.ShouldRetry {
-					// Preserve partial response from chained tool call — include all
-					// structured content (text, thinking, function calls).
-					if resp != nil {
-						if parts := e.buildResponsePartsRaw(resp); len(parts) > 0 {
-							history = append(history, &genai.Content{
-								Role:  genai.RoleModel,
-								Parts: parts,
-							})
-						}
-					}
+					history = e.retainIncompleteResponse(ctx, history, cl.GetModel(), resp, err)
 					if budgetEnabled && resp != nil {
 						if !responseCostTracked {
 							return costUnavailableFailure(resp.FunctionCalls, provider, modelName)
@@ -2505,7 +2498,7 @@ func (e *Executor) executeLoop(ctx context.Context, history []*genai.Content) ([
 		// the discuss-gate is holding back). Nil gate (tests/headless/autonomous)
 		// -> always action.
 		actionMode := e.discussGate == nil || !e.discussGate()
-		incDec := DecideIncompleteWorkContinuation(ctx, e.registry,
+		incDec := DecideIncompleteWorkContinuation(ctx, e.Registry(),
 			resp.FinishReason == genai.FinishReasonMaxTokens, len(toolsUsed),
 			toolsUsedAtLastIncompleteNudge, incompleteWorkStuck, actionMode)
 		incompleteWorkStuck = incDec.Stuck
@@ -2682,7 +2675,7 @@ func (e *Executor) getModelResponse(ctx context.Context, cl client.Client, histo
 
 	roundCtx, cancel := e.withModelRoundTimeout(ctx)
 	defer cancel()
-	roundCtx, finishObservation := client.BeginObservedMessage(roundCtx, cl.GetModel())
+	roundCtx, finishObservation := client.BeginObservedMessage(roundCtx, cl)
 	defer func() { finishObservation(response, responseErr) }()
 	roundCtx = ContextWithClaimedModelTurn(roundCtx)
 
@@ -2822,8 +2815,21 @@ func pruneOldToolOutputs(history []*genai.Content, protect, minOutputSize int) i
 // executeTools executes a list of function calls with enhanced safety checks.
 func (e *Executor) executeTools(ctx context.Context, calls []*genai.FunctionCall) (responses []*genai.FunctionResponse, executionErr error) {
 	wireCalls := calls
-	calls = ResolveDeferredCalls(ctx, e.registry, calls)
+	calls = ResolveDeferredCalls(ctx, e.deferredCatalogRegistry(ctx), calls)
 	defer func() { RestoreWireResponseNames(responses, wireCalls) }()
+	// A directory switch must be the sole call in its model response, so the
+	// other calls cannot accidentally execute against a different checkout.
+	if len(calls) > 1 {
+		for _, call := range calls {
+			if isWorkspaceControl(call.Name) {
+				response := NewErrorResult("workspace controls must be requested alone. This response ran no tools")
+				for _, skipped := range calls {
+					responses = append(responses, &genai.FunctionResponse{ID: skipped.ID, Name: skipped.Name, Response: response.ToMap()})
+				}
+				return responses, nil
+			}
+		}
+	}
 	// Cap how many calls we EXECUTE per turn (resource bound), but never drop a
 	// call silently: the assistant history turn already records every emitted
 	// tool_use, so a dropped call leaves an unpaired tool_use block that the
@@ -2841,6 +2847,7 @@ func (e *Executor) executeTools(ctx context.Context, calls []*genai.FunctionCall
 	}
 
 	results := make([]*genai.FunctionResponse, len(calls))
+	files := make([]string, len(calls))
 
 	// Classify tools into dependency groups for optimal parallel execution.
 	// Read-only tools (read, grep, glob, etc.) run in parallel within their group.
@@ -2929,6 +2936,7 @@ func (e *Executor) executeTools(ctx context.Context, calls []*genai.FunctionCall
 					result := e.executeTool(toolCtx, fc)
 					mu.Lock()
 					results[i] = &genai.FunctionResponse{ID: fc.ID, Name: fc.Name, Response: result.ToMap()}
+					files[i] = result.pathRuleFile()
 					mu.Unlock()
 				}(idx, call)
 			}
@@ -2969,9 +2977,16 @@ func (e *Executor) executeTools(ctx context.Context, calls []*genai.FunctionCall
 					}()
 					result := e.executeTool(toolCtx, call)
 					results[idx] = &genai.FunctionResponse{ID: call.ID, Name: call.Name, Response: result.ToMap()}
+					files[idx] = result.pathRuleFile()
 				}()
 				hookStopErr = errors.Join(HookStopError([]*genai.FunctionResponse{results[idx]}), PermissionStopError(ctx))
 			}
+		}
+	}
+
+	for i, response := range results {
+		if response != nil {
+			addPathRuleContext(ctx, response.Response, files[i], response.Name == "read")
 		}
 	}
 
@@ -2994,6 +3009,29 @@ func (e *Executor) executeTools(ctx context.Context, calls []*genai.FunctionCall
 
 // executeTool executes a single tool call with enhanced safety and user awareness.
 func (e *Executor) executeTool(ctx context.Context, call *genai.FunctionCall) ToolResult {
+	if e.transitionFrom(ctx) != nil {
+		return NewPolicyBlockedResult(PolicyBlockPermission, "workspace controls cannot invoke other tools in this executor")
+	}
+	if isWorkspaceControl(call.Name) {
+		if tool, _ := e.Registry().Get(call.Name); tool != nil {
+			control, ok := tool.(*WorkspaceControlTool)
+			if !ok {
+				return NewErrorResult("invalid workspace control registration")
+			}
+			var release func()
+			var err error
+			ctx, release, err = e.beginWorkspaceTransition(ctx, control)
+			if err != nil {
+				return NewPolicyBlockedResult(PolicyBlockPermission, err.Error())
+			}
+			defer release()
+		}
+	}
+	ctx, releaseWorkspace, workspaceErr := e.beginWorkspaceCall(ctx)
+	if workspaceErr != nil {
+		return NewPolicyBlockedResult(PolicyBlockPermission, workspaceErr.Error())
+	}
+	defer releaseWorkspace()
 	if err := PermissionStopError(ctx); err != nil {
 		return newTerminalPermissionResult(err.Error())
 	}
@@ -3059,6 +3097,22 @@ func isExecutionFailure(errMsg string) bool {
 
 // doExecuteTool handles the actual execution logic (previously body of executeTool).
 func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) (result ToolResult) {
+	ctx, releaseWorkspace, workspaceErr := e.beginWorkspaceCall(ctx)
+	if workspaceErr != nil {
+		return NewPolicyBlockedResult(PolicyBlockPermission, workspaceErr.Error())
+	}
+	defer releaseWorkspace()
+	workspace := e.workspaceFor(ctx)
+	if e.readTracker != nil && !hooks.AgentHookActive(ctx) {
+		ctx = ContextWithFileReadTracker(ctx, e.readTracker)
+	}
+	modeCurrent := e.permissions.SDKModeFence()
+	sdkPlan := e.permissions.SDKMode() == "plan"
+	planFileReview := sdkPlan && permission.IsSDKPlanFileTool(call.Name) && permission.SDKPlanFileReviewAvailable(ctx)
+	planShell := sdkPlan && call.Name == "bash" && permission.SDKPlanShellAvailable(ctx)
+	if sdkPlan && !planFileReview && !planShell && !IsReadOnlyForPlanMode(call.Name) {
+		return NewPolicyBlockedResult(PolicyBlockPlan, "tool denied by plan mode")
+	}
 	toolStart := time.Now()
 	// A runtime sandbox/permission toggle may happen from the UI while this call
 	// is validating. Use one coherent mode for the whole authorization preflight;
@@ -3078,7 +3132,7 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 	// delegated-agent inheritance). This is a runtime gate in addition to
 	// schema filtering: a hallucinated/pretrained tool call must not recover
 	// authority merely because it was omitted from the advertised schema.
-	_, deferredMeta := DeferredMetaTool(ctx, e.registry, call.Name)
+	_, deferredMeta := DeferredMetaTool(ctx, e.deferredCatalogRegistry(ctx), call.Name)
 	if ceiling, restricted := ToolCapabilityCeilingFromContext(ctx); restricted &&
 		!toolCapabilityAllows(ceiling, call.Name) && !deferredMeta {
 		return newTerminalPermissionResult(fmt.Sprintf("tool %q is outside this invocation's capability ceiling", call.Name))
@@ -3098,12 +3152,12 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 	}
 
 	// Step 1: Basic tool lookup and validation
-	tool, ok := DeferredMetaTool(ctx, e.registry, call.Name)
+	tool, ok := DeferredMetaTool(ctx, e.deferredCatalogRegistry(ctx), call.Name)
 	if !ok {
-		tool, ok = e.registry.Get(call.Name)
+		tool, ok = workspace.Registry.Get(call.Name)
 	}
 	if !ok {
-		return NewErrorResult(formatUnknownToolError(call.Name, e.registry.Names()))
+		return NewErrorResult(formatUnknownToolError(call.Name, workspace.Registry.Names()))
 	}
 
 	// Plan-mode gate (defense in depth). The LLM should never emit a call for
@@ -3112,7 +3166,7 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 	// the user's prompt names a write-style operation. Without this block, a
 	// hallucinated `write` or `bash` call would slip past the schema and
 	// actually execute. With it, the model gets a targeted error and re-plans.
-	if e.planModeCheck != nil && e.planModeCheck() && !IsReadOnlyForPlanMode(call.Name) {
+	if e.planModeCheck != nil && e.planModeCheck() && !planFileReview && !planShell && !IsReadOnlyForPlanMode(call.Name) {
 		reason := fmt.Sprintf(
 			"tool %q is not allowed in plan mode — only read-only tools (read, glob, grep, list_dir, tree, diff, git_status/diff/log/blame, history_search, web_fetch, web_search, ask_user, etc.) + enter_plan_mode/exit_plan_mode are available. Call enter_plan_mode with your proposed plan when ready to request user approval.",
 			call.Name,
@@ -3183,15 +3237,19 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 	info.SessionID = e.sessionID
 	e.sessionIDMu.RUnlock()
 	if info.ProjectDir == "" {
-		info.ProjectDir = e.workDir
+		info.ProjectDir = workspace.WorkDir
 	}
 	ctx = hooks.ContextWithRuntimeInfo(ctx, info)
 	var preResults []hooks.Result
 	hookDecision := ""
 	originalCall := call
 	hookInputUpdated := false
+	hookDir := workspace.WorkDir
 	if e.hooks != nil {
-		preResults = e.hooks.RunPreTool(ctx, call.Name, call.Args)
+		if hookDir == "" {
+			hookDir = e.hooks.WorkingDirectory()
+		}
+		preResults = e.hooks.RunPreToolInDir(ctx, hookDir, call.Name, call.Args)
 		if err := PermissionStopError(ctx); err != nil {
 			return newTerminalPermissionResult(err.Error())
 		}
@@ -3234,6 +3292,34 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 		}
 	}
 
+	var hostApproval *permission.Response
+	var grantApproval *permission.Response
+	var approvedScope any
+revalidateHostInput:
+	if hostApproval != nil {
+		if !hostApproval.ApprovalCurrent(ctx) {
+			return NewPolicyBlockedResult(PolicyBlockPermission, "Permission policy changed after updated input approval")
+		}
+		if err := tool.Validate(call.Args); err != nil {
+			return NewErrorResult("SDK updatedInput validation: " + err.Error())
+		}
+		if replayState == checkpointReplayMismatch && !isRecoveryInspection(call) {
+			return e.blockCheckpointDivergence(call, replayRemaining)
+		}
+		if cached, _, ok := e.lookupDuplicateSideEffect(call); ok {
+			return cached
+		}
+		if cached, _, state, remaining := e.lookupCheckpointSideEffect(call); state == checkpointReplayMatched {
+			return cached
+		} else if state == checkpointReplayMismatch && !isRecoveryInspection(call) {
+			return e.blockCheckpointDivergence(call, remaining)
+		}
+	}
+	preparedContext, prepareErr := PrepareNotebookEdit(ctx, tool, call.Args)
+	if prepareErr != nil {
+		return NewErrorResult("validation error: " + prepareErr.Error())
+	}
+	ctx = preparedContext
 	// Pre-mutation barrier: if previous delta-check failed, block further mutating calls.
 	if shouldRunDeltaCheckCall(call) {
 		if reason, blocked := e.enforceDeltaCheckBarrier(ctx, call); blocked {
@@ -3330,16 +3416,29 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 	// disabled. This binds Bash execution across hooks/cache/gates and prevents a
 	// concurrent sandbox/workspace toggle from changing the invocation that was
 	// validated above.
+	if hostApproval != nil && !reflect.DeepEqual(approvedScope, PermissionArgsForTool(tool, call.Args)[permissionExecutionScopeArg]) {
+		return NewPolicyBlockedResult(PolicyBlockPermission, "Execution scope changed after updated input approval")
+	}
+	ctx = permission.ContextWithPromptInput(ctx, PermissionPromptInput(tool, call.ID, call.Args))
 	authorizedPermissionArgs := PermissionArgsForTool(tool, call.Args)
+	var serverRestricted bool
+	ctx, serverRestricted = ContextWithToolRequirement(ctx, tool, authorizedPermissionArgs)
+	if serverRestricted && e.permissions == nil {
+		return NewPolicyBlockedResult(PolicyBlockPermission, "Server policy requires an approval manager")
+	}
 	ctx = permission.ContextWithToolIdentity(ctx, call.Name, PermissionToolIdentity(tool))
-	ctx = ContextWithLSPReadPolicy(ctx, e.permissions, e.registry, e.workDir)
+	ctx = ContextWithLSPReadPolicy(ctx, e.permissions, workspace.Registry, workspace.WorkDir)
 	ctx = permission.ContextWithHookDecision(ctx, call.Name, authorizedPermissionArgs, hookDecision)
-	grants, denies := SkillPermissionRules(ctx, e.registry)
-	if e.permissions == nil && permission.TemporaryToolRulesDenyWithIdentity(ctx, denies, call.Name, authorizedPermissionArgs, e.workDir) {
+	grants, denies := SkillPermissionRules(ctx, workspace.Registry)
+	if e.permissions == nil && permission.TemporaryToolRulesDenyWithIdentity(ctx, denies, call.Name, authorizedPermissionArgs, workspace.WorkDir) {
 		return NewPolicyBlockedResult(PolicyBlockPermission, "Tool is denied by the active skill")
 	}
+	var planApproval *permission.Response
 	if e.permissions != nil {
-		permissionCtx := permission.ContextWithWorkDir(ctx, e.workDir)
+		permissionCtx := permission.ContextWithWorkDir(ctx, workspace.WorkDir)
+		if call.Name == "bash" {
+			permissionCtx = ContextWithScopedBashBoundary(permissionCtx, workspace.WorkDir, workspace.AllowsPath)
+		}
 		resp, err := e.permissions.CheckWithTemporaryToolRules(
 			permissionCtx,
 			call.Name,
@@ -3369,6 +3468,28 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 			}
 			return NewPolicyBlockedResult(PolicyBlockPermission, fmt.Sprintf("Permission denied: %s", reason))
 		}
+		if resp.HasPermissionUpdate() {
+			grantApproval = resp
+		}
+		if planFileReview {
+			planApproval = resp
+		}
+		ctx = resp.WithScopedBashApproval(ctx)
+		if resp.UpdatedInput != nil {
+			if hostApproval != nil || !resp.ApprovalCurrent(ctx) {
+				return NewPolicyBlockedResult(PolicyBlockPermission, "Updated input approval is stale or repeated")
+			}
+			hostApproval = resp
+			approvedScope = ClonePermissionArgs(authorizedPermissionArgs)[permissionExecutionScopeArg]
+			ctx = ContextWithSDKApprovedInput(ctx, call.ID, call.Name, hostApproval, approvedScope)
+			ownedCall := *call
+			ownedCall.Args = ClonePermissionArgs(resp.UpdatedInput)
+			call = &ownedCall
+			hookDecision = "" // Do not rebind an old hook grant to the rewritten input.
+			defer func() { result.HookUpdatedInput = call.Args }()
+			goto revalidateHostInput
+		}
+
 	}
 
 	// Step 4.6: Out-of-workspace access gate (Claude-Code-style ask-on-access).
@@ -3379,22 +3500,25 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 	// (always workspace-relative) and in-scope paths skip silently. Disabled when
 	// the callbacks are nil (tests/non-app harnesses) — the tool's own validator
 	// still enforces default-deny.
-	if e.dirAccessChecker != nil && e.dirGrantHandler != nil {
+	if workspace.AllowsPath != nil && workspace.RequestAccess != nil {
 		for _, p := range extractFilePaths(call) {
-			if !filepath.IsAbs(p) || e.dirAccessChecker(p) {
+			if !filepath.IsAbs(p) || workspace.AllowsPath(p) {
 				continue
+			}
+			if planFileReview {
+				return NewPolicyBlockedResult(PolicyBlockPlan, "SDK plan review requires a file in an authorized directory")
 			}
 			if permission.PermissionPromptSuppressed(ctx) {
 				return NewPolicyBlockedResult(PolicyBlockPermission, "Directory access requires approval during skill rendering")
 			}
-			allowed, gErr := e.dirGrantHandler(ctx, call.Name, p)
+			allowed, gErr := workspace.RequestAccess(ctx, call.Name, p)
 			if gErr != nil {
 				return NewPolicyBlockedResult(PolicyBlockPermission, fmt.Sprintf("directory access check failed for %s: %s", p, gErr))
 			}
 			if !allowed {
 				// Models often invent an absolute path to a sibling checkout; the
 				// workspace root and the relative-path hint let them recover.
-				return NewPolicyBlockedResult(PolicyBlockPermission, fmt.Sprintf("Path %s is outside the workspace %s and is NOT granted. If you meant a file in this project, use a path relative to the workspace (do not guess absolute paths). Do not retry this same path. If you really need that directory, ask the user to run: /add-dir %s  (add --persist to keep it across restarts).", p, e.workDir, filepath.Dir(p)))
+				return NewPolicyBlockedResult(PolicyBlockPermission, fmt.Sprintf("Path %s is outside the workspace %s and is NOT granted. If you meant a file in this project, use a path relative to the workspace (do not guess absolute paths). Do not retry this same path. If you really need that directory, ask the user to run: /add-dir %s  (add --persist to keep it across restarts).", p, workspace.WorkDir, filepath.Dir(p)))
 			}
 		}
 	}
@@ -3425,7 +3549,8 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 
 	// Step 4.5: Check tool result cache for read-only tools
 	cacheArgs := secretPathCacheArgs(tool, call.Args)
-	if e.toolCache != nil && !hooks.AgentHookActive(ctx) {
+	notebookRead := call.Name == "read" && strings.EqualFold(filepath.Ext(e.readTrackerPath(ctx, GetStringDefault(call.Args, "file_path", ""))), ".ipynb")
+	if e.toolCache != nil && !hooks.AgentHookActive(ctx) && !notebookRead {
 		if cached, hit := e.toolCache.Get(call.Name, cacheArgs); hit {
 			serveCache := true
 			// For read tool: dedup unchanged repeats to a stub, but DETECT
@@ -3440,7 +3565,7 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 			// serves FULL fresh content, not a dedup stub) and fall through.
 			if call.Name == "read" && e.readTracker != nil && cached.Success {
 				filePath, _ := call.Args["file_path"].(string)
-				filePath = e.readTrackerPath(filePath)
+				filePath = e.readTrackerPath(ctx, filePath)
 				offset := GetIntDefault(call.Args, "offset", 1)
 				limit := GetIntDefault(call.Args, "limit", 2000)
 				if filePath != "" {
@@ -3588,6 +3713,11 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 		err    error
 	}
 	runTool := func() (outcome toolOutcome) {
+		_, releaseExecution, workspaceErr := e.beginWorkspaceCall(execCtx)
+		if workspaceErr != nil {
+			return toolOutcome{result: NewPolicyBlockedResult(PolicyBlockPermission, workspaceErr.Error())}
+		}
+		defer releaseExecution()
 		defer func() {
 			if r := recover(); r != nil {
 				stack := make([]byte, 4096)
@@ -3596,13 +3726,40 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 				outcome = toolOutcome{result: NewErrorResult(formatToolPanic(call.Name, r))}
 			}
 		}()
+		if !modeCurrent() {
+			return toolOutcome{result: NewPolicyBlockedResult(PolicyBlockPermission, "SDK permission mode changed before execution")}
+		}
+		if planFileReview && !planApproval.ApprovalCurrent(execCtx) {
+			return toolOutcome{result: NewPolicyBlockedResult(PolicyBlockPermission, "SDK plan file approval changed before execution")}
+		}
+		if hostApproval != nil && !hostApproval.ApprovalCurrent(execCtx) {
+			return toolOutcome{result: NewPolicyBlockedResult(PolicyBlockPermission, "Updated input approval was revoked before execution")}
+		}
+		if grantApproval != nil && !grantApproval.ApprovalCurrent(execCtx) {
+			return toolOutcome{result: NewPolicyBlockedResult(PolicyBlockPermission, "Permission update approval was revoked before execution")}
+		}
+		executionContext, bindErr := permission.BindToolRequirementApproval(execCtx, call.Name, authorizedPermissionArgs)
+		if bindErr != nil {
+			return toolOutcome{result: NewPolicyBlockedResult(PolicyBlockPermission, bindErr.Error())}
+		}
 		if err := e.hooks.CheckExecutionRevision(hookRevision); err != nil {
+			return toolOutcome{result: NewHookStoppedResult(err.Error())}
+		}
+		if err := hooks.CheckSDKHookResultsCurrent(preResults); err != nil {
 			return toolOutcome{result: NewHookStoppedResult(err.Error())}
 		}
 		if err := SkillHooksError(execCtx); err != nil {
 			return toolOutcome{result: NewHookStoppedResult(err.Error())}
 		}
-		outcome.result, outcome.err = e.observeWorkspaceExecution(execCtx, ctx, tool, call.Args, func(observedCtx context.Context) (ToolResult, error) {
+		if grantApproval != nil && grantApproval.PermissionUpdateBeforeExecution {
+			if err := grantApproval.CommitPermissionUpdate(executionContext, ""); err != nil {
+				return toolOutcome{result: NewPolicyBlockedResult(PolicyBlockPermission, err.Error())}
+			}
+		}
+		if call.Name == "bash" {
+			executionContext = context.WithValue(executionContext, modelShellInvocationKey{}, !isInternalToolInvocation(ctx, e))
+		}
+		outcome.result, outcome.err = e.observeWorkspaceExecution(executionContext, ctx, tool, call.Args, func(observedCtx context.Context) (ToolResult, error) {
 			if _, scoped := tool.(permissionScopedExecutor); scoped && authorizedPermissionArgs != nil {
 				return ExecuteWithPermissionScope(observedCtx, tool, call.Args, authorizedPermissionArgs)
 			} else if streamingTool, ok := tool.(StreamingTool); ok && streamingTool.SupportsStreaming() {
@@ -3613,7 +3770,7 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 		return outcome
 	}
 
-	if canAbandonToolOnCancel(tool, call.Name) {
+	if canAbandonToolOnCancel(tool, call.Name) && (grantApproval == nil || !grantApproval.PermissionUpdateBeforeExecution) {
 		// Explicitly side-effect-free tools may run behind a timeout backstop. A
 		// broken implementation can leak a goroutine, but cannot mutate state
 		// after control has returned to the user.
@@ -3642,6 +3799,16 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 	}
 	close(done)
 	duration := time.Since(start)
+
+	if grantApproval != nil && !grantApproval.PermissionUpdateBeforeExecution && err == nil &&
+		(result.Success || result.completedBashProcess) && execCtx.Err() == nil {
+		if grantErr := grantApproval.CommitPermissionUpdate(execCtx, result.accessedFile); grantErr != nil {
+			logging.Warn("SDK permission update failed", "error", grantErr)
+			if e.handler != nil && e.handler.OnWarning != nil {
+				e.handler.OnWarning("SDK approval was used once. Saving the permission rule failed: " + grantErr.Error())
+			}
+		}
+	}
 
 	if err != nil {
 		// Provide informative timeout message with tool name and duration
@@ -3694,9 +3861,18 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 	if e.hooks != nil {
 		var postResults []hooks.Result
 		if result.Success {
-			postResults = e.hooks.RunPostTool(ctx, call.Name, call.Args, result.Content)
+			if len(result.HookToolResponse) > 0 {
+				postResults = e.hooks.RunPostToolResponseInDir(ctx, hookDir, call.Name, call.Args, result.Content, result.HookToolResponse)
+				for _, hook := range postResults {
+					if hook.Error == nil && len(hook.UpdatedMCPToolOutput) > 0 {
+						result.HookUpdatedToolOutput = hook.UpdatedMCPToolOutput
+					}
+				}
+			} else {
+				postResults = e.hooks.RunPostToolInDir(ctx, hookDir, call.Name, call.Args, result.Content)
+			}
 		} else {
-			postResults = e.hooks.RunOnError(ctx, call.Name, call.Args, result.Error)
+			postResults = e.hooks.RunOnErrorInDir(ctx, hookDir, call.Name, call.Args, result.Error)
 		}
 		result = AppendHookContext(result, append(preResults, postResults...))
 	}
@@ -3705,7 +3881,7 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 	if e.formatter != nil && result.Success {
 		if call.Name == "write" || call.Name == "edit" {
 			if filePath, ok := call.Args["file_path"].(string); ok {
-				if err := e.formatter.formatInWorkspace(ctx, filePath, e.registry, e.workDir, e.sandboxPolicy); err != nil {
+				if err := e.formatter.formatInWorkspace(ctx, filePath, workspace.Registry, workspace.WorkDir, workspace.SandboxPolicy); err != nil {
 					result.Content += "\nAutomatic formatter did not run: " + err.Error()
 				}
 			}
@@ -3728,7 +3904,10 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 	// compaction. Both transformations are presentation concerns and may rewrite
 	// arbitrary Data strings; post-mutation bookkeeping must use the exact paths
 	// returned by the tool itself.
-	mutation := snapshotGoMutation(result)
+	if call.Name == "notebook_edit" && result.Success {
+		client.ObserveToolResult(ctx, call.ID, result.HostToolResponse)
+	}
+	mutation := snapshotMutationForTool(call.Name, result)
 
 	// Step 11: apply redaction
 	if e.redactor != nil {
@@ -3741,6 +3920,7 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 
 	// Step 12: Apply compaction if configured
 	if e.compactor != nil && result.Success {
+		accessedFile := result.accessedFile
 		policyBlock := result.PolicyBlock
 		hookStopReason := result.HookStopReason
 		hookStopKind := result.HookStopKind
@@ -3750,6 +3930,7 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 		result.PolicyBlock = policyBlock
 		result.HookStopReason = hookStopReason
 		result.HookStopKind = hookStopKind
+		result.accessedFile = accessedFile
 	}
 
 	// Restore provenance after compactors that construct fresh presentation results.
@@ -3792,7 +3973,7 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 			// serve a stale "no matches" for content the agent just wrote.
 			e.searchCache.Clear()
 		}
-	} else if e.toolCache != nil && result.Success && !hooks.AgentHookActive(ctx) {
+	} else if e.toolCache != nil && result.Success && !hooks.AgentHookActive(ctx) && !notebookRead {
 		// Only cache read-only tool results
 		e.toolCache.Put(call.Name, cacheArgs, result)
 	}
@@ -3801,12 +3982,12 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 	if e.readTracker != nil {
 		if call.Name == "read" && result.Success && !hooks.AgentHookActive(ctx) {
 			filePath, _ := call.Args["file_path"].(string)
-			filePath = e.readTrackerPath(filePath)
+			filePath = e.readTrackerPath(ctx, filePath)
 			offset := GetIntDefault(call.Args, "offset", 1)
 			limit := GetIntDefault(call.Args, "limit", 2000)
 			if filePath != "" {
 				isDup, origRec, _, dupCount := e.readTracker.CheckAndRecord(filePath, offset, limit, len(result.Content))
-				if isDup && origRec != nil {
+				if isDup && origRec != nil && !notebookRead {
 					if stub, ok := dedupReadStub(origRec, filePath, dupCount); ok {
 						result.Content = stub
 					}
@@ -3817,19 +3998,19 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 		}
 		// Invalidate read tracker on write operations (all path-like arg keys,
 		// including source/destination for copy/move).
-		if isWriteOperation(call.Name) {
-			for _, key := range []string{"file_path", "path", "source", "destination", "new_path"} {
+		if isWriteOperation(call.Name) && call.Name != "notebook_edit" {
+			for _, key := range []string{"file_path", "notebook_path", "path", "source", "destination", "new_path"} {
 				if p, ok := call.Args[key].(string); ok && p != "" {
 					e.readTracker.InvalidateFile(p)
-					e.readTracker.InvalidateFile(e.readTrackerPath(p))
+					e.readTracker.InvalidateFile(e.readTrackerPath(ctx, p))
 				}
 			}
 		}
 	}
 
 	// Record successfully modified files in the write tracker.
-	if result.Success && e.writeTracker != nil && isFileModifyingTool(call.Name) {
-		for _, key := range []string{"file_path", "path", "destination", "new_path"} {
+	if result.Success && e.writeTracker != nil && isFileModifyingTool(call.Name) && !mutation.PathsDeclared {
+		for _, key := range []string{"file_path", "notebook_path", "path", "destination", "new_path"} {
 			if p, ok := call.Args[key].(string); ok && p != "" {
 				e.writeTracker.Record(p)
 			}
@@ -3837,14 +4018,15 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 	}
 
 	// Includes observed shell writes before a nonzero exit and partial scans.
-	e.invalidateWorkspaceWrites(result)
+	e.invalidateWorkspaceWrites(ctx, result)
 
 	// Step 12.8: Fast, workspace-aware Go diagnostics. This runs before the
 	// broader delta-check so cached gopls type information can give the model a
 	// precise error close to the mutation that caused it.
-	if result.Success && shouldRunDeltaCheckCall(call) {
+	// The managed diagnostics provider is attached to the launch registry.
+	if result.Success && shouldRunDeltaCheckCall(call) && workspace.schemaSource == nil {
 		e.runGoDiagnosticsAfterMutation(ctx, call, mutation, &result)
-		AppendLSPDiagnostics(ctx, e.registry, call, &result)
+		AppendLSPDiagnostics(ctx, workspace.Registry, call, &result)
 	}
 
 	// Step 12.9: Post-edit delta-check on changed modules (format/lint/build; no tests).
@@ -3869,12 +4051,15 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 
 	// Step 12.9b: Semantic validators (test quality, CI workflow, version consistency).
 	if result.Success && shouldRunDeltaCheckCall(call) && e.semanticValidators != nil {
-		for _, fp := range extractFilePaths(call) {
+		for _, fp := range selfReviewMutationPaths(call, mutation) {
+			if !filepath.IsAbs(fp) {
+				fp = filepath.Join(workspace.WorkDir, fp)
+			}
 			content, err := os.ReadFile(fp)
 			if err != nil {
 				continue
 			}
-			warnings := e.semanticValidators.RunAll(ctx, fp, content, e.workDir)
+			warnings := e.semanticValidators.RunAll(ctx, fp, content, workspace.WorkDir)
 			if formatted := FormatWarnings(warnings); formatted != "" {
 				result.Content += "\n\n" + formatted
 			}
@@ -3895,9 +4080,9 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 	}
 
 	// Step 12.9c: Context enrichment (inject canonical versions, function signatures).
-	if result.Success && shouldRunDeltaCheckCall(call) && e.contextEnricher != nil {
-		for _, fp := range extractFilePaths(call) {
-			if hint := e.contextEnricher.Enrich(fp); hint != "" {
+	if result.Success && shouldRunDeltaCheckCall(call) && workspace.ContextEnricher != nil {
+		for _, fp := range selfReviewMutationPaths(call, mutation) {
+			if hint := workspace.ContextEnricher.Enrich(fp); hint != "" {
 				result.Content += "\n\n" + hint
 			}
 		}
@@ -3950,6 +4135,7 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 	}
 
 	// Step 13: Notify completion and send notifications
+	result.workDir = workspace.WorkDir
 	if e.handler != nil && e.handler.OnToolEnd != nil {
 		e.handler.OnToolEnd(call.Name, call.Args, result)
 	}
@@ -4163,6 +4349,26 @@ func (e *Executor) buildResponsePartsRaw(resp *client.Response) []*genai.Part {
 	return client.ResponsePartsForHistory(resp)
 }
 
+func (e *Executor) retainIncompleteResponse(ctx context.Context, history []*genai.Content, model string, resp *client.Response, err error) []*genai.Content {
+	if resp == nil {
+		return history
+	}
+	if errors.Is(err, context.Canceled) {
+		content := client.InterruptedAssistantContent(resp)
+		if content == nil {
+			return history
+		}
+		// The incomplete round did not execute any of its proposed tools.
+		// Publish the same text object that will be committed to the transcript.
+		client.ObserveAbortedMessage(ctx, content, model, resp)
+		return append(history, content)
+	}
+	if parts := e.buildResponsePartsRaw(resp); len(parts) > 0 {
+		history = append(history, &genai.Content{Role: genai.RoleModel, Parts: parts})
+	}
+	return history
+}
+
 // executeStreamingTool executes a streaming tool and collects results.
 // Streams chunks to the handler for real-time feedback.
 func (e *Executor) executeStreamingTool(ctx context.Context, tool StreamingTool, args map[string]any) (ToolResult, error) {
@@ -4261,7 +4467,7 @@ func (e *Executor) trySelfHeal(ctx context.Context, call *genai.FunctionCall) To
 	case "read":
 		// If read fails, try glob to find similar files
 		if path, ok := call.Args["file_path"].(string); ok {
-			globTool, exists := e.registry.Get("glob")
+			globTool, exists := e.workspaceFor(ctx).Registry.Get("glob")
 			if exists {
 				globResult, err := globTool.Execute(ctx, map[string]any{
 					"pattern": path + "*",
@@ -4298,8 +4504,19 @@ func (e *Executor) trySelfHeal(ctx context.Context, call *genai.FunctionCall) To
 }
 
 // extractFilePaths returns all file paths from a tool call's arguments.
-// Handles file_path, path, source, destination, and new_path argument names.
+// Handles the path argument names used by built-in file tools.
 func extractFilePaths(call *genai.FunctionCall) []string {
+	if isWorkspaceControl(call.Name) {
+		// The worktree controller validates a Git checkout identity. This is
+		// not a file access and does not grant directories to the registry.
+		return nil
+	}
+	if call.Name == "notebook_edit" {
+		if path, ok := GetString(call.Args, "notebook_path"); ok && path != "" {
+			return []string{path}
+		}
+		return nil
+	}
 	var paths []string
 	for _, key := range []string{"file_path", "filePath", "path", "source", "destination", "new_path"} {
 		if p, ok := call.Args[key].(string); ok && p != "" {
@@ -4398,11 +4615,12 @@ func isWriteOperation(toolName string) bool {
 // file path we can surface in post-compaction hints (excludes bash/git_commit
 // whose "written path" is opaque or irrelevant as a hint).
 var fileModifyingTools = map[string]bool{
-	"write":    true,
-	"edit":     true,
-	"copy":     true,
-	"move":     true,
-	"refactor": true,
+	"notebook_edit": true,
+	"write":         true,
+	"edit":          true,
+	"copy":          true,
+	"move":          true,
+	"refactor":      true,
 }
 
 // isFileModifyingTool returns true if the tool produces a named file path
@@ -5026,7 +5244,7 @@ func (e *Executor) lookupCachedReadOnlyResult(toolName string, args map[string]a
 	if e.toolCache == nil || toolName == "" {
 		return ToolResult{}, false
 	}
-	if tool, ok := e.registry.Get(toolName); ok {
+	if tool, ok := e.Registry().Get(toolName); ok {
 		args = secretPathCacheArgs(tool, args)
 	}
 	return e.toolCache.Get(toolName, args)
@@ -5431,7 +5649,7 @@ func toolExecutionTimeout(base, p95 time.Duration, haveStats bool, toolName stri
 		requested = 10 * time.Minute
 	case "enter_plan_mode":
 		requested = 10 * time.Minute
-	case "write", "edit":
+	case "write", "edit", "notebook_edit":
 		requested = 5 * time.Minute
 	case "bash":
 		requested = base
@@ -5457,7 +5675,7 @@ func MutationPathsFromResult(name string, args map[string]any, result ToolResult
 	}
 	mutation := result.mutation
 	if mutation == nil {
-		snapshot := snapshotGoMutation(result)
+		snapshot := snapshotMutationForTool(name, result)
 		mutation = &snapshot
 	}
 	return selfReviewMutationPaths(&genai.FunctionCall{Name: name, Args: args}, *mutation)

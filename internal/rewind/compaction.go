@@ -26,9 +26,16 @@ func flattenBlocks(blocks []transcriptBlock) []chat.SerializedContent {
 // its first message could silently duplicate or discard retained tool results.
 // Caller holds s.mu.
 func (s *Store) transcriptBlocks(history []chat.SerializedContent) ([]transcriptBlock, error) {
-	lookup := make(map[string]SummaryRef, len(s.doc.Summaries))
+	return s.transcriptBlocksWithPending(history, nil, false)
+}
+
+func (s *Store) transcriptBlocksWithPending(history []chat.SerializedContent, pending map[string]SummaryArchive, requireArchives bool) ([]transcriptBlock, error) {
+	lookup := make(map[string]SummaryRef, len(s.doc.Summaries)+len(pending))
 	for _, ref := range s.doc.Summaries {
 		lookup[ref.Marker] = ref
+	}
+	for marker, archive := range pending {
+		lookup[marker] = SummaryRef{ID: archive.ID, Marker: marker}
 	}
 	bytes, messages := 0, 0
 	var expand func([]chat.SerializedContent, int) ([]transcriptBlock, error)
@@ -41,6 +48,11 @@ func (s *Store) transcriptBlocks(history []chat.SerializedContent) ([]transcript
 			item := items[i]
 			ref, exists := lookup[contentHash(item)]
 			if !exists {
+				if requireArchives {
+					if id := transcriptArchiveID(item); id != "" {
+						return nil, fmt.Errorf("original messages for archive %s are unavailable", id)
+					}
+				}
 				data, _ := json.Marshal(item)
 				bytes += len(data)
 				messages++
@@ -51,9 +63,11 @@ func (s *Store) transcriptBlocks(history []chat.SerializedContent) ([]transcript
 				i++
 				continue
 			}
-			var archive SummaryArchive
-			if err := s.readBlob(ref.Blob, &archive); err != nil {
-				return nil, err
+			archive, inMemory := pending[ref.Marker]
+			if !inMemory {
+				if err := s.readBlob(ref.Blob, &archive); err != nil {
+					return nil, err
+				}
 			}
 			if !validSummaryArchive(archive, ref) {
 				return nil, fmt.Errorf("summary archive identity mismatch")

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"gokin/internal/claudesources"
 	"gokin/internal/fileutil"
 	"gokin/internal/hooks"
 	"gokin/internal/plugindeps"
@@ -25,16 +26,18 @@ import (
 var errBusy = errors.New("plugin management is busy")
 
 type Options struct {
-	UserDir       string
-	WorkDir       string
-	ManagedDir    string
-	Trusted       bool
-	SecretKeyring pluginsecrets.Keyring
+	UserDir        string
+	WorkDir        string
+	ManagedDir     string
+	Trusted        bool
+	SettingSources claudesources.Selection
+	SecretKeyring  pluginsecrets.Keyring
 }
 type Manager struct {
 	opts             Options
 	pluginDir        string
 	cacheDir         string
+	localSettings    []string
 	expectedMu       sync.RWMutex
 	expected         map[string]string
 	transaction      map[string]map[string]json.RawMessage
@@ -77,7 +80,10 @@ func NewManager(opts Options) (*Manager, error) {
 		opts.ManagedDir = hooks.ClaudeManagedSettingsDir()
 	}
 	root := filepath.Join(opts.UserDir, "plugins")
-	return &Manager{opts: opts, pluginDir: root, cacheDir: filepath.Join(root, "gokin", "cache")}, nil
+	return &Manager{
+		opts: opts, pluginDir: root, cacheDir: filepath.Join(root, "gokin", "cache"),
+		localSettings: claudesources.LocalSettingsPaths(opts.WorkDir),
+	}, nil
 }
 func (m *Manager) policy() (pluginpolicy.Policy, error) {
 	aliases, err := m.pluginAliases()
@@ -96,7 +102,29 @@ func (m *Manager) policy() (pluginpolicy.Policy, error) {
 }
 
 func (m *Manager) lock(ctx context.Context) (func(), error) {
-	for _, dir := range []string{m.opts.UserDir, m.pluginDir, filepath.Join(m.pluginDir, "gokin"), m.cacheDir} {
+	if err := fileutil.EnsurePrivateDir(m.opts.UserDir); err != nil {
+		return nil, err
+	}
+	release, err := m.managementLock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := fileutil.EnsurePrivateDir(m.cacheDir); err != nil {
+		release()
+		return nil, err
+	}
+	if err := m.snapshotState(); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+func (m *Manager) managementLock(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for _, dir := range []string{m.pluginDir, filepath.Join(m.pluginDir, "gokin")} {
 		if err := fileutil.EnsurePrivateDir(dir); err != nil {
 			return nil, err
 		}
@@ -108,11 +136,6 @@ func (m *Manager) lock(ctx context.Context) (func(), error) {
 	for {
 		err = lockFile(file)
 		if err == nil {
-			if err := m.snapshotState(); err != nil {
-				unlockFile(file)
-				file.Close()
-				return nil, err
-			}
 			return func() { unlockFile(file); file.Close() }, nil
 		}
 		if !errors.Is(err, errBusy) {
@@ -149,8 +172,10 @@ func (m *Manager) snapshotState() error {
 	paths := []string{filepath.Join(m.pluginDir, "installed_plugins.json"), filepath.Join(m.pluginDir, "known_marketplaces.json")}
 	paths = append(paths, pluginsecrets.Path(m.opts.UserDir))
 	for _, scope := range []string{"user", "project", "local"} {
-		path, _ := m.settingsPath(scope)
-		paths = append(paths, path)
+		if !m.opts.SettingSources.IncludesName(scope) {
+			continue
+		}
+		paths = append(paths, m.settingsReadPaths(scope)...)
 	}
 	next := map[string]string{}
 	for _, path := range paths {
@@ -225,6 +250,9 @@ func (m *Manager) settingsPath(scope string) (string, error) {
 	case "project":
 		return filepath.Join(m.opts.WorkDir, ".claude", "settings.json"), nil
 	case "local":
+		if len(m.localSettings) > 0 {
+			return m.localSettings[len(m.localSettings)-1], nil
+		}
 		return filepath.Join(m.opts.WorkDir, ".claude", "settings.local.json"), nil
 	default:
 		return "", fmt.Errorf("scope must be user, project or local")
@@ -260,8 +288,35 @@ func (m *Manager) settings(scope string) (string, map[string]json.RawMessage, er
 	if err != nil {
 		return "", nil, err
 	}
+	if !m.opts.SettingSources.IncludesName(scope) {
+		return path, map[string]json.RawMessage{}, nil
+	}
 	doc, err := m.readObject(path)
 	return path, doc, err
+}
+
+func (m *Manager) settingsReadPaths(scope string) []string {
+	if !m.opts.SettingSources.IncludesName(scope) {
+		return nil
+	}
+	if scope == "local" && len(m.localSettings) > 0 {
+		return m.localSettings
+	}
+	path, _ := m.settingsPath(scope)
+	return []string{path}
+}
+
+func (m *Manager) mergeScopedPluginEnable(target map[string]bool, scope string, aliases ...pluginpolicy.PluginAliases) error {
+	for _, path := range m.settingsReadPaths(scope) {
+		doc, err := m.readObject(path)
+		if err != nil {
+			return err
+		}
+		if err := pluginpolicy.MergePluginEnableJSON(target, doc["enabledPlugins"], aliases...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *Manager) verifySnapshot() error {
@@ -279,6 +334,14 @@ func (m *Manager) verifySnapshot() error {
 	return nil
 }
 func (m *Manager) save(docs map[string]any) error {
+	for _, scope := range []string{"user", "project", "local"} {
+		if !m.opts.SettingSources.IncludesName(scope) {
+			path, _ := m.settingsPath(scope)
+			if _, writing := docs[path]; writing {
+				return fmt.Errorf("plugin operation would update the excluded %s settings source", scope)
+			}
+		}
+	}
 	if m.transaction != nil {
 		for path, value := range docs {
 			data, err := json.Marshal(value)
@@ -393,7 +456,42 @@ func (m *Manager) save(docs map[string]any) error {
 }
 
 func (m *Manager) scopeMatches(record InstallRecord, scope string) bool {
-	return record.Scope == scope && (scope == "user" || samePath(record.ProjectPath, m.opts.WorkDir))
+	return m.scopeMatchRank(record, scope) > 0
+}
+
+func (m *Manager) scopeMatchRank(record InstallRecord, scope string) int {
+	if record.Scope != scope {
+		return 0
+	}
+	if scope == "user" || samePath(record.ProjectPath, m.scopeProjectPath(scope)) {
+		return 2
+	}
+	if scope == "local" && samePath(record.ProjectPath, m.opts.WorkDir) {
+		return 1
+	}
+	return 0
+}
+
+func (m *Manager) scopeProjectPath(scope string) string {
+	if scope == "local" && len(m.localSettings) > 1 {
+		return filepath.Dir(filepath.Dir(m.localSettings[len(m.localSettings)-1]))
+	}
+	return m.opts.WorkDir
+}
+
+func (m *Manager) scopedInstallRecord(records []json.RawMessage, scope string) (int, InstallRecord, error) {
+	index, best := -1, 0
+	var selected InstallRecord
+	for i, raw := range records {
+		var record InstallRecord
+		if json.Unmarshal(raw, &record) != nil {
+			return -1, InstallRecord{}, fmt.Errorf("invalid install record")
+		}
+		if rank := m.scopeMatchRank(record, scope); rank > best {
+			index, best, selected = i, rank, record
+		}
+	}
+	return index, selected, nil
 }
 func samePath(a, b string) bool {
 	if a == "" || b == "" {
@@ -424,7 +522,7 @@ func (m *Manager) resolveID(input string, entries map[string][]json.RawMessage) 
 		}
 		for _, raw := range records {
 			var record InstallRecord
-			if json.Unmarshal(raw, &record) == nil && (record.Scope == "user" || samePath(record.ProjectPath, m.opts.WorkDir)) {
+			if json.Unmarshal(raw, &record) == nil && m.scopeMatches(record, record.Scope) {
 				matches = append(matches, id)
 				break
 			}
@@ -460,12 +558,8 @@ func (m *Manager) resolveToggleScope(id, requested string, entries map[string][]
 		return "", err
 	}
 	for _, scope := range []string{"local", "project", "user"} {
-		_, doc, err := m.settings(scope)
-		if err != nil {
-			return "", err
-		}
-		enabled, err := enabledEntries(doc)
-		if err != nil {
+		enabled := map[string]bool{}
+		if err := m.mergeScopedPluginEnable(enabled, scope); err != nil {
 			return "", err
 		}
 		if _, exists := enabled[id]; exists {
@@ -508,11 +602,7 @@ func (m *Manager) List() ([]Installed, error) {
 		if scope != "user" && !m.opts.Trusted {
 			continue
 		}
-		_, doc, err := m.settings(scope)
-		if err != nil {
-			return nil, err
-		}
-		if err := pluginpolicy.MergePluginEnableJSON(merged, doc["enabledPlugins"], aliases); err != nil {
+		if err := m.mergeScopedPluginEnable(merged, scope, aliases); err != nil {
 			return nil, err
 		}
 	}
@@ -526,7 +616,10 @@ func (m *Manager) List() ([]Installed, error) {
 			if json.Unmarshal(raw, &record) != nil {
 				return nil, fmt.Errorf("invalid plugin install record")
 			}
-			if record.Scope != "user" && !samePath(record.ProjectPath, m.opts.WorkDir) {
+			if !(record.Scope == "user" && policy.Enabled[id]) && !m.opts.SettingSources.IncludesName(record.Scope) {
+				continue
+			}
+			if !m.scopeMatches(record, record.Scope) {
 				continue
 			}
 			on, set := merged[id]
@@ -617,6 +710,9 @@ func (m *Manager) List() ([]Installed, error) {
 			continue
 		}
 		rank := map[string]int{"user": 1, "project": 2, "local": 3}[row.Scope]
+		if row.Scope == "local" && m.scopeMatchRank(row.InstallRecord, "local") == 2 {
+			rank++
+		}
 		if rank > 1 && !m.opts.Trusted {
 			continue
 		}
@@ -658,7 +754,7 @@ func (m *Manager) List() ([]Installed, error) {
 		return nil, err
 	}
 	for _, notice := range notices {
-		if notice.Scope != "user" && !samePath(notice.ProjectPath, m.opts.WorkDir) {
+		if !m.scopeMatches(InstallRecord{Scope: notice.Scope, ProjectPath: notice.ProjectPath}, notice.Scope) {
 			continue
 		}
 		rows = append(rows, Installed{ID: notice.ID, InstallRecord: InstallRecord{Scope: notice.Scope, ProjectPath: notice.ProjectPath}, Status: "removed-from-marketplace", Warnings: []string{"Removed from marketplace"}})

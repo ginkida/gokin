@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"slices"
 	"sort"
@@ -21,8 +22,12 @@ import (
 	"gokin/internal/hooks"
 	"gokin/internal/lifecycle"
 	"gokin/internal/logging"
+	"gokin/internal/mcp"
+	"gokin/internal/permission"
 	"gokin/internal/security"
 	"gokin/internal/tools"
+
+	"google.golang.org/genai"
 )
 
 const briefResultInstruction = "Final answer style: give a single-line summary of the result. Omit verification narration and changed-file lists (the caller receives files_changed separately). Report any material failure or limitation honestly in that line. If a structured output schema is specified, follow it and keep string summaries concise."
@@ -98,7 +103,14 @@ const (
 // Nil writers use the process stdout/stderr. Callers that intentionally want
 // to discard a stream should pass io.Discard explicitly.
 type HeadlessOptions struct {
-	Lifecycle *lifecycle.Trace
+	PermissionPrompt       permission.PromptHandler
+	SDKProtocol            bool
+	SDKUserMessageUUID     string
+	SDKTaskReport          *SDKTaskReport
+	SDKInterruptReceipts   bool // set by the SDK stream transport
+	SDKBackgroundTasks     bool // the SDK transport owns cancellation and joins on close
+	IncludePartialMessages bool
+	Lifecycle              *lifecycle.Trace
 	// StrictPermissions makes the first ordinary tool denial terminal.
 	StrictPermissions bool
 	// PermissionMode labels denial diagnostics; CLI config enforces the mode.
@@ -122,8 +134,8 @@ type HeadlessOptions struct {
 	// Timeout is an overall execution deadline for this invocation. Zero means
 	// no extra wall-clock deadline; model/tool/idle safety timeouts still apply.
 	Timeout time.Duration
-	// MaxBudgetUSD is a hard invocation cost ceiling. Zero disables the ceiling.
-	// Positive limits require an explicitly known provider/model tariff.
+	// MaxBudgetUSD caps one invocation or a streaming SDK query. Zero disables
+	// the ceiling. Positive limits require a known provider/model tariff.
 	MaxBudgetUSD float64
 	// InlineExternalSteers keeps accepted final-window steering inside this
 	// synchronous invocation. Detached workers enable it so durable inbox
@@ -274,14 +286,17 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 	if opts.Timeout < 0 {
 		return emitEarlyFailure("validation", fmt.Errorf("timeout must be zero or greater"))
 	}
-	if opts.MaxBudgetUSD < 0 {
-		return emitEarlyFailure("validation", fmt.Errorf("maximum budget must be zero or greater"))
+	if opts.MaxBudgetUSD < 0 || math.IsNaN(opts.MaxBudgetUSD) || math.IsInf(opts.MaxBudgetUSD, 0) {
+		return emitEarlyFailure("validation", fmt.Errorf("maximum budget must be finite and zero or greater"))
 	}
 	if opts.JSONSchema != nil && format == HeadlessOutputText {
 		return emitEarlyFailure(
 			"validation",
 			fmt.Errorf("structured output requires json or stream-json output format"),
 		)
+	}
+	if opts.SDKTaskReport != nil {
+		prompt = opts.SDKTaskReport.text
 	}
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" && (a == nil || a.hooksManager == nil) {
@@ -312,8 +327,22 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 	// untouched: in particular, a headless caller must never replace another
 	// turn's cancellation owner and later clear its processing flag.
 	runCtx, cancel := context.WithCancel(ctx)
+	if opts.SDKProtocol && opts.SDKBackgroundTasks {
+		runCtx = ContextWithSDKBackgroundTasks(runCtx, opts.StreamState)
+	}
+	if opts.SDKTaskReport != nil {
+		runCtx = context.WithValue(runCtx, sdkTaskReportKey{}, opts.SDKTaskReport)
+	}
 	runCtx = client.NewOutputRecoveryBudget(runCtx)
+	if opts.PermissionPrompt != nil {
+		runCtx = permission.ContextWithPromptHandler(runCtx, opts.PermissionPrompt)
+	}
 	permissionMode := opts.PermissionMode
+	if opts.SDKProtocol {
+		if current := a.permManager.SDKMode(); current != "" {
+			permissionMode = current
+		}
+	}
 	if permissionMode == "" {
 		a.mu.Lock()
 		if a.planningModeEnabled {
@@ -328,49 +357,95 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 		runCtx = tools.ContextWithoutSelfReview(runCtx)
 	}
 	runCtx = tools.ContextWithMaxTurns(runCtx, opts.MaxTurns)
-	runCtx = tools.ContextWithMaxBudgetUSD(runCtx, opts.MaxBudgetUSD)
-	claim, err := a.claimHeadlessForeground(cancel)
+	if opts.SDKProtocol {
+		runCtx = tools.ContextWithSDKTurnBudget(runCtx, opts.MaxBudgetUSD)
+	} else {
+		runCtx = tools.ContextWithMaxBudgetUSD(runCtx, opts.MaxBudgetUSD)
+	}
+	budgetLedger, budgeted := tools.InvocationBudgetLedgerFromContext(runCtx)
+	_, budgetAtStart := budgetLedger.Snapshot()
+	claim, err := a.claimHeadlessForeground(cancel, opts.SDKProtocol)
 	if err != nil {
 		cancel()
 		return emitEarlyFailure("headless_busy", err)
 	}
-	// claimHeadlessForeground creates this invocation's terminal owner; bind
-	// delegated-agent accounting only after that token exists.
-	runCtx = a.withHeadlessInvocationScope(runCtx)
 	defer a.closeAsyncHooks()
-	runCtx = a.withAuxiliaryRequests(runCtx)
-	if a.contextManager != nil {
-		a.contextManager.SetAuxiliaryRequestContext(runCtx)
-	}
 	restoreInlineSteers := a.executor.SetInlineFinalUserSteers(opts.InlineExternalSteers)
 	defer restoreInlineSteers()
 	pipelineStarted := false
 	defer func() {
 		cancel()
+		if opts.SDKProtocol {
+			a.session.PruneMessageUUIDs()
+		}
 		a.releaseHeadlessForeground(claim, pipelineStarted)
 	}()
+	if report := opts.SDKTaskReport; report != nil {
+		if !a.SDKTaskReportsCanRun() {
+			result.Status = "skipped"
+			return result, nil
+		}
+		admitted, err := a.claimSDKTaskReport(report)
+		if err != nil {
+			return emitEarlyFailure("task_report", err)
+		}
+		if !admitted {
+			result.Status = "skipped"
+			return result, nil
+		}
+	}
+	if err := a.ActivateMainAgent(runCtx); err != nil {
+		return emitEarlyFailure("main_agent", err)
+	}
+	if warning := a.takeMainAgentWarning(); warning != "" {
+		fmt.Fprintln(opts.Stderr, warning)
+	}
+	if opts.SDKProtocol {
+		if err := a.applySDKTurnModel(runCtx); err != nil {
+			return emitEarlyFailure("sdk_model", err)
+		}
+		runCtx = a.withSDKThinkingBudget(runCtx)
+	}
+	// claimHeadlessForeground creates this invocation's terminal owner; bind
+	// delegated-agent accounting only after that token exists.
+	runCtx = a.withHeadlessInvocationScope(runCtx)
+	runCtx = a.withAuxiliaryRequests(runCtx)
+	if a.contextManager != nil {
+		a.contextManager.SetAuxiliaryRequestContext(runCtx)
+	}
 	runCtx = a.withSessionStartHooks(runCtx)
 	if err := hooks.AwaitSessionStart(runCtx); err != nil {
 		return emitEarlyFailure("session_start", err)
 	}
-	var startupFollowup string
-	if initial := a.takeSessionInitialMessage(); initial != "" {
-		startupFollowup, prompt = prompt, initial
+	hasSubmittedPrompt := prompt != ""
+	var startupFollowups []string
+	for _, message := range []string{a.takeSessionInitialMessage(), a.takeMainAgentInitialPrompt(), prompt} {
+		if message != "" {
+			startupFollowups = append(startupFollowups, message)
+		}
 	}
-	if strings.TrimSpace(prompt) == "" {
+	if len(startupFollowups) == 0 {
 		return emitEarlyFailure("validation", fmt.Errorf("prompt is required; pass a prompt or provide SessionStart initialUserMessage"))
 	}
+	prompt, startupFollowups = startupFollowups[0], startupFollowups[1:]
 	// Re-evaluate durable recovery state only after the shared foreground slot
 	// is ours. The prior turn may have persisted a retry while this invocation
 	// was waiting to claim the slot; launching an unrelated prompt from the
 	// earlier snapshot would bypass that lineage.
 	var headlessLineage conversationLineage
-	pendingRecovery, headlessLineage, err = a.prepareHeadlessRecovery(prompt)
+	if report := opts.SDKTaskReport; report != nil {
+		headlessLineage = a.captureConversationLineage()
+	} else {
+		pendingRecovery, headlessLineage, err = a.prepareHeadlessRecovery(prompt)
+	}
 	if err != nil {
 		return emitEarlyFailure("recovery_pending", err)
 	}
 	result.SessionID = headlessLineage.sessionID
 	memoryQuery := prompt
+	if opts.SDKTaskReport != nil {
+		memoryQuery = ""
+	}
 	if pendingRecovery != nil {
 		claimEpoch := headlessLineage.epoch
 		claimed, checkpoints, claimErr := a.claimPendingRecovery(
@@ -406,9 +481,86 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 		goalTextMode = true
 	}
 	var sp headlessOutputPresenter
+	var delegated *sdkDelegatedTranscript
 	switch format {
 	case HeadlessOutputStreamJSON:
-		sp = newStreamJSONPresenter(opts.Stdout, result.SessionID, opts.StreamState)
+		if opts.SDKProtocol {
+			sdk := newSDKJSONPresenter(opts.Stdout, result.SessionID, opts.IncludePartialMessages, false)
+			sdk.taskReport = opts.SDKTaskReport
+			if a.sessionManager.PersistenceEnabled() {
+				delegated = &sdkDelegatedTranscript{}
+				if opts.StreamState != nil {
+					delegated = &opts.StreamState.delegated
+				}
+				delegated.begin(headlessLineage, func(frames []json.RawMessage) error {
+					return a.saveSDKDelegatedTranscript(headlessLineage, frames)
+				})
+				defer delegated.finish(false)
+				sdk.delegated, sdk.lineage = delegated, headlessLineage
+			}
+			sdk.bindAbortedUUID = func(content *genai.Content, id string) {
+				if a.recoveryEpoch.Load() == headlessLineage.epoch {
+					a.session.BindAbortedMessageUUID(headlessLineage.sessionID, content, id)
+				}
+			}
+			sdk.bindMessageUUID = func(content *genai.Content, id string, endPart int) {
+				if a.recoveryEpoch.Load() != headlessLineage.epoch {
+					return
+				}
+				if endPart > 0 {
+					a.session.BindResultFrameUUID(headlessLineage.sessionID, content, id, endPart)
+				} else {
+					a.session.BindMessageUUID(headlessLineage.sessionID, content, id)
+				}
+			}
+			if opts.SDKInterruptReceipts {
+				sdk.capabilities = []string{"interrupt_receipt_v1", "interrupt_cancel_queued_v1"}
+			}
+			if mcp.IsLocalSDKMCPControl(runCtx) {
+				sdk.capabilities = append(sdk.capabilities, "mcp_read_resource_v1", "mcp_tool_ui_meta_v1")
+				sdk.capabilities = append(sdk.capabilities, sdkMCPCallCapabilities()...)
+			}
+			sdk.toolName = a.sdkCanonicalToolName
+			sdk.mainAgent = a.activeMainAgentName()
+			sdk.outputStyle = a.sdkOutputStyle()
+			sdk.mcpServers = a.sdkMCPStatus(runCtx)
+			if a.agentTypeRegistry != nil {
+				sdk.agents = a.agentTypeRegistry.ListAll()
+			}
+			names := a.SDKToolNames()
+			for i, name := range names {
+				names[i] = a.sdkCanonicalToolName(name)
+			}
+			cwd := a.workDir
+			if binding := a.executor.WorkspaceBinding(); binding.WorkDir != "" {
+				cwd = binding.WorkDir
+			}
+			sdk.Initialize(cwd, a.clientSnapshot().GetModel(), permissionMode, names, nil)
+			runCtx = client.ContextWithMessageObserver(runCtx, func(event client.MessageEvent) {
+				if event.AgentID != "" && a.recoveryEpoch.Load() != headlessLineage.epoch {
+					return
+				}
+				a.observeSDKContextUsage(headlessLineage, event)
+				a.observeSDKSessionUsage(headlessLineage, event)
+				sdk.Observe(event)
+			})
+			if opts.SDKBackgroundTasks && opts.StreamState != nil {
+				runCtx = agent.WithBackgroundTaskObserver(runCtx, func(task agent.BackgroundTask) func(*agent.AgentResult) {
+					if a.recoveryEpoch.Load() != headlessLineage.epoch {
+						return nil
+					}
+					return opts.StreamState.background.start(headlessLineage.sessionID, task, sdk.emitTask, func(run *sdkBackgroundTask, status string, result *agent.AgentResult) func() {
+						report := &SDKTaskReport{lineage: headlessLineage, runID: run.runID,
+							text: sdkTaskReportPrompt(run, status, result, sdk.redactor.Redact)}
+						return a.prepareSDKTaskReportDelivery(opts.StreamState, run, report)
+					}, a.saveSDKShellOutput)
+				})
+				runCtx = agent.WithShellBackgroundTaskObserver(runCtx)
+			}
+			sp = sdk
+		} else {
+			sp = newStreamJSONPresenter(opts.Stdout, result.SessionID, opts.StreamState)
+		}
 	default:
 		presenterWriter := io.Discard
 		if format == HeadlessOutputText && !goalTextMode && !opts.Brief {
@@ -439,7 +591,7 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 			}
 		}
 	}()
-	a.prepareHeadlessRuntime()
+	a.prepareHeadlessRuntime(opts.SDKProtocol && opts.SDKBackgroundTasks)
 	restoreStructuredInstruction := a.installStructuredOutputInstruction(opts.JSONSchema)
 	defer restoreStructuredInstruction()
 
@@ -493,10 +645,16 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 			if goalCommand || localCommand {
 				prompt, memoryQuery = work, work
 			}
-			a.goalMu.Lock()
-			a.goalNext = nil
-			a.goalMu.Unlock()
+			if opts.SDKTaskReport == nil {
+				a.goalMu.Lock()
+				a.goalNext = nil
+				a.goalMu.Unlock()
+			}
 			turnCtx := runCtx
+			if opts.SDKProtocol && hasSubmittedPrompt && opts.SDKUserMessageUUID != "" &&
+				len(startupFollowups) == 0 && pendingRecovery == nil && !goalCommand && !localCommand {
+				turnCtx = context.WithValue(turnCtx, sdkUserMessageUUIDKey{}, opts.SDKUserMessageUUID)
+			}
 			if goalCommand {
 				if goal := a.session.GoalState().Current; goal != nil {
 					turnCtx = context.WithValue(runCtx, goalContinuationKey{}, &goalContinuation{sessionID: a.session.GetID(), goalID: goal.ID, epoch: a.recoveryEpoch.Load(), turns: goal.Turns})
@@ -559,7 +717,7 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 					a.recordHeadlessTerminalOutcome("structured_output", structuredErr.Error())
 				}
 				a.finalizeDeferredGoalTurn(turnCtx, deferred, result.Result, finalizationErr)
-				if structuredErr != nil || !a.headlessPipelineHealthy(runCtx) {
+				if structuredErr != nil || !a.headlessPipelineHealthy(runCtx) || opts.SDKTaskReport != nil {
 					break
 				}
 				next := a.takeGoalContinuation()
@@ -571,11 +729,11 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 				turnCtx = context.WithValue(turnCtx, goalContinuationKey{}, next)
 			}
 		}
-		if startupFollowup == "" || structuredErr != nil || !a.headlessPipelineHealthy(runCtx) {
+		if len(startupFollowups) == 0 || structuredErr != nil || !a.headlessPipelineHealthy(runCtx) {
 			break
 		}
-		prompt, memoryQuery = startupFollowup, startupFollowup
-		startupFollowup = ""
+		prompt, startupFollowups = startupFollowups[0], startupFollowups[1:]
+		memoryQuery = prompt
 	}
 	result.Result = selectHeadlessResult(sp.Result(), a.headlessFinalResultSnapshot())
 
@@ -591,6 +749,11 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 
 	trace.Phase("async_hook_cleanup")
 	a.closeAsyncHooks()
+	var sdkUsage chat.SDKSessionUsage
+	if _, ok := sp.(*sdkJSONPresenter); ok {
+		a.session.AddSDKTurnDuration(headlessLineage.sessionID, time.Since(started).Milliseconds())
+		sdkUsage = a.session.SDKUsage()
+	}
 	// Persist the turn SYNCHRONOUSLY so a subsequent headless resume continues
 	// this conversation. The normal SaveAfterMessage path is async +
 	// debounced and may not flush before the process exits. Save() is a no-op
@@ -606,14 +769,23 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 		// journal first so an exact resume cannot repeat a mutation that already
 		// completed before finalization failed.
 		a.syncToolCheckpoints()
-		if err := a.sessionManager.Save(); err != nil {
+		save := a.sessionManager.Save
+		if report := opts.SDKTaskReport; report != nil && report.durable {
+			save = func() error { return a.completeSDKTaskReport(report) }
+		}
+		if err := save(); err != nil {
 			saveErr = fmt.Errorf("failed to persist session: %w", err)
 			fmt.Fprintf(opts.Stderr, "Error: %v\n", saveErr)
+		} else if delegated != nil {
+			if err := delegated.finish(true); err != nil {
+				saveErr = fmt.Errorf("failed to save delegated transcript: %w", err)
+				fmt.Fprintf(opts.Stderr, "Error: %v\n", saveErr)
+			}
 		}
 	}
 
 	// Headless is a second exit path that never reaches gracefulShutdown, so it
-	if pipelineStarted && runCtx.Err() == nil {
+	if pipelineStarted && runCtx.Err() == nil && opts.SDKTaskReport == nil {
 		if goal := a.session.GoalState().Current; goal != nil && goal.Status == goals.Active {
 			a.recordHeadlessTerminalOutcome("goal_unfinished", "Goal remains active: "+goal.Reason)
 		}
@@ -706,13 +878,13 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 	if rounds, scoped := tools.InvocationModelTurnsClaimed(runCtx); scoped {
 		result.Usage.ModelRounds = rounds
 	}
-	if budgetLedger, budgeted := tools.InvocationBudgetLedgerFromContext(runCtx); budgeted {
+	if budgeted {
 		_, spent := budgetLedger.Snapshot()
-		// The shared ledger is authoritative for a budgeted invocation. Agent
+		// The shared ledger is authoritative for this turn's budget spend. Agent
 		// callbacks can aggregate nested results differently (and auxiliary
 		// planner/summarizer rounds are not all represented by AgentResult), so
 		// using their sum here can either double-count or omit real spend.
-		result.Cost.EstimatedUSD = spent
+		result.Cost.EstimatedUSD = max(0, spent-budgetAtStart)
 		result.Cost.Tracked = !errors.Is(runErr, tools.ErrCostUnavailable)
 	}
 	result.DurationMS = time.Since(started).Milliseconds()
@@ -799,6 +971,9 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 			}
 		}
 	}
+	if sdk, ok := sp.(*sdkJSONPresenter); ok {
+		return result, errors.Join(runErr, sdk.Complete(result, sdkUsage))
+	}
 	if format == HeadlessOutputJSON || format == HeadlessOutputStreamJSON {
 		if err := json.NewEncoder(opts.Stdout).Encode(result); err != nil {
 			outputErr := fmt.Errorf("write headless JSON result: %w", err)
@@ -863,7 +1038,7 @@ type headlessForegroundClaim struct {
 // headless invocation unsafe. The caller-created cancel function is installed
 // as the normal foreground cancellation owner, but its parent is the caller's
 // context rather than App.ctx.
-func (a *App) claimHeadlessForeground(cancel context.CancelFunc) (*headlessForegroundClaim, error) {
+func (a *App) claimHeadlessForeground(cancel context.CancelFunc, sdkProtocol bool) (*headlessForegroundClaim, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -880,6 +1055,9 @@ func (a *App) claimHeadlessForeground(cancel context.CancelFunc) (*headlessForeg
 		return nil, fmt.Errorf("headless execution cannot start while the application is shutting down")
 	}
 
+	if sdkProtocol {
+		a.applySDKTurnToolRulesLocked()
+	}
 	previousDirect := a.headlessDirect
 	a.beginHeadlessPolicyTrackingLocked()
 	a.headlessDirect = true
@@ -1098,25 +1276,23 @@ func (a *App) headlessFinalResultSnapshot() string {
 	return a.headlessFinalResult
 }
 
-func (a *App) prepareHeadlessRuntime() {
+func (a *App) prepareHeadlessRuntime(sdkBackgroundTasks bool) {
 	// Keep logs out of stdout/stderr so eval output remains the model answer.
 	if a.config == nil || !a.config.Debug {
 		logging.DisableLogging()
 	}
 
-	// A one-shot result cannot truthfully succeed while detached work is still
-	// running: the process releases its session lease and cancels App resources
-	// immediately after this turn. Remove background arguments from the model
-	// schema and retain a runtime rejection for malformed/hallucinated calls.
+	// Only the SDK connection owns agents past the end of an individual turn.
 	if a.registry != nil {
+		allowBackground := sdkBackgroundTasks && os.Getenv("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS") != "1"
 		if tool, ok := a.registry.Get("bash"); ok {
 			if bash, ok := tool.(*tools.BashTool); ok {
-				bash.SetBackgroundAllowed(false)
+				bash.SetBackgroundAllowed(allowBackground)
 			}
 		}
 		if tool, ok := a.registry.Get("task"); ok {
 			if task, ok := tool.(*tools.TaskTool); ok {
-				task.SetBackgroundAllowed(false)
+				task.SetBackgroundAllowed(allowBackground)
 			}
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"gokin/internal/client"
+	appcontext "gokin/internal/context"
 )
 
 // MaxRunSystemPromptBytes bounds the combined invocation-only prompt supplied
@@ -68,7 +69,9 @@ func (a *App) hasRunSystemPromptCustomization() bool {
 		return false
 	}
 	a.runSystemPromptMu.RLock()
-	custom := a.runSystemPromptReplace || a.runSystemPromptAppend != "" || a.runBriefPrompt != ""
+	style, omitCoding := a.outputStylePrompt()
+	custom := a.runSystemPromptReplace || a.runSystemPromptAppend != "" || a.runBriefPrompt != "" ||
+		a.mainAgentPrompt != "" || style != "" || omitCoding
 	a.runSystemPromptMu.RUnlock()
 	return custom
 }
@@ -80,14 +83,22 @@ func (a *App) composeRunSystemInstruction(base string) string {
 	a.runSystemPromptMu.RLock()
 	replace := a.runSystemPromptReplace
 	replacement := a.runSystemPromptReplacement
+	agentPrompt := a.mainAgentPrompt
 	appended := a.runSystemPromptAppend
 	structured := a.runStructuredOutputPrompt
 	brief := a.runBriefPrompt
+	style, omitCoding := a.outputStylePrompt()
 	a.runSystemPromptMu.RUnlock()
 
 	result := base
+	if agentPrompt != "" {
+		result = agentPrompt
+	}
 	if replace {
 		result = replacement
+	}
+	if omitCoding && !replace && agentPrompt == "" {
+		result = appcontext.WithoutDefaultCodingGuidance(result)
 	}
 	if appended != "" {
 		if result != "" {
@@ -100,6 +111,12 @@ func (a *App) composeRunSystemInstruction(base string) string {
 			result = strings.TrimRight(result, "\r\n") + "\n\n"
 		}
 		result += brief
+	}
+	if style != "" {
+		if result != "" {
+			result = strings.TrimRight(result, "\r\n") + "\n\n"
+		}
+		result += style
 	}
 	if structured != "" {
 		if result != "" {

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"gokin/internal/claudesources"
 	"gopkg.in/yaml.v3"
 )
 
@@ -32,6 +33,7 @@ type claudeSettingsFields struct {
 	sideloadDisabled            *bool
 	sideloadSet                 bool
 	managedPluginPolicy         []byte
+	pluginOnlyAgents            *bool
 	httpPolicy                  httpHookPolicy
 }
 
@@ -66,6 +68,49 @@ func (m *Manager) ConfigureClaudeSettings(projectDir, userDir string, trusted bo
 	m.claudeProjectDir, m.claudeUserDir, m.claudeTrusted = projectDir, userDir, trusted
 	m.claudeConfigured = true
 	m.claudeFingerprint = ""
+}
+
+func (m *Manager) ConfigureClaudeSettingSources(sources claudesources.Selection) {
+	m.claudeMu.Lock()
+	defer m.claudeMu.Unlock()
+	if m.claudeSettingSources != sources {
+		m.claudeSettingSources = sources
+		m.claudeFingerprint = ""
+	}
+}
+
+func (m *Manager) ClaudeSettingSources() claudesources.Selection {
+	m.claudeMu.Lock()
+	defer m.claudeMu.Unlock()
+	return m.claudeSettingSources
+}
+
+// Callers hold claudeMu and supply only authorized project roots.
+func (m *Manager) claudeOrdinarySettings(roots []string) []claudeSettingsSource {
+	var sources []claudeSettingsSource
+	seenLocal := make(map[string]bool)
+	if m.claudeUserDir != "" && m.claudeSettingSources.Includes(claudesources.User) {
+		sources = append(sources, claudeSettingsSource{path: filepath.Join(m.claudeUserDir, "settings.json"), provenance: "claude:user"})
+	}
+	for _, root := range roots {
+		prefix := "claude:"
+		if root != m.claudeProjectDir {
+			prefix += "repository:" + root + ":"
+		}
+		dir := filepath.Join(root, ".claude")
+		if m.claudeSettingSources.Includes(claudesources.Project) {
+			sources = append(sources, claudeSettingsSource{path: filepath.Join(dir, "settings.json"), provenance: prefix + "project"})
+		}
+		if m.claudeSettingSources.Includes(claudesources.Local) {
+			for _, path := range claudesources.LocalSettingsPaths(root) {
+				if !seenLocal[path] {
+					sources = append(sources, claudeSettingsSource{path: path, provenance: prefix + "local"})
+					seenLocal[path] = true
+				}
+			}
+		}
+	}
+	return sources
 }
 
 // ClaudeWorkspaceTrusted returns the trust decision captured by this session.
@@ -138,25 +183,32 @@ func validateSettingsNode(node *yaml.Node, depth int) error {
 	return nil
 }
 
+func parseClaudeSettingsObject(data []byte) (*yaml.Node, error) {
+	if !json.Valid(data) {
+		return nil, fmt.Errorf("settings must contain one valid JSON object")
+	}
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		return nil, err
+	}
+	if len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("settings must be a JSON object")
+	}
+	if err := validateSettingsNode(&document, 0); err != nil {
+		return nil, err
+	}
+	return document.Content[0], nil
+}
+
 func settingsFields(data []byte, managed bool) (claudeSettingsFields, error) {
 	var fields claudeSettingsFields
 	if managed && len(bytes.TrimSpace(data)) == 0 {
 		data = []byte("{}")
 	}
-	if !json.Valid(data) {
-		return fields, fmt.Errorf("settings must contain one valid JSON object")
-	}
-	var document yaml.Node
-	if err := yaml.Unmarshal(data, &document); err != nil {
+	root, err := parseClaudeSettingsObject(data)
+	if err != nil {
 		return fields, err
 	}
-	if len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
-		return fields, fmt.Errorf("settings must be a JSON object")
-	}
-	if err := validateSettingsNode(&document, 0); err != nil {
-		return fields, err
-	}
-	root := document.Content[0]
 	if managed {
 		fields.managedPluginPolicy = append([]byte(nil), data...)
 	}
@@ -180,6 +232,20 @@ func settingsFields(data []byte, managed bool) (claudeSettingsFields, error) {
 			fields.plugins = value
 		case "pluginConfigs":
 			fields.pluginConfigs = value
+		case "strictPluginOnlyCustomization":
+			if managed {
+				locked := true
+				switch {
+				case value.Tag == "!!bool":
+					locked = value.Value == "true"
+				case value.Kind == yaml.SequenceNode:
+					locked = false
+					for _, item := range value.Content {
+						locked = locked || item.Tag == "!!str" && item.Value == "agents"
+					}
+				}
+				fields.pluginOnlyAgents = &locked
+			}
 		case "disableSideloadFlags":
 			if !managed {
 				continue
@@ -304,19 +370,7 @@ func (m *Manager) RefreshClaudeSettings() error {
 	// enable flag. Ignored lower tiers cannot break managed-only enforcement.
 	if refreshErr == nil && (enabled && !only && !disabledManaged || m.claudePluginDiscovery || len(m.claudePluginDirs) > 0 && !only && !disabledManaged) {
 		ordinaryLoaded = true
-		var ordinary []claudeSettingsSource
-		if m.claudeUserDir != "" {
-			ordinary = append(ordinary, claudeSettingsSource{path: filepath.Join(m.claudeUserDir, "settings.json"), provenance: "claude:user"})
-		}
-		for _, directory := range m.claudeProjectRoots() {
-			projectSource, localSource := "claude:project", "claude:local"
-			if directory != m.claudeProjectDir {
-				projectSource, localSource = "claude:repository:"+directory+":project", "claude:repository:"+directory+":local"
-			}
-			ordinary = append(ordinary,
-				claudeSettingsSource{path: filepath.Join(directory, ".claude", "settings.json"), provenance: projectSource},
-				claudeSettingsSource{path: filepath.Join(directory, ".claude", "settings.local.json"), provenance: localSource})
-		}
+		ordinary := m.claudeOrdinarySettings(m.claudeProjectRoots())
 		for i := range ordinary {
 			if refreshErr = readSource(&ordinary[i]); refreshErr != nil {
 				break
@@ -333,12 +387,8 @@ func (m *Manager) RefreshClaudeSettings() error {
 	// HTTP restrictions apply even to managed hooks. In managed-only mode,
 	// inspect just these fields in otherwise ignored lower tiers.
 	if refreshErr == nil && !ordinaryLoaded {
-		paths := []string{}
-		if m.claudeUserDir != "" {
-			paths = append(paths, filepath.Join(m.claudeUserDir, "settings.json"))
-		}
-		paths = append(paths, m.claudeProjectSettingsPaths()...)
-		for _, path := range paths {
+		for _, source := range m.claudeOrdinarySettings(m.claudeProjectRoots()) {
+			path := source.path
 			data, err := read(path)
 			if err != nil {
 				refreshErr = err
@@ -352,6 +402,28 @@ func (m *Manager) RefreshClaudeSettings() error {
 			sources = append(sources, claudeSettingsSource{path: path, fields: claudeSettingsFields{httpPolicy: policy}})
 		}
 	}
+	var liveFingerprint string
+	if enabled && !only && !disabled {
+		for _, layer := range []struct {
+			name  string
+			hooks *ClaudeFlagHooks
+		}{
+			{"launch", m.claudeLaunchFlagHooks},
+			{sdkFlagHookLayer, m.claudeLiveFlagHooks},
+		} {
+			if layer.hooks.count() == 0 {
+				continue
+			}
+			if layer.name == sdkFlagHookLayer {
+				liveFingerprint = layer.hooks.fingerprint
+			} else {
+				fmt.Fprintf(hash, "flag-hooks:%s:%s:", layer.name, layer.hooks.fingerprint)
+			}
+			sources = append(sources, claudeSettingsSource{
+				path: layer.name, provenance: flagHookProvenance, definitions: layer.hooks.definitions,
+			})
+		}
+	}
 	var selectedPlugins []ClaudePlugin
 	if refreshErr == nil && (m.claudePluginDiscovery || !disabledManaged) {
 		var pluginSources []claudeSettingsSource
@@ -361,7 +433,8 @@ func (m *Manager) RefreshClaudeSettings() error {
 	for _, plugin := range selectedPlugins {
 		fmt.Fprintf(hash, "plugin-runtime:%s:", plugin.RuntimeFingerprint())
 	}
-	fingerprint := hex.EncodeToString(hash.Sum(nil))
+	policyFingerprint := hex.EncodeToString(hash.Sum(nil))
+	fingerprint := policyFingerprint + ":" + liveFingerprint
 	if refreshErr == nil && fingerprint == m.claudeFingerprint {
 		return nil
 	}
@@ -384,10 +457,12 @@ func (m *Manager) RefreshClaudeSettings() error {
 			}
 			source := &sources[i]
 			if !source.managed && source.plugin == nil {
-				if !enabled || only || disabled || source.fields.hooks == nil || source.fields.hooks.Tag == "!!null" {
+				if !enabled || only || disabled {
 					continue
 				}
-				source.definitions, refreshErr = parseClaudeHooks(*source.fields.hooks, 256, true)
+				if source.fields.hooks != nil && source.fields.hooks.Tag != "!!null" {
+					source.definitions, refreshErr = parseClaudeHooks(*source.fields.hooks, 256, true)
+				}
 			}
 			if refreshErr == nil && len(source.definitions) > 0 {
 				var registration *Registration
@@ -419,7 +494,13 @@ func (m *Manager) RefreshClaudeSettings() error {
 		m.claudeManagedOnly, m.claudeManagedDisabled, m.claudeManagedActive = only, disabledManaged, managedActive
 		m.claudePluginActive = pluginActive
 		m.claudePlugins = selectedPlugins
-		m.claudeRevision++
+		// A live SDK map takes effect at the next hook event. A tool whose
+		// pre-hook ran before that host update may continue after approval.
+		// Disk, managed and launch changes still fence a pending tool.
+		if m.claudeFingerprint == "" || policyFingerprint != m.claudePolicyFingerprint {
+			m.claudeRevision++
+		}
+		m.claudePolicyFingerprint = policyFingerprint
 		m.claudeFingerprint = fingerprint
 	} else {
 		// Repairing to the last successful contents must clear transient errors.

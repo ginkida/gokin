@@ -10,14 +10,16 @@ import (
 	"strings"
 	"time"
 
+	"gokin/internal/hooks"
 	"gokin/internal/pluginpolicy"
 )
 
 type marketplaceDeclaration struct {
-	Source     Source `json:"source"`
-	AutoUpdate *bool  `json:"autoUpdate,omitempty"`
-	Scope      string `json:"-"`
-	Base       string `json:"-"`
+	Source       Source `json:"source"`
+	AutoUpdate   *bool  `json:"autoUpdate,omitempty"`
+	Scope        string `json:"-"`
+	Base         string `json:"-"`
+	SettingsFile string `json:"-"`
 }
 type pluginDeclaration struct {
 	Enabled bool
@@ -48,7 +50,7 @@ func (m *Manager) startupPlan(ctx context.Context) (startupPlan, error) {
 	}
 	plan := startupPlan{Markets: map[string]marketplaceDeclaration{}, Plugins: map[string]pluginDeclaration{}, Env: map[string]string{}}
 	managed := startupPlan{Markets: map[string]marketplaceDeclaration{}, Plugins: map[string]pluginDeclaration{}, Env: map[string]string{}}
-	merge := func(target *startupPlan, fields map[string]json.RawMessage, scope, base string) error {
+	merge := func(target *startupPlan, fields map[string]json.RawMessage, scope, base, settingsFile string) error {
 		raw, set := fields["extraKnownMarketplaces"]
 		if !set {
 			raw, set = fields["additionalMarketplaces"]
@@ -70,7 +72,7 @@ func (m *Manager) startupPlan(ctx context.Context) (startupPlan, error) {
 					if !ValidName(name) || json.Unmarshal(raw, &entry) != nil || entry.Source.Kind == "" {
 						return fmt.Errorf("invalid marketplace declaration %q", name)
 					}
-					entry.Scope, entry.Base = scope, base
+					entry.Scope, entry.Base, entry.SettingsFile = scope, base, settingsFile
 					target.Markets[name] = entry
 				}
 			}
@@ -138,12 +140,18 @@ func (m *Manager) startupPlan(ctx context.Context) (startupPlan, error) {
 		if scope != "user" && !m.opts.Trusted {
 			continue
 		}
-		_, fields, err := m.settings(scope)
-		if err != nil {
-			return plan, err
-		}
-		if err := merge(&plan, fields, scope, base); err != nil {
-			return plan, err
+		for _, path := range m.settingsReadPaths(scope) {
+			fields, err := m.readObject(path)
+			if err != nil {
+				return plan, err
+			}
+			relativeBase := base
+			if scope == "local" {
+				relativeBase = filepath.Dir(filepath.Dir(path))
+			}
+			if err := merge(&plan, fields, scope, relativeBase, path); err != nil {
+				return plan, err
+			}
 		}
 	}
 	documents, err := pluginpolicy.ReadManagedDocuments(m.opts.ManagedDir)
@@ -158,7 +166,7 @@ func (m *Manager) startupPlan(ctx context.Context) (startupPlan, error) {
 		if json.Unmarshal(data, &fields) != nil || fields == nil {
 			return plan, fmt.Errorf("managed settings must be an object")
 		}
-		if err := merge(&managed, fields, "managed", base); err != nil {
+		if err := merge(&managed, fields, "managed", base, ""); err != nil {
 			return plan, err
 		}
 	}
@@ -172,6 +180,10 @@ func (m *Manager) startupPlan(ctx context.Context) (startupPlan, error) {
 		plan.Env[key] = value
 	}
 	for id, entry := range plan.Plugins {
+		if hooks.IsClaudeInstructionPlugin(id) {
+			delete(plan.Plugins, id)
+			continue
+		}
 		if entry.Enabled && strings.HasSuffix(id, "@claude-plugins-official") {
 			if _, explicit := plan.Markets["claude-plugins-official"]; !explicit {
 				plan.Markets["claude-plugins-official"] = marketplaceDeclaration{Source: pluginpolicy.OfficialMarketplace(), Scope: entry.Scope, Base: base}
@@ -441,7 +453,11 @@ func (m *Manager) syncLifecycle(ctx context.Context, declarations, updates bool)
 			if json.Unmarshal(raw, &record) != nil {
 				return report, fmt.Errorf("invalid plugin install record")
 			}
-			if record.Scope != "user" && (!m.opts.Trusted || !samePath(record.ProjectPath, m.opts.WorkDir)) {
+			managedInstall := wanted && declaration.Scope == "managed" && declaration.Enabled && record.Scope == "user"
+			if !managedInstall && !m.opts.SettingSources.IncludesName(record.Scope) {
+				continue
+			}
+			if record.Scope != "user" && (!m.opts.Trusted || !m.scopeMatches(record, record.Scope)) {
 				continue
 			}
 			wantedScope := declaration.Scope
@@ -560,8 +576,9 @@ func (m *Manager) SetMarketplaceAutoUpdate(ctx context.Context, name string, on 
 	entry["autoUpdate"], _ = json.Marshal(on)
 	known[name], _ = json.Marshal(entry)
 	documents := map[string]any{filepath.Join(m.pluginDir, "known_marketplaces.json"): known}
-	if declared && declaration.Scope != "managed" {
-		path, settings, err := m.settings(declaration.Scope)
+	if declared && declaration.Scope != "managed" && declaration.SettingsFile != "" {
+		path := declaration.SettingsFile
+		settings, err := m.readObject(path)
 		if err != nil {
 			return Result{}, err
 		}

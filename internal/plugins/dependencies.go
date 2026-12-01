@@ -27,12 +27,8 @@ func (m *Manager) dependencyNodes(scope string, effectiveEnablement ...map[strin
 	if len(effectiveEnablement) > 0 {
 		enabled = effectiveEnablement[0]
 	} else {
-		_, settings, err := m.settings(scope)
-		if err != nil {
-			return nil, err
-		}
-		enabled, err = enabledEntries(settings)
-		if err != nil {
+		enabled = make(map[string]bool)
+		if err := m.mergeScopedPluginEnable(enabled, scope); err != nil {
 			return nil, err
 		}
 	}
@@ -49,57 +45,54 @@ func (m *Manager) dependencyNodes(scope string, effectiveEnablement ...map[strin
 		if _, changed, _ := aliases.Resolve(id); changed {
 			continue
 		}
-		for _, raw := range records {
-			var record InstallRecord
-			if json.Unmarshal(raw, &record) != nil {
-				return nil, fmt.Errorf("invalid plugin record")
-			}
-			if !m.scopeMatches(record, scope) {
-				continue
-			}
-			manifest, err := m.installedManifest(record)
-			unavailable := os.IsNotExist(err)
-			if err != nil && !unavailable {
-				return nil, err
-			}
-			if unavailable {
-				manifest = map[string]json.RawMessage{}
-			}
-			var name, version string
-			json.Unmarshal(manifest["name"], &name)
-			json.Unmarshal(manifest["version"], &version)
-			if name == "" {
-				name, _, _ = strings.Cut(id, "@")
-			}
-			if record.ResolvedVersion != "" {
-				version = record.ResolvedVersion
-			}
-			dependencies, err := plugindeps.Parse(manifest["dependencies"])
-			if err != nil {
-				return nil, fmt.Errorf("plugin %s: %w", id, err)
-			}
-			for i := range dependencies {
-				dependencies[i].Name, dependencies[i].Marketplace = renamedDependency(aliases, id, dependencies[i].Name, dependencies[i].Marketplace)
-			}
-			on := !unavailable
-			if raw, exists := manifest["defaultEnabled"]; exists {
-				json.Unmarshal(raw, &on)
-			}
-			if value, set := enabled[id]; set {
-				on = value
-			}
-			if value, set := policy.Enabled[id]; set {
-				on = value
-			}
-			if record.Source.Kind == "command" && record.Source.Mode == "link" && pluginpolicy.PathWithin(record.LinkedRoot, m.opts.WorkDir) {
-				on = false
-			}
-			if info, statErr := os.Stat(record.InstallPath); unavailable || statErr != nil || !info.IsDir() {
-				on = false
-			}
-			result[id] = installedDependencyNode{Node: plugindeps.Node{ID: id, Name: name, Version: version, Enabled: on, Dependencies: dependencies}, Record: record}
-			break
+		index, record, err := m.scopedInstallRecord(records, scope)
+		if err != nil {
+			return nil, err
 		}
+		if index < 0 {
+			continue
+		}
+		manifest, err := m.installedManifest(record)
+		unavailable := os.IsNotExist(err)
+		if err != nil && !unavailable {
+			return nil, err
+		}
+		if unavailable {
+			manifest = map[string]json.RawMessage{}
+		}
+		var name, version string
+		json.Unmarshal(manifest["name"], &name)
+		json.Unmarshal(manifest["version"], &version)
+		if name == "" {
+			name, _, _ = strings.Cut(id, "@")
+		}
+		if record.ResolvedVersion != "" {
+			version = record.ResolvedVersion
+		}
+		dependencies, err := plugindeps.Parse(manifest["dependencies"])
+		if err != nil {
+			return nil, fmt.Errorf("plugin %s: %w", id, err)
+		}
+		for i := range dependencies {
+			dependencies[i].Name, dependencies[i].Marketplace = renamedDependency(aliases, id, dependencies[i].Name, dependencies[i].Marketplace)
+		}
+		on := !unavailable
+		if raw, exists := manifest["defaultEnabled"]; exists {
+			json.Unmarshal(raw, &on)
+		}
+		if value, set := enabled[id]; set {
+			on = value
+		}
+		if value, set := policy.Enabled[id]; set {
+			on = value
+		}
+		if record.Source.Kind == "command" && record.Source.Mode == "link" && pluginpolicy.PathWithin(record.LinkedRoot, m.opts.WorkDir) {
+			on = false
+		}
+		if info, statErr := os.Stat(record.InstallPath); unavailable || statErr != nil || !info.IsDir() {
+			on = false
+		}
+		result[id] = installedDependencyNode{Node: plugindeps.Node{ID: id, Name: name, Version: version, Enabled: on, Dependencies: dependencies}, Record: record}
 	}
 	return result, nil
 }

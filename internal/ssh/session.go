@@ -27,30 +27,43 @@ type SessionManager struct {
 	maxIdle  time.Duration // Auto-close idle sessions
 	stopCh   chan struct{} // Stop cleanup goroutine
 	stopOnce sync.Once     // Guard against double-close on Stop
+	doneCh   chan struct{}
+	stopped  bool
+	started  bool
 }
 
 // NewSessionManager creates a session manager.
 func NewSessionManager() *SessionManager {
-	sm := &SessionManager{
+	return &SessionManager{
 		sessions: make(map[string]*SSHClient),
 		maxIdle:  15 * time.Minute, // Default 15 minute idle timeout
 		stopCh:   make(chan struct{}),
+		doneCh:   make(chan struct{}),
 	}
+}
 
-	// Start cleanup goroutine. The recover guard is important: a panic in
+// Start only after the first successful connection. Registries are frequently
+// cloned/rebuilt without using SSH; constructing an unused tool must not keep
+// its manager reachable forever through an unnecessary cleanup goroutine.
+// Caller owns m.mu, which also serializes startup against Stop.
+func (m *SessionManager) startCleanupLocked() {
+	if m.started {
+		return
+	}
+	m.started = true
+	// The recover guard is important: a panic in
 	// CleanupIdle (e.g., from a buggy SSHClient.Close in a future change)
 	// would silently kill the loop and leave idle sessions accumulating
 	// for the rest of the process lifetime, with zero log signal.
 	go func() {
+		defer close(m.doneCh)
 		defer func() {
 			if r := recover(); r != nil {
 				logging.Error("ssh cleanup loop panicked", "panic", r)
 			}
 		}()
-		sm.cleanupLoop()
+		m.cleanupLoop()
 	}()
-
-	return sm
 }
 
 // SetMaxIdle sets the maximum idle time before a session is closed.
@@ -62,43 +75,60 @@ func (m *SessionManager) SetMaxIdle(d time.Duration) {
 
 // GetOrCreate returns existing session or creates new one.
 func (m *SessionManager) GetOrCreate(ctx context.Context, config *SSHConfig) (*SSHClient, error) {
-	// Build session key
-	key := fmt.Sprintf("%s@%s:%d", config.User, config.Host, config.Port)
-
-	// Check for existing session
-	m.mu.RLock()
-	client, exists := m.sessions[key]
-	m.mu.RUnlock()
-
-	if exists {
-		// Verify connection is still alive
-		if client.IsConnected() {
-			logging.Debug("reusing existing SSH session", "key", key)
-			return client, nil
+	if config.SystemSSH && config.system == nil {
+		var err error
+		config, err = PrepareSystemConfig(ctx, config)
+		if err != nil {
+			return nil, err
 		}
-		// Connection dead, remove and create new
-		logging.Debug("existing SSH session dead, reconnecting", "key", key)
-		m.Close(key)
 	}
-
-	// Create new session
+	// Build session key
+	_, user, port := config.Destination()
+	key := fmt.Sprintf("%s@%s:%d", user, config.Host, port)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	// Double-check after acquiring write lock
-	if client, exists = m.sessions[key]; exists && client.IsConnected() {
-		return client, nil
+	if m.stopped {
+		return nil, fmt.Errorf("SSH session manager is stopped")
+	}
+	fingerprint := config.connectionFingerprint()
+	if config.system != nil {
+		for sessionKey, client := range m.sessions {
+			if (sessionKey == key || sameSSHProfile(client.config, config)) && client.latestResolution > config.system.resolution && client.config.connectionFingerprint() != fingerprint {
+				return nil, fmt.Errorf("SSH profile changed after this operation was prepared")
+			}
+		}
+	}
+	for sessionKey, client := range m.sessions {
+		if sessionKey != key && !sameSSHProfile(client.config, config) {
+			continue
+		}
+		// A profile can change its resolved destination or identity while its
+		// input alias and explicit selectors remain the same.
+		if sessionKey == key && client.config.connectionFingerprint() == fingerprint && client.IsConnected() {
+			if config.system != nil {
+				client.latestResolution = max(client.latestResolution, config.system.resolution)
+			}
+			m.startCleanupLocked()
+			return client, nil
+		}
+		_ = client.retire()
+		delete(m.sessions, sessionKey)
 	}
 
 	// Create new client
-	client = NewSSHClient(config)
+	client := NewSSHClient(config)
 	if err := client.Connect(ctx); err != nil {
 		return nil, err
 	}
 
 	m.sessions[key] = client
+	m.startCleanupLocked()
 	logging.Info("created new SSH session", "key", key)
 	return client, nil
+}
+
+func sameSSHProfile(old, next *SSHConfig) bool {
+	return old.system != nil && next.system != nil && old.Host == next.Host && old.User == next.User && old.Port == next.Port
 }
 
 // Get returns an existing session if it exists and is connected.
@@ -128,7 +158,7 @@ func (m *SessionManager) Close(key string) error {
 		return fmt.Errorf("session not found: %s", key)
 	}
 
-	err := client.Close()
+	err := client.retire()
 	delete(m.sessions, key)
 	logging.Info("closed SSH session", "key", key)
 	return err
@@ -140,7 +170,7 @@ func (m *SessionManager) CloseAll() {
 	defer m.mu.Unlock()
 
 	for key, client := range m.sessions {
-		if err := client.Close(); err != nil {
+		if err := client.retire(); err != nil {
 			logging.Warn("error closing SSH session", "key", key, "error", err)
 		}
 	}
@@ -160,7 +190,7 @@ func (m *SessionManager) CleanupIdle() int {
 		idleTime := now.Sub(client.LastUse())
 		if idleTime > m.maxIdle {
 			logging.Info("closing idle SSH session", "key", key, "idle", idleTime)
-			_ = client.Close()
+			_ = client.retire()
 			delete(m.sessions, key)
 			cleaned++
 		}
@@ -191,9 +221,16 @@ func (m *SessionManager) cleanupLoop() {
 // Safe to call multiple times — close(stopCh) is guarded by sync.Once.
 func (m *SessionManager) Stop() {
 	m.stopOnce.Do(func() {
+		m.mu.Lock()
+		m.stopped = true
 		close(m.stopCh)
+		if !m.started {
+			close(m.doneCh)
+		}
+		m.mu.Unlock()
 	})
 	m.CloseAll()
+	<-m.doneCh
 }
 
 // List returns all active sessions.
@@ -206,11 +243,12 @@ func (m *SessionManager) List() []SessionInfo {
 
 	for key, client := range m.sessions {
 		lastUse := client.LastUse()
+		_, user, port := client.config.Destination()
 		infos = append(infos, SessionInfo{
 			Key:       key,
 			Host:      client.config.Host,
-			Port:      client.config.Port,
-			User:      client.config.User,
+			Port:      port,
+			User:      user,
 			Connected: client.IsConnected(),
 			LastUse:   lastUse,
 			IdleTime:  now.Sub(lastUse),

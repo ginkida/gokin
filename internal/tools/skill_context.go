@@ -40,13 +40,14 @@ func (e *Executor) SkillInvocationContext(ctx context.Context) context.Context {
 	if e == nil {
 		return ctx
 	}
-	ctx = ContextWithSkillHooks(ctx, e.registry, e.hooks)
-	ctx = ContextWithSkillToolDispatcher(ctx, e.registry, e.InvokeTool)
-	ctx = ContextWithAgentHookDispatcher(ctx, e.registry, e.InvokeTool)
+	workspace := e.workspaceFor(ctx)
+	ctx = ContextWithSkillHooks(ctx, workspace.Registry, e.hooks)
+	ctx = ContextWithSkillToolDispatcher(ctx, workspace.Registry, e.InvokeTool)
+	ctx = ContextWithAgentHookDispatcher(ctx, workspace.Registry, e.InvokeTool)
 	local, bound := ctx.Value(skillModelResolverKey{}).(skillModelResolver)
-	if !bound || !sameSkillRuleOwner(local.owner, e.registry) {
+	if !bound || !sameSkillRuleOwner(local.owner, workspace.Registry) {
 		if c := e.getClient(); c != nil {
-			ctx = ContextWithSkillModelClient(ctx, e.registry, c)
+			ctx = ContextWithSkillModelClient(ctx, workspace.Registry, c)
 		}
 	}
 	info := hooks.RuntimeInfoFromContext(ctx)
@@ -54,23 +55,23 @@ func (e *Executor) SkillInvocationContext(ctx context.Context) context.Context {
 	info.SessionID = e.sessionID
 	e.sessionIDMu.RUnlock()
 	if info.ProjectDir == "" {
-		info.ProjectDir = e.workDir
+		info.ProjectDir = workspace.WorkDir
 	}
 	base := e.getClient()
-	if bound && sameSkillRuleOwner(local.owner, e.registry) && local.base != nil {
+	if bound && sameSkillRuleOwner(local.owner, workspace.Registry) && local.base != nil {
 		base = local.base
 	}
 	if base != nil {
-		info.Effort = client.EffectiveReasoningEffort(ctx, SkillScopedClient(base, e.registry))
+		info.Effort = client.EffectiveReasoningEffort(ctx, SkillScopedClient(base, workspace.Registry))
 	}
 	ctx = hooks.ContextWithRuntimeInfo(ctx, info)
 	if base != nil {
 		hookCtx := ctx
-		ctx = hooks.ContextWithPromptClient(ctx, SkillScopedClient(base, e.registry), func() error {
+		ctx = hooks.ContextWithPromptClient(ctx, SkillScopedClient(base, workspace.Registry), func() error {
 			if err := PermissionStopError(hookCtx); err != nil {
 				return err
 			}
-			return SkillHooksError(ContextWithSkillHooks(hookCtx, e.registry, e.hooks))
+			return SkillHooksError(ContextWithSkillHooks(hookCtx, workspace.Registry, e.hooks))
 		})
 	}
 	return ContextWithSkillShellInvoker(ctx, func(ctx context.Context, command string) (ToolResult, error) {

@@ -62,10 +62,10 @@ func TestStartupCapabilityAllowsToolNormalizesNames(t *testing.T) {
 func TestConfigureRunPermissionRulesUsesSharedManager(t *testing.T) {
 	manager := permission.NewManager(permission.DefaultRules(), true)
 	application := &App{permManager: manager}
-	if err := application.ConfigureRunPermissionRules(
-		[]string{"Write", "Bash(git status *)"},
-		[]string{"Bash(git push *)"},
-	); err != nil {
+	if err := application.ConfigureRunPermissionRules(permission.RunToolRules{
+		Allow: []string{"Write", "Bash(git status *)"},
+		Deny:  []string{"Bash(git push *)"},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	allows, denies := manager.GetRunToolRules()
@@ -73,9 +73,9 @@ func TestConfigureRunPermissionRulesUsesSharedManager(t *testing.T) {
 		!reflect.DeepEqual(denies, []string{"bash(git push *)"}) {
 		t.Fatalf("run rules = allow %#v deny %#v", allows, denies)
 	}
-	if err := application.ConfigureRunPermissionRules(
-		[]string{"Bash("}, nil,
-	); err == nil {
+	if err := application.ConfigureRunPermissionRules(permission.RunToolRules{
+		Allow: []string{"Bash("},
+	}); err == nil {
 		t.Fatal("malformed run rule was accepted")
 	}
 	afterAllows, afterDenies := manager.GetRunToolRules()

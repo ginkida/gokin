@@ -14,14 +14,14 @@ import (
 )
 
 func TestEffectiveSessionRunPolicy(t *testing.T) {
-	stored := &chat.SessionRunPolicy{ToolCeiling: []string{"read", "grep"}, DeniedRules: []string{"bash(git push*)"}, PermissionMode: "default"}
+	stored := &chat.SessionRunPolicy{ToolCeiling: []string{"read", "grep"}, SubagentCeiling: []string{"reviewer"}, DeniedRules: []string{"bash(git push*)"}, PermissionMode: "default"}
 	for _, tc := range []struct {
 		name                    string
 		stored, requested, want *chat.SessionRunPolicy
 		reset, narrowed         bool
 	}{
 		{"omitted tools", stored, &chat.SessionRunPolicy{PermissionMode: "bypassPermissions"}, stored, false, true},
-		{"intersection", stored, &chat.SessionRunPolicy{ToolCeiling: []string{"read", "write"}, DeniedRules: []string{"Write"}, PermissionMode: "acceptEdits"}, &chat.SessionRunPolicy{ToolCeiling: []string{"read"}, DeniedRules: []string{"bash(git push*)", "write"}, PermissionMode: "default"}, false, true},
+		{"intersection", stored, &chat.SessionRunPolicy{ToolCeiling: []string{"read", "write"}, DeniedRules: []string{"Write"}, PermissionMode: "acceptEdits"}, &chat.SessionRunPolicy{ToolCeiling: []string{"read"}, SubagentCeiling: []string{"reviewer"}, DeniedRules: []string{"bash(git push*)", "write"}, PermissionMode: "default"}, false, true},
 		{"empty", &chat.SessionRunPolicy{ToolCeiling: []string{}, PermissionMode: "plan"}, &chat.SessionRunPolicy{ToolCeiling: []string{"read"}, PermissionMode: "default"}, &chat.SessionRunPolicy{ToolCeiling: []string{}, PermissionMode: "plan"}, false, true},
 		{"new narrower", &chat.SessionRunPolicy{PermissionMode: "bypassPermissions"}, &chat.SessionRunPolicy{ToolCeiling: []string{"read"}, PermissionMode: "plan"}, &chat.SessionRunPolicy{ToolCeiling: []string{"read"}, PermissionMode: "plan"}, false, false},
 		{"dontAsk retained", &chat.SessionRunPolicy{PermissionMode: "dontAsk"}, &chat.SessionRunPolicy{PermissionMode: "default"}, &chat.SessionRunPolicy{PermissionMode: "dontAsk"}, false, true},
@@ -48,6 +48,24 @@ func TestEffectiveSessionRunPolicy(t *testing.T) {
 			if err != nil || got.PermissionMode != want {
 				t.Fatalf("%s + %s = %+v (%v), want %s", storedMode, requestedMode, got, err, want)
 			}
+		}
+	}
+}
+
+func TestSDKAllowedPermissionModesKeepSavedCeiling(t *testing.T) {
+	for _, tc := range []struct {
+		saved  *chat.SessionRunPolicy
+		bypass bool
+		want   []string
+	}{
+		{nil, false, []string{"default", "dontAsk", "acceptEdits", "plan"}},
+		{nil, true, []string{"default", "dontAsk", "acceptEdits", "plan", "bypassPermissions"}},
+		{&chat.SessionRunPolicy{PermissionMode: "plan"}, true, []string{"plan"}},
+		{&chat.SessionRunPolicy{PermissionMode: "dontAsk"}, true, []string{"dontAsk", "plan"}},
+		{&chat.SessionRunPolicy{PermissionMode: "default"}, true, []string{"default", "dontAsk", "plan"}},
+	} {
+		if got := sdkAllowedPermissionModes(tc.saved, tc.bypass); !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("saved=%+v, bypass=%v, got %v, want %v", tc.saved, tc.bypass, got, tc.want)
 		}
 	}
 }
@@ -83,7 +101,7 @@ func TestRunPolicyBackgroundPreflight(t *testing.T) {
 		if err := cmd.ParseFlags(tc.args); err != nil {
 			t.Fatal(err)
 		}
-		if err := preflightBackgroundLaunch(cmd); (err != nil) != tc.wantErr {
+		if _, _, err := preflightBackgroundLaunch(cmd); (err != nil) != tc.wantErr {
 			t.Fatalf("flags %v: error %v, want error=%v", tc.args, err, tc.wantErr)
 		}
 	}

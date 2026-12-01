@@ -3,6 +3,7 @@ package tools
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"sync"
 
 	"gokin/internal/logging"
+	"gokin/internal/securefs"
 	"gokin/internal/security"
 	"gokin/internal/tools/readers"
 
@@ -224,7 +226,7 @@ func NewReadTool(workDir string) *ReadTool {
 		pdfReader:      readers.NewPDFReader(),
 	}
 	if workDir != "" {
-		t.pathValidator = security.NewPathValidator([]string{workDir}, false)
+		t.pathValidator = security.NewWorkspacePathValidator(workDir, []string{workDir}, false)
 	}
 	return t
 }
@@ -232,7 +234,7 @@ func NewReadTool(workDir string) *ReadTool {
 // SetWorkDir sets the working directory and initializes path validator.
 func (t *ReadTool) SetWorkDir(workDir string) {
 	t.workDir = workDir
-	t.pathValidator = security.NewPathValidator([]string{workDir}, false)
+	t.pathValidator = security.NewWorkspacePathValidator(workDir, []string{workDir}, false)
 }
 
 // SetProactiveContext installs the optional related-files appender. Pass
@@ -245,7 +247,7 @@ func (t *ReadTool) SetProactiveContext(p ProactiveContextProvider) {
 func (t *ReadTool) SetAllowedDirs(dirs []string) {
 	allDirs := append([]string{t.workDir}, dirs...)
 	if t.pathValidator == nil {
-		t.pathValidator = security.NewPathValidator(allDirs, false)
+		t.pathValidator = security.NewWorkspacePathValidator(t.workDir, allDirs, false)
 		return
 	}
 	t.pathValidator.SetAllowedDirs(allDirs)
@@ -323,7 +325,7 @@ func (t *ReadTool) Validate(args map[string]any) error {
 	return nil
 }
 
-func (t *ReadTool) Execute(ctx context.Context, args map[string]any) (ToolResult, error) {
+func (t *ReadTool) Execute(ctx context.Context, args map[string]any) (result ToolResult, err error) {
 	filePath, _ := GetString(args, "file_path")
 	if strings.HasPrefix(filePath, "gokin://") {
 		return t.readSummaryResource(ctx, filePath, args), nil
@@ -350,6 +352,7 @@ func (t *ReadTool) Execute(ctx context.Context, args map[string]any) (ToolResult
 		return NewErrorResult(errMsg), nil
 	}
 	filePath = validPath
+	defer func() { result.accessedFile = filePath }()
 
 	// Check if file exists
 	info, err := os.Stat(filePath)
@@ -407,7 +410,7 @@ func (t *ReadTool) Execute(ctx context.Context, args map[string]any) (ToolResult
 		if info.Size() > specialReaderMax {
 			return NewErrorResult(fmt.Sprintf("Notebook too large to read whole: %s (%d bytes, cap %dMB). Convert it to a script (jupyter nbconvert --to script) and read that.", filePath, info.Size(), LargeFileSizeMB)), nil
 		}
-		return t.readNotebook(filePath)
+		return t.readNotebook(ctx, filePath)
 	default:
 		// Detect binary files by extension or null bytes in first 512
 		// bytes. Return as ERROR (not success) so the model treats this
@@ -551,10 +554,26 @@ func (t *ReadTool) readImage(filePath string) (ToolResult, error) {
 }
 
 // readNotebook reads a Jupyter notebook file.
-func (t *ReadTool) readNotebook(filePath string) (ToolResult, error) {
-	content, err := t.notebookReader.Read(filePath)
+func (t *ReadTool) readNotebook(ctx context.Context, filePath string) (ToolResult, error) {
+	file, err := securefs.OpenRootRegularRead(filepath.Dir(filePath), filepath.Base(filePath))
+	if err != nil {
+		return NewErrorResult(fmt.Sprintf("error opening notebook: %s", err)), nil
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
+	data, err := io.ReadAll(io.LimitReader(file, notebookSizeLimit+1))
+	if err != nil || len(data) > notebookSizeLimit {
+		return NewErrorResult("notebook is unreadable or exceeds the read size limit"), nil
+	}
+	content, err := t.notebookReader.Format(data)
 	if err != nil {
 		return NewErrorResult(fmt.Sprintf("error reading notebook: %s", err)), nil
+	}
+	if tracker := readTrackerForContext(ctx, nil); tracker != nil {
+		tracker.recordNotebookRead(filePath, notebookReadStamp{info: info, digest: sha256.Sum256(data)})
 	}
 
 	return NewSuccessResultWithData(content, map[string]any{

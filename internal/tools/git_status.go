@@ -156,7 +156,7 @@ func (t *GitStatusTool) Execute(ctx context.Context, args map[string]any) (ToolR
 		case x != ' ' && x != '?':
 			label := statusLabel(x) + " " + file
 			staged = append(staged, label)
-			if y != ' ' && y != '?' && y != x {
+			if y != ' ' && y != '?' {
 				// File has both staged and unstaged changes
 				unstaged = append(unstaged, statusLabel(y)+" "+file+" (+ unstaged)")
 			}

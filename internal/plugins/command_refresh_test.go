@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gokin/internal/claudesources"
 )
 
 func commandRefreshFixture(t *testing.T) (*Manager, string, string, string) {
@@ -84,7 +86,7 @@ func TestCommandRefreshRunsOnceDespiteOrdinaryUpdateControls(t *testing.T) {
 }
 
 func TestCommandRefreshHonorsNonessentialTrafficAndEffectiveDisable(t *testing.T) {
-	for _, mode := range []string{"env", "settings", "managed-env", "disabled", "managed-disabled", "commands-disabled", "provenance", "unaccepted", "changed-command", "changed-mode"} {
+	for _, mode := range []string{"env", "settings", "managed-env", "disabled", "managed-disabled", "commands-disabled", "setting-sources", "provenance", "unaccepted", "changed-command", "changed-mode"} {
 		t.Run(mode, func(t *testing.T) {
 			m, market, _, counter := commandRefreshFixture(t)
 			path, fields, _ := m.settings("user")
@@ -105,6 +107,12 @@ func TestCommandRefreshHonorsNonessentialTrafficAndEffectiveDisable(t *testing.T
 				writeTestJSON(t, filepath.Join(m.opts.ManagedDir, "managed-settings.json"), map[string]any{"enabledPlugins": map[string]bool{"alpha@acme": false}})
 			case "commands-disabled":
 				writeTestJSON(t, filepath.Join(m.opts.ManagedDir, "managed-settings.json"), map[string]any{"disableCommandPluginSources": true})
+			case "setting-sources":
+				sources, err := claudesources.Parse("")
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.opts.SettingSources = sources
 			case "changed-command", "changed-mode":
 				known, _ := m.marketplaces()
 				var marketRecord Marketplace

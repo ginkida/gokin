@@ -83,6 +83,10 @@ func TestNoPluginsPreservesNativeSkillsSettingsHooksAndMCP(t *testing.T) {
 			writeHeadlessFixture(t, filepath.Join(work, ".gokin", "skills", "native", "SKILL.md"), "---\nname: native\ndescription: Native workflow\n---\nNative instructions.")
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
 				calls.Add(1)
 				var message mcp.JSONRPCMessage
 				if err := json.NewDecoder(r.Body).Decode(&message); err != nil {

@@ -38,7 +38,7 @@ type WriteTool struct {
 func NewWriteTool(workDir string) *WriteTool {
 	return &WriteTool{
 		workDir:       workDir,
-		pathValidator: security.NewPathValidator([]string{workDir}, false),
+		pathValidator: security.NewWorkspacePathValidator(workDir, []string{workDir}, false),
 	}
 }
 
@@ -80,7 +80,7 @@ func (t *WriteTool) SetRequireReadBeforeOverwrite(require bool) {
 func (t *WriteTool) SetAllowedDirs(dirs []string) {
 	allDirs := append([]string{t.workDir}, dirs...)
 	if t.pathValidator == nil {
-		t.pathValidator = security.NewPathValidator(allDirs, false)
+		t.pathValidator = security.NewWorkspacePathValidator(t.workDir, allDirs, false)
 		return
 	}
 	t.pathValidator.SetAllowedDirs(allDirs)
@@ -136,7 +136,7 @@ func (t *WriteTool) Validate(args map[string]any) error {
 	return nil
 }
 
-func (t *WriteTool) Execute(ctx context.Context, args map[string]any) (ToolResult, error) {
+func (t *WriteTool) Execute(ctx context.Context, args map[string]any) (result ToolResult, err error) {
 	filePath, _ := GetString(args, "file_path")
 	content, _ := GetString(args, "content")
 	appendMode := GetBoolDefault(args, "append", false)
@@ -151,6 +151,11 @@ func (t *WriteTool) Execute(ctx context.Context, args map[string]any) (ToolResul
 		return NewErrorResult(fmt.Sprintf("path validation failed: %s", err)), nil
 	}
 	filePath = validPath
+	defer func() {
+		if result.Success {
+			result.accessedFile = filePath
+		}
+	}()
 
 	if err := security.IsBlockedWritePath(filePath); err != nil {
 		return NewErrorResult(err.Error()), nil

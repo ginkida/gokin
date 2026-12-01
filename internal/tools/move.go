@@ -23,7 +23,7 @@ type MoveTool struct {
 func NewMoveTool(workDir string) *MoveTool {
 	return &MoveTool{
 		workDir:       workDir,
-		pathValidator: security.NewPathValidator([]string{workDir}, false),
+		pathValidator: security.NewWorkspacePathValidator(workDir, []string{workDir}, false),
 	}
 }
 
@@ -36,7 +36,7 @@ func (t *MoveTool) SetUndoManager(manager *undo.Manager) {
 func (t *MoveTool) SetAllowedDirs(dirs []string) {
 	allDirs := append([]string{t.workDir}, dirs...)
 	if t.pathValidator == nil {
-		t.pathValidator = security.NewPathValidator(allDirs, false)
+		t.pathValidator = security.NewWorkspacePathValidator(t.workDir, allDirs, false)
 		return
 	}
 	t.pathValidator.SetAllowedDirs(allDirs)

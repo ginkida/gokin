@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"gokin/internal/tasks"
 
@@ -11,8 +12,21 @@ import (
 
 // TaskStopTool stops running background tasks (both shell and agent tasks).
 type TaskStopTool struct {
-	manager *tasks.Manager
-	runner  AgentRunner
+	manager  *tasks.Manager
+	runner   AgentRunner
+	remote   RemoteTaskRunner
+	remoteMu sync.RWMutex
+}
+
+func (t *TaskStopTool) SetRemoteRunner(runner RemoteTaskRunner) {
+	t.remoteMu.Lock()
+	t.remote = runner
+	t.remoteMu.Unlock()
+}
+func (t *TaskStopTool) remoteRunner() RemoteTaskRunner {
+	t.remoteMu.RLock()
+	defer t.remoteMu.RUnlock()
+	return t.remote
 }
 
 // NewTaskStopTool creates a new task stop tool.
@@ -35,7 +49,7 @@ func (t *TaskStopTool) Name() string {
 }
 
 func (t *TaskStopTool) Description() string {
-	return "Stops a running background task by its ID. Works with both shell tasks and agent tasks."
+	return "Request cancellation of a background shell, agent or MCP task by ID. MCP tasks stop only when the remote service confirms a terminal state."
 }
 
 func (t *TaskStopTool) Declaration() *genai.FunctionDeclaration {
@@ -70,6 +84,10 @@ func (t *TaskStopTool) Validate(args map[string]any) error {
 func (t *TaskStopTool) Execute(ctx context.Context, args map[string]any) (ToolResult, error) {
 	taskID, _ := GetString(args, "task_id")
 	reason := GetStringDefault(args, "reason", "")
+	remote := t.remoteRunner()
+	if remoteOwnsTask(remote, taskID) {
+		return cancelRemoteTask(ctx, remote, taskID)
+	}
 
 	// Check if this is an agent task (ownership, not id shape — see
 	// runnerOwnsAgent: the old shape guess never matched a real agent id).

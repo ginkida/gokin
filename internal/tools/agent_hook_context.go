@@ -9,10 +9,14 @@ import (
 	"google.golang.org/genai"
 )
 
-type agentHookReadTrackerKey struct{}
+type fileReadTrackerKey struct{}
+
+func ContextWithFileReadTracker(ctx context.Context, tracker *FileReadTracker) context.Context {
+	return context.WithValue(ctx, fileReadTrackerKey{}, tracker)
+}
 
 func readTrackerForContext(ctx context.Context, fallback *FileReadTracker) *FileReadTracker {
-	if tracker, ok := ctx.Value(agentHookReadTrackerKey{}).(*FileReadTracker); ok {
+	if tracker, ok := ctx.Value(fileReadTrackerKey{}).(*FileReadTracker); ok {
 		return tracker
 	}
 	return fallback
@@ -96,6 +100,6 @@ func ContextWithAgentHookDispatcher(ctx context.Context, registry ToolRegistry, 
 		}
 		return result.ToMap(), nil
 	}, func(ctx context.Context) context.Context {
-		return context.WithValue(ctx, agentHookReadTrackerKey{}, NewFileReadTracker())
+		return ContextWithFileReadTracker(ctx, NewFileReadTracker())
 	})
 }

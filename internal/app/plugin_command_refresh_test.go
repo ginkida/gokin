@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -247,6 +248,10 @@ func TestPluginReloadCacheGuardMCPAdditionAndRemoval(t *testing.T) {
 	a.config.MCP.Enabled = true
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		calls.Add(1)
 		var msg mcp.JSONRPCMessage
 		if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
@@ -280,6 +285,20 @@ func TestPluginReloadCacheGuardMCPAdditionAndRemoval(t *testing.T) {
 	if err != nil || !strings.Contains(message, "MCP plugin:suite:db") || calls.Load() != 0 || a.mcpManager != nil {
 		t.Fatalf("addition=%q %v calls=%d", message, err, calls.Load())
 	}
+	request := map[string]any{"subtype": "reload_plugins", "hold_on_cache_impact": true}
+	checkImpact := func(added, removed []string) {
+		t.Helper()
+		result, err := sdkControl(t, a, request)
+		impact, ok := result["cache_impact"].(*pluginReloadCacheImpact)
+		if err != nil || result["held"] != true || !ok || impact.LSP != nil ||
+			!slices.Equal(impact.Added, added) || !slices.Equal(impact.Removed, removed) {
+			t.Fatalf("SDK cache impact=%+v result=%v err=%v", impact, result, err)
+		}
+	}
+	checkImpact([]string{"plugin:suite:db"}, nil)
+	if calls.Load() != 0 || a.mcpManager != nil {
+		t.Fatal("held SDK reload opened a server connection")
+	}
 	if _, err := a.ReloadClaudePluginsWithForce(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
@@ -306,6 +325,10 @@ func TestPluginReloadCacheGuardMCPAdditionAndRemoval(t *testing.T) {
 	message, err = a.ReloadClaudePlugins(t.Context())
 	if err != nil || !strings.Contains(message, "--force") || len(a.mcpManager.GetConnectedServers()) != 1 {
 		t.Fatalf("removal=%q %v", message, err)
+	}
+	checkImpact(nil, []string{"plugin:suite:db"})
+	if len(a.mcpManager.GetConnectedServers()) != 1 {
+		t.Fatal("held SDK reload removed the running server")
 	}
 	if _, err := (&commands.ReloadPluginsCommand{}).Execute(t.Context(), []string{"force"}, a); err != nil {
 		t.Fatal(err)

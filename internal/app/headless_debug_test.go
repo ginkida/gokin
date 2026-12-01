@@ -22,7 +22,7 @@ func TestPrepareHeadlessRuntimePreservesCLIDebugLogging(t *testing.T) {
 	}
 	application.config.Debug = true
 
-	application.prepareHeadlessRuntime()
+	application.prepareHeadlessRuntime(false)
 	logging.Debug("headless debug survives", "category", "test")
 
 	if !bytes.Contains(output.Bytes(), []byte("headless debug survives")) {

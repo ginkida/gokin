@@ -25,18 +25,23 @@ type ToolsChangedCallback func(name string)
 
 // Manager manages multiple MCP server connections.
 type Manager struct {
-	servers            map[string]*ServerConfig // Server configurations
-	clients            map[string]*Client       // Active client connections
-	connecting         map[string]*connectionAttempt
-	tools              []tools.Tool // All registered tools from all servers
-	health             map[string]*ServerHealth
-	mu                 sync.RWMutex
-	pluginReloadMu     sync.Mutex
-	closed             bool
-	pluginWatchMu      sync.Mutex
-	pluginWatchCancel  context.CancelFunc
-	pluginWatchDone    chan struct{}
-	pluginWatchDefault bool
+	taskRuntime          *TaskRuntime
+	elicitationHandler   ElicitationHandler
+	elicitationCompleted func(string)
+	servers              map[string]*ServerConfig // Server configurations
+	clients              map[string]*Client       // Active client connections
+	connecting           map[string]*connectionAttempt
+	connectionStates     map[string]sdkConnectionState
+	sdkOverrides         map[string]sdkOverride // under mu
+	tools                []tools.Tool           // All registered tools from all servers
+	health               map[string]*ServerHealth
+	mu                   sync.RWMutex
+	pluginReloadMu       sync.Mutex
+	closed               bool
+	pluginWatchMu        sync.Mutex
+	pluginWatchCancel    context.CancelFunc
+	pluginWatchDone      chan struct{}
+	pluginWatchDefault   bool
 
 	// Auto-healing
 	healMu        sync.Mutex // protects healingCancel and healingDone (separate from mu to avoid deadlock)
@@ -108,6 +113,13 @@ func (m *Manager) wireClientNotifications(name string, client *Client) {
 // those subsystems grow user surface.
 func (m *Manager) handleNotification(serverName, method string, _ any) {
 	switch method {
+	case "notifications/elicitation/complete":
+		m.mu.RLock()
+		callback := m.elicitationCompleted
+		m.mu.RUnlock()
+		if callback != nil {
+			callback(serverName)
+		}
 	case "notifications/tools/list_changed":
 		// Run with a fresh context — the server's receiveLoop is our caller
 		// via a goroutine, so ctx.Cancel on the original caller would not
@@ -127,8 +139,10 @@ const defaultServerTimeout = 15 * time.Second
 // connectionAttempt coordinates startup and hook-triggered lazy connections.
 // Waiters can cancel independently without starting duplicate transports.
 type connectionAttempt struct {
-	done chan struct{}
-	err  error
+	config *ServerConfig
+	cancel context.CancelFunc
+	done   chan struct{}
+	err    error
 }
 
 func (m *Manager) ConnectAll(ctx context.Context) error {
@@ -180,6 +194,14 @@ func (m *Manager) dialServer(ctx context.Context, cfg *ServerConfig) (*Client, [
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create client: %w", err)
 	}
+	m.mu.RLock()
+	handler := m.elicitationHandler
+	runtime := m.taskRuntime
+	m.mu.RUnlock()
+	client.SetElicitationHandler(handler)
+	client.mu.Lock()
+	client.taskRuntime = runtime
+	client.mu.Unlock()
 
 	if err := client.Initialize(ctx); err != nil {
 		_ = client.Close()
@@ -193,6 +215,27 @@ func (m *Manager) dialServer(ctx context.Context, cfg *ServerConfig) (*Client, [
 	}
 
 	return client, mcpTools, nil
+}
+
+func (m *Manager) SetElicitationHandler(handler ElicitationHandler) {
+	m.mu.Lock()
+	m.elicitationHandler = handler
+	clients := make([]*Client, 0, len(m.clients))
+	for _, client := range m.clients {
+		clients = append(clients, client)
+	}
+	m.mu.Unlock()
+	for _, client := range clients {
+		client.SetElicitationHandler(handler)
+	}
+}
+
+// SetElicitationCompletedCallback receives only known, accepted URL flows;
+// Client filters unsolicited and duplicate completion notifications.
+func (m *Manager) SetElicitationCompletedCallback(callback func(string)) {
+	m.mu.Lock()
+	m.elicitationCompleted = callback
+	m.mu.Unlock()
 }
 
 // Connect connects to a specific server by name.
@@ -224,7 +267,7 @@ func (m *Manager) connect(ctx context.Context, name string, expected *ServerConf
 		return fmt.Errorf("server %s is paused", name)
 	}
 	// A hook waits on an existing startup connection within its own deadline.
-	if pending := m.connecting[name]; pending != nil {
+	if pending := m.connecting[name]; pending != nil && pending.config == cfg {
 		m.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -242,13 +285,22 @@ func (m *Manager) connect(ctx context.Context, name string, expected *ServerConf
 	if m.connecting == nil {
 		m.connecting = make(map[string]*connectionAttempt)
 	}
-	attempt := &connectionAttempt{done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	attempt := &connectionAttempt{config: cfg, cancel: cancel, done: make(chan struct{})}
+	if cfg.sdk != nil {
+		stop := context.AfterFunc(cfg.sdk.connection.ctx, cancel)
+		defer stop()
+	}
 	m.connecting[name] = attempt
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
+		m.recordSDKConnectionStateLocked(cfg, connectionErr)
 		attempt.err = connectionErr
-		delete(m.connecting, name)
+		if m.connecting[name] == attempt {
+			delete(m.connecting, name)
+		}
 		close(attempt.done)
 		m.mu.Unlock()
 	}()
@@ -265,6 +317,11 @@ func (m *Manager) connect(ctx context.Context, name string, expected *ServerConf
 	// never clobber a racing connect's client (leaking ours unclosed) or
 	// resurrect a server the user removed while we were dialing.
 	m.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		m.mu.Unlock()
+		_ = client.Close()
+		return err
+	}
 	if current, stillConfigured := m.servers[name]; m.closed || !stillConfigured || current != cfg || current.Paused {
 		m.mu.Unlock()
 		_ = client.Close()
@@ -276,6 +333,9 @@ func (m *Manager) connect(ctx context.Context, name string, expected *ServerConf
 		return nil
 	}
 	m.clients[name] = client
+	client.mu.Lock()
+	client.taskRuntime = m.taskRuntime
+	client.mu.Unlock()
 	for _, t := range mcpTools {
 		if !cfg.ToolAllowed(t.Name) {
 			logging.Debug("MCP tool hidden by allowed_tools whitelist", "server", cfg.Name, "tool", t.Name)
@@ -309,6 +369,11 @@ func (m *Manager) Disconnect(name string) error {
 }
 
 func (m *Manager) detachClientLocked(name string) *Client {
+	if pending := m.connecting[name]; pending != nil {
+		pending.cancel()
+		delete(m.connecting, name)
+	}
+	delete(m.connectionStates, name)
 	client := m.clients[name]
 	delete(m.clients, name)
 	newTools := make([]tools.Tool, 0, len(m.tools))
@@ -330,8 +395,13 @@ func (m *Manager) GetTools() []tools.Tool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	result := make([]tools.Tool, len(m.tools))
-	copy(result, m.tools)
+	result := make([]tools.Tool, 0, len(m.tools))
+	for _, tool := range m.tools {
+		if mcp, ok := tool.(*MCPTool); ok && (mcp.modelHidden || mcp.client != nil && !mcp.client.modelCanCallTool(mcp.toolName)) {
+			continue
+		}
+		result = append(result, tool)
+	}
 	return result
 }
 
@@ -596,6 +666,9 @@ func (m *Manager) AddServer(cfg *ServerConfig) error {
 // RemoveServer removes a server configuration and disconnects if connected.
 func (m *Manager) RemoveServer(name string) error {
 	m.mu.Lock()
+	if cfg := m.servers[name]; cfg != nil && cfg.sdk != nil {
+		cfg.retireSDK()
+	}
 	client := m.detachClientLocked(name)
 	delete(m.servers, name)
 	delete(m.health, name)
@@ -622,6 +695,9 @@ func (m *Manager) UpdateServer(cfg *ServerConfig) error {
 	if m.servers[cfg.Name].pluginFingerprint != "" && cfg.pluginFingerprint == "" {
 		return fmt.Errorf("plugin MCP servers must be changed through their plugin configuration")
 	}
+	if previous := m.servers[cfg.Name]; previous.sdk != nil && previous != cfg {
+		previous.retireSDK()
+	}
 	m.servers[cfg.Name] = cfg
 	return nil
 }
@@ -638,6 +714,11 @@ func (m *Manager) SetPaused(name string, paused bool) error {
 		return fmt.Errorf("unknown server: %s", name)
 	}
 	cfg.Paused = paused
+	if cfg.sdk != nil && cfg.sdk.disabled.Swap(paused) != paused {
+		cfg.sdk.policyMu.Lock()
+		cfg.sdk.policyRevision++
+		cfg.sdk.policyMu.Unlock()
+	}
 	return nil
 }
 
@@ -645,10 +726,17 @@ func (m *Manager) SetPaused(name string, paused bool) error {
 func (m *Manager) Shutdown(ctx context.Context) error {
 	m.mu.Lock()
 	m.closed = true
+	for _, cfg := range m.servers {
+		cfg.retireSDK()
+	}
+	runtime := m.taskRuntime
 	clients := m.clients
 	m.clients = make(map[string]*Client)
 	m.tools = nil
 	m.mu.Unlock()
+	if runtime != nil {
+		runtime.Stop()
+	}
 	m.StopHealthCheck()
 	m.StopPluginPolicyWatch()
 

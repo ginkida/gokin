@@ -166,6 +166,62 @@ func TestEditGroupRulesCoverAllDeclaredMutationPaths(t *testing.T) {
 	}
 }
 
+func TestLiteralEditRulesRespectApprovalSource(t *testing.T) {
+	workDir := t.TempDir()
+	const path = "scratch.ipynb"
+	target := filepath.Join(workDir, path)
+	if err := os.WriteFile(target, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	const raw = "Edit(/" + path + ")"
+	ctx := ContextWithWorkDir(t.Context(), workDir)
+	for _, source := range []string{"launch", "projectSettings", "userSettings", "policySettings", "session", "localSettings", "skill"} {
+		t.Run(source, func(t *testing.T) {
+			manager := NewManager(DefaultRules(), true)
+			manager.SetDontAsk(true)
+			var grants []string
+			if source == "launch" || source == "skill" {
+				rules, err := ParseTemporaryToolGrantList(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if source == "launch" {
+					manager.SetRunToolRules(rules, nil)
+				} else {
+					grants = rules
+				}
+			} else {
+				rule, err := NewFileToolRule(LevelAllow, source, raw, workDir, "settings.json")
+				if err != nil {
+					t.Fatal(err)
+				}
+				manager.InstallFileToolPolicy(FileToolPolicy{Rules: []FileToolRule{rule}})
+			}
+			editFamily := source != "session" && source != "localSettings" && source != "skill"
+			for _, call := range []struct {
+				tool    string
+				args    map[string]any
+				allowed bool
+			}{
+				{"write", map[string]any{"file_path": path}, true},
+				{"edit", map[string]any{"file_path": path}, true},
+				{"delete", map[string]any{"path": path}, editFamily},
+				{"batch", map[string]any{"operation": "delete", "files": []any{"other.txt"}, "operations": []any{map[string]any{"file_path": path}}}, false},
+				{"notebook_edit", map[string]any{"notebook_path": target, "cell_id": "fixture", "new_source": "hello"}, editFamily},
+				{"copy", map[string]any{"source": path, "destination": "./" + path}, editFamily},
+				{"move", map[string]any{"source": path, "destination": "./" + path}, editFamily},
+				{"move", map[string]any{"source": path, "destination": "other.txt"}, false},
+				{"refactor", map[string]any{"operation": "rename"}, false},
+			} {
+				response, err := manager.CheckWithTemporaryToolRules(ctx, call.tool, call.args, grants, nil)
+				if err != nil || response.Allowed != call.allowed {
+					t.Errorf("%s: allowed=%t want=%t response=%+v err=%v", call.tool, response.Allowed, call.allowed, response, err)
+				}
+			}
+		})
+	}
+}
+
 func TestScopedWebFetchAgentBashAndMCPRules(t *testing.T) {
 	if !temporaryToolGrantMatches(
 		"web_fetch(domain:example.com)", "web_fetch",

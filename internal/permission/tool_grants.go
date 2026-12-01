@@ -3,6 +3,7 @@ package permission
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -32,6 +33,11 @@ func ParseTemporaryToolDenyList(value string) ([]string, error) {
 		return nil, err
 	}
 	return CanonicalizeTemporaryToolDenies(raw)
+}
+
+// SplitToolRuleList keeps commas and spaces inside argument specifiers intact.
+func SplitToolRuleList(value string) ([]string, error) {
+	return splitTemporaryToolRules(value, "tool list")
 }
 
 func splitTemporaryToolRules(value, field string) ([]string, error) {
@@ -128,6 +134,22 @@ func canonicalTemporaryToolGrant(value string) (string, error) {
 	return canonicalTemporaryToolRule(value, true, "allowed-tools")
 }
 
+func CanonicalizeRunToolRules(rules RunToolRules) (RunToolRules, error) {
+	allows, err := CanonicalizeTemporaryToolGrants(rules.Allow)
+	if err != nil {
+		return RunToolRules{}, fmt.Errorf("permissions.allow: %w", err)
+	}
+	asks, err := CanonicalizeTemporaryToolDenies(rules.Ask)
+	if err != nil {
+		return RunToolRules{}, fmt.Errorf("permissions.ask: %w", err)
+	}
+	denies, err := CanonicalizeTemporaryToolDenies(rules.Deny)
+	if err != nil {
+		return RunToolRules{}, fmt.Errorf("permissions.deny: %w", err)
+	}
+	return RunToolRules{Allow: allows, Ask: asks, Deny: denies}, nil
+}
+
 func canonicalTemporaryToolRule(value string, allowWildcardName bool, field string) (string, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -151,7 +173,8 @@ func canonicalTemporaryToolRule(value string, allowWildcardName bool, field stri
 		if strings.TrimSpace(pattern) == "" {
 			return "", fmt.Errorf("%s rule %q has an empty argument pattern", field, value)
 		}
-		if strings.ContainsAny(pattern, "()") {
+		_, literal := literalPathPattern(pattern)
+		if strings.ContainsAny(pattern, "()") && !(isPathRuleName(canonicalGrantToolName(name)) && literal) {
 			return "", fmt.Errorf("%s rule %q has nested parentheses", field, value)
 		}
 	}
@@ -239,31 +262,43 @@ func (m *Manager) CheckWithTemporaryToolRules(
 	denies []string,
 ) (*Response, error) {
 	workDir := WorkDirFromContext(ctx)
-	if TemporaryToolRulesDenyWithIdentity(ctx, denies, toolName, args, workDir) {
+	if TemporaryToolRulesDenyWithIdentity(ctx, denies, toolName, args, workDir) ||
+		toolName == "notebook_edit" && TemporaryToolRulesDenyWithIdentity(ctx, denies, "read", map[string]any{"file_path": args["notebook_path"]}, workDir) ||
+		toolName == "bash" && hasBashFileRules(RunToolRules{Deny: denies}, FileToolPolicy{}) &&
+			bashTargetsMatch(ctx, bashFileTargets(args, workDir), LevelDeny, denies, FileToolPolicy{}, workDir) {
 		return &Response{
 			Allowed:  false,
 			Decision: DecisionDeny,
 			Reason:   "Tool is denied by the active skill",
 		}, nil
 	}
-	if hookDecisionFor(ctx, toolName, args) == "allow" {
-		grants = append(append([]string(nil), grants...), toolName)
+	if toolName == "bash" && len(denies) != 0 && m.SDKMode() == "plan" {
+		ctx = context.WithValue(ctx, sdkPlanReadDeniesKey{}, denies)
 	}
-	for _, grant := range grants {
-		if temporaryToolGrantMatches(grant, toolName, args, workDir) || temporaryToolGrantMatches(grant, canonicalInvocationTool(ctx, toolName), args, workDir) {
-			scoped := m.WithPolicyOverrides(map[string]Level{toolName: LevelAllow})
-			// The grant is turn-scoped; a session decision the user makes at the
-			// confirmation floor is not. Share the parent's reusable authority so
-			// "Deny for session" actually sticks instead of being dropped with
-			// this per-call scope.
-			scoped.adoptSessionAuthorityFrom(m)
-			return scoped.Check(ctx, toolName, args)
-		}
+	identity := canonicalInvocationTool(ctx, toolName)
+	hookAllow := hookDecisionFor(ctx, toolName, args) == "allow" &&
+		(temporaryToolGrantMatches(toolName, toolName, args, workDir) || temporaryToolGrantMatches(toolName, identity, args, workDir))
+	skillAllow := slices.ContainsFunc(grants, func(grant string) bool {
+		return scopedTemporaryToolGrantMatches(grant, toolName, args, workDir, true) ||
+			scopedTemporaryToolGrantMatches(grant, identity, args, workDir, true)
+	})
+	if hookAllow || skillAllow {
+		scoped := m.withPolicyOverrides(map[string]Level{toolName: LevelAllow}, !hookAllow)
+		// The grant is turn-scoped; a session decision the user makes at the
+		// confirmation floor is not. Share the parent's reusable authority so
+		// "Deny for session" actually sticks instead of being dropped with
+		// this per-call scope.
+		scoped.adoptSessionAuthorityFrom(m)
+		return scoped.Check(ctx, toolName, args)
 	}
 	return m.Check(ctx, toolName, args)
 }
 
 func temporaryToolGrantMatches(grant, toolName string, args map[string]any, workDir string) bool {
+	return scopedTemporaryToolGrantMatches(grant, toolName, args, workDir, false)
+}
+
+func scopedTemporaryToolGrantMatches(grant, toolName string, args map[string]any, workDir string, skill bool) bool {
 	name := grant
 	pattern := ""
 	if open := strings.IndexByte(grant, '('); open >= 0 && strings.HasSuffix(grant, ")") {
@@ -275,6 +310,9 @@ func temporaryToolGrantMatches(grant, toolName string, args map[string]any, work
 	}
 	if pattern == "" {
 		return true
+	}
+	if skill && restrictLiteralEditAllow(name, pattern, toolName) {
+		return false
 	}
 	return scopedToolRuleMatches(name, pattern, toolName, args, workDir, false)
 }

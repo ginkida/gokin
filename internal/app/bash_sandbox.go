@@ -26,5 +26,11 @@ func (a *App) GetBashSandboxStatus() security.SandboxStatus {
 	if a == nil {
 		return (*security.SandboxPolicy)(nil).Status(context.Background())
 	}
-	return a.bashSandbox.Status(context.Background())
+	policy := a.bashSandbox
+	if a.executor != nil {
+		if active := a.executor.WorkspaceBinding().SandboxPolicy; active != nil {
+			policy = active
+		}
+	}
+	return policy.Status(context.Background())
 }

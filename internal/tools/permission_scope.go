@@ -5,10 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"os"
 	"reflect"
 	"sort"
 
 	"gokin/internal/hooks"
+	"gokin/internal/permission"
+	"gokin/internal/security"
 )
 
 type bashSessionSnapshot struct {
@@ -68,7 +71,27 @@ type permissionScopedExecutor interface {
 	executeWithPermissionScope(ctx context.Context, args map[string]any, expected map[string]any) (ToolResult, error)
 }
 
-const permissionExecutionScopeArg = "__gokin_execution_scope"
+const permissionExecutionScopeArg = permission.ExecutionScopeArg
+
+func ContextWithScopedBashBoundary(ctx context.Context, workDir string, extraAllowed func(string) bool) context.Context {
+	return permission.WithScopedBashBoundary(ctx, func(path string) bool {
+		if hasBashSessionSetup(ctx) {
+			return false
+		}
+		inWorkspace, _ := security.IsPathWithinAny(path, []string{workDir})
+		return inWorkspace || extraAllowed != nil && extraAllowed(path)
+	})
+}
+
+func hasBashSessionSetup(ctx context.Context) bool {
+	for _, path := range hooks.SessionEnvironmentFiles(ctx) {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+			return true
+		}
+	}
+	return false
+}
 
 // PermissionArgsForTool returns args enriched with a tool's current execution
 // scope. It never mutates the model-owned argument map.
@@ -245,9 +268,14 @@ func (t *BashTool) executeWithPermissionScope(ctx context.Context, args map[stri
 		return NewErrorResult("Permission scope changed before execution: bash security mode, workspace, cwd, or environment no longer matches the approved invocation; retry under the current policy"), nil
 	}
 	t.policyMu.RUnlock()
+	if !permission.ScopedBashApprovalCurrent(ctx) {
+		return NewPolicyBlockedResult(PolicyBlockPermission, "Bash file paths changed after scoped approval"), nil
+	}
 
 	result, err := view.executeLocked(ctx, args)
-	t.commitExecutionSessionWithContext(ctx, view, revision)
+	if !result.detachedBashProcess {
+		t.commitExecutionSessionWithContext(ctx, view, revision)
+	}
 	return result, err
 }
 

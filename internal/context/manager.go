@@ -113,6 +113,7 @@ type ContextManager struct {
 	// compactionCommitter lets the conversation owner durably archive the
 	// original span before replacing context. It runs without m.mu held.
 	compactionCommitter CompactionCommitter
+	compactionHooks     CompactionHooks
 
 	// Notification callback when context is compacted
 	OnCompact func(oldTokens, newTokens, removedMessages int, reason string)
@@ -531,7 +532,9 @@ func (m *ContextManager) PrepareForRequest(ctx context.Context) error {
 	if usage.ExceedsLimit {
 		logging.Warn("context exceeds token limit, performing emergency truncation",
 			"tokens", tokens, "limit", usage.MaxTokens)
-		m.EmergencyTruncate()
+		if _, err := m.EmergencyTruncateWithContext(ctx); err != nil {
+			return err
+		}
 		// Re-estimate after truncation
 		history = m.session.GetHistory()
 		tokens = EstimateContentsTokens(history)
@@ -635,6 +638,7 @@ func (m *ContextManager) notifyOptimizeFailed(reason string, err error) {
 // backgroundOptimize runs context optimization in a background goroutine.
 // Only one optimization runs at a time; concurrent calls are no-ops.
 func (m *ContextManager) backgroundOptimize(ctx context.Context) {
+	ctx = context.WithValue(ctx, compactionRequestKey{}, struct{}{})
 	finish, started := m.beginSummarization()
 	if !started {
 		return // Already running
@@ -666,7 +670,7 @@ func (m *ContextManager) backgroundOptimize(ctx context.Context) {
 			// ErrHistoryTooShort/ErrNothingToSummarize are normal "nothing to
 			// do" outcomes (the same sentinel-error convention /compact uses),
 			// not failures worth alarming the user about.
-			if !errors.Is(err, ErrHistoryTooShort) && !errors.Is(err, ErrNothingToSummarize) {
+			if !errors.Is(err, ErrHistoryTooShort) && !errors.Is(err, ErrNothingToSummarize) && !errors.Is(err, ErrCompactionBlocked) {
 				m.notifyOptimizeFailed("context optimization", err)
 			}
 		}
@@ -737,7 +741,16 @@ func (m *ContextManager) compactionContext(ctx context.Context) (context.Context
 func (m *ContextManager) OptimizeContext(ctx context.Context) error {
 	ctx, cancel := m.compactionContext(ctx)
 	defer cancel()
+	_, err := m.optimizeContext(ctx, nil, nil)
+	return err
+}
 
+// optimizeContext can reuse the recovery operation's already-authorized hook
+// scope. Only the owner closes that scope; fallback never reruns PreCompact.
+func (m *ContextManager) optimizeContext(ctx context.Context, prepared *compactionHookRun, expectedVersion *int64) (bool, error) {
+	if m.summarizer == nil {
+		return false, ErrSummarizerUnavailable
+	}
 	startTime := time.Now()
 
 	// Snapshot strategy under read-lock — SetSummaryStrategy is concurrent
@@ -747,12 +760,30 @@ func (m *ContextManager) OptimizeContext(ctx context.Context) error {
 	strategy := m.summaryStrategy
 	m.mu.RUnlock()
 
-	history, historyVersion := m.session.GetHistoryWithVersion()
+	history, historyVersion, sessionID := m.session.GetHistoryWithIdentity()
+	if expectedVersion != nil && historyVersion != *expectedVersion {
+		return false, nil
+	}
 	if len(history) <= strategy.MinMessagesForSummary {
 		// Not enough messages to summarize. Surface this so /compact can
 		// tell the user "you only have N messages, threshold is M" instead
 		// of silently succeeding with zero tokens freed.
-		return ErrHistoryTooShort
+		return false, ErrHistoryTooShort
+	}
+
+	run := prepared
+	if run == nil {
+		var err error
+		run, err = m.beginCompactionHooks(ctx, sessionID)
+		if err != nil {
+			return false, err
+		}
+		defer run.close()
+	}
+	ctx = run.ctx
+	history, historyVersion, sessionID = m.session.GetHistoryWithIdentity()
+	if sessionID != run.event.SessionID {
+		return false, ErrCompactionSessionChanged
 	}
 
 	// Sync task context for task-aware summarization
@@ -764,11 +795,11 @@ func (m *ContextManager) OptimizeContext(ctx context.Context) error {
 	if len(plan.ToSummarize) == 0 {
 		// All messages are pinned or already-summarized. Surface so the
 		// caller can explain the no-op rather than reporting bogus success.
-		return ErrNothingToSummarize
+		return false, ErrNothingToSummarize
 	}
 
 	// Check cache first
-	messageHash := HashMessages(plan.ToSummarize)
+	messageHash := compactionCacheKey(plan.ToSummarize, run.instructions)
 	cachedSummary, found := m.summaryCache.Get(messageHash)
 
 	var summary *genai.Content
@@ -785,9 +816,9 @@ func (m *ContextManager) OptimizeContext(ctx context.Context) error {
 		// Generate new summary
 		startSummary := time.Now()
 		var err error
-		summary, err = m.summarizer.Summarize(ctx, plan.ToSummarize)
+		summary, err = m.summarizer.summarizeWithGuidance(ctx, plan.ToSummarize, run.instructions)
 		if err != nil {
-			return err
+			return false, &summaryGenerationError{err}
 		}
 
 		// Count summary tokens
@@ -814,17 +845,21 @@ func (m *ContextManager) OptimizeContext(ctx context.Context) error {
 	// catch it). Skip on version mismatch; the next turn re-triggers compaction
 	// against the fresh history.
 	newHistory := ApplySummaryPlan(plan, summary)
+	if prepared != nil && EstimateContentsTokens(newHistory) >= EstimateContentsTokens(history) {
+		return false, errCompactionNoReduction
+	}
 	committedHistory, committed, err := m.commitCompaction(
 		ctx, newHistory, historyVersion, len(plan.KeepStart)+1, "Summarization",
 	)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !committed {
 		logging.Debug("context: skipped compaction commit — history changed during summarization (retries next turn)")
-		return nil
+		return false, nil
 	}
 	newHistory = committedHistory
+	run.complete(summary)
 
 	// Recount tokens
 	tokens, isEstimate, err := m.tokenCounter.CountContentsWithAccuracy(ctx, newHistory)
@@ -855,7 +890,7 @@ func (m *ContextManager) OptimizeContext(ctx context.Context) error {
 		m.OnCompact(oldTokens, tokens, len(history)-len(newHistory), "Full Strategy Compaction")
 	}
 
-	return nil
+	return true, nil
 }
 
 // GetContextHealth returns a snapshot of context health.
@@ -1063,14 +1098,7 @@ func (m *ContextManager) predictTokensAfterRequest() int {
 
 // ForceSummarize forces context summarization regardless of token count.
 func (m *ContextManager) ForceSummarize(ctx context.Context) error {
-	if m.summarizer == nil {
-		return ErrSummarizerUnavailable
-	}
-	started, err := m.tryOptimizeContext(ctx)
-	if !started {
-		return ErrSummarizationInProgress
-	}
-	return err
+	return m.ForceSummarizeWithInstructions(ctx, "")
 }
 
 // trackKeyFiles extracts file paths from session changes to track critical files.
@@ -1109,6 +1137,7 @@ func (m *ContextManager) trackKeyFiles(event chat.ChangeEvent) {
 
 // tryAutoCompact triggers incremental compaction when tokens exceed the configured threshold.
 func (m *ContextManager) tryAutoCompact(ctx context.Context, currentTokens int) {
+	ctx = context.WithValue(ctx, compactionRequestKey{}, struct{}{})
 	if m.summarizer == nil || m.config == nil || !m.config.EnableAutoSummary {
 		return
 	}
@@ -1144,6 +1173,9 @@ func (m *ContextManager) tryAutoCompact(ctx context.Context, currentTokens int) 
 	m.notifyOptimizeStart("auto-compact — context over threshold")
 
 	if err := m.IncrementalCompact(ctx); err != nil {
+		if errors.Is(err, ErrCompactionBlocked) {
+			return
+		}
 		logging.Warn("auto-compaction failed", "error", err)
 		m.notifyOptimizeFailed("auto-compact", err)
 	}
@@ -1178,7 +1210,7 @@ func (m *ContextManager) IncrementalCompact(ctx context.Context) error {
 	strategy := m.summaryStrategy
 	m.mu.RUnlock()
 
-	history, historyVersion := m.session.GetHistoryWithVersion()
+	history, historyVersion, sessionID := m.session.GetHistoryWithIdentity()
 
 	// Preserve last 50 messages in full fidelity
 	preserveCount := min(50, len(history))
@@ -1197,8 +1229,18 @@ func (m *ContextManager) IncrementalCompact(ctx context.Context) error {
 		return nil
 	}
 
+	// Run the same lifecycle for automatic incremental summaries.
+	run, err := m.beginCompactionHooks(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	defer run.close()
+	ctx = run.ctx
+	if m.session.GetID() != sessionID || m.session.GetVersion() != historyVersion {
+		return ErrCompactionSessionChanged
+	}
 	// Summarize old messages
-	summary, err := m.summarizer.Summarize(ctx, oldMessages)
+	summary, err := m.summarizer.summarizeWithGuidance(ctx, oldMessages, run.instructions)
 	if err != nil {
 		return fmt.Errorf("incremental compaction failed: %w", err)
 	}
@@ -1221,6 +1263,7 @@ func (m *ContextManager) IncrementalCompact(ctx context.Context) error {
 		return nil
 	}
 	newHistory = committedHistory
+	run.complete(summary)
 
 	// Update token count
 	tokens, isEstimate, err := m.tokenCounter.CountContentsWithAccuracy(ctx, newHistory)
@@ -1264,10 +1307,36 @@ func (m *ContextManager) IncrementalCompact(ctx context.Context) error {
 // just "recent". Mirrors the agent's forceCompactViaTruncation intent while
 // keeping the emergency path's budget guarantee (it fires precisely because we
 // blew the limit, so it must produce a result that fits).
+// EmergencyTruncate retains the legacy count-only API. Request paths should
+// use EmergencyTruncateWithContext to propagate cancellation and hook refusal.
 func (m *ContextManager) EmergencyTruncate() int {
-	history, historyVersion := m.session.GetHistoryWithVersion()
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	removed, err := m.EmergencyTruncateWithContext(ctx)
+	if err != nil {
+		logging.Debug("emergency truncation skipped", "error", err)
+	}
+	return removed
+}
+
+// EmergencyTruncateWithContext honors PreCompact even when no model-backed
+// summary can fit. Hard truncation generates no summary and emits no PostCompact.
+func (m *ContextManager) EmergencyTruncateWithContext(ctx context.Context) (int, error) {
+	ctx, cancel := m.compactionContext(ctx)
+	defer cancel()
+	ctx = context.WithValue(ctx, compactionRequestKey{}, struct{}{})
+	return m.emergencyTruncate(ctx, nil, nil)
+}
+
+func (m *ContextManager) emergencyTruncate(ctx context.Context, prepared *compactionHookRun, expectedVersion *int64) (int, error) {
+	history, historyVersion, sessionID := m.session.GetHistoryWithIdentity()
+	if expectedVersion != nil && historyVersion != *expectedVersion {
+		return 0, nil
+	}
 	if len(history) <= 4 {
-		return 0
+		return 0, nil
 	}
 
 	targetTokens := int(float64(m.tokenCounter.GetLimits().MaxInputTokens) * 0.7)
@@ -1275,7 +1344,31 @@ func (m *ContextManager) EmergencyTruncate() int {
 	// Nothing to do if the whole conversation already fits the budget. (Counts
 	// preserved too, since those messages are also kept against the budget.)
 	if EstimateContentsTokens(history) <= targetTokens {
-		return 0
+		return 0, nil
+	}
+
+	run := prepared
+	if run == nil {
+		var err error
+		run, err = m.beginCompactionHooks(ctx, sessionID)
+		if err != nil {
+			return 0, err
+		}
+		defer run.close()
+	}
+	if run.event.SessionID != sessionID {
+		return 0, ErrCompactionSessionChanged
+	}
+	ctx = run.ctx
+	_, currentVersion, currentID := m.session.GetHistoryWithIdentity()
+	if currentID != sessionID {
+		return 0, ErrCompactionSessionChanged
+	}
+	if currentVersion != historyVersion {
+		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 
 	// Always preserve first 2 messages (system/greeting) and build from the end.
@@ -1335,14 +1428,14 @@ func (m *ContextManager) EmergencyTruncate() int {
 	if regrounding != nil {
 		carryAt++
 	}
-	committedHistory, committed, err := m.commitCompaction(m.ctx, newHistory, historyVersion, carryAt, "Emergency Truncation")
+	committedHistory, committed, err := m.commitCompaction(ctx, newHistory, historyVersion, carryAt, "Emergency Truncation")
 	if err != nil {
 		logging.Warn("emergency truncation failed", "error", err)
 		m.notifyOptimizeFailed("emergency truncation", err)
-		return 0
+		return 0, err
 	}
 	if !committed {
-		return 0
+		return 0, nil
 	}
 	newHistory = committedHistory
 
@@ -1368,7 +1461,7 @@ func (m *ContextManager) EmergencyTruncate() int {
 		m.OnCompact(oldTokensEstimate, tokens, removed, "Emergency Truncation (Limits hit)")
 	}
 
-	return removed
+	return removed, nil
 }
 
 // buildRegroundingNote synthesizes a compact reminder of the original task and

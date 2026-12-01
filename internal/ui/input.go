@@ -340,7 +340,9 @@ func DefaultCommands() []CommandInfo {
 			Usage: "/model [name]"},
 		{Name: "clear", Description: "Clear conversation history", Category: "Session",
 			Args: []ArgInfo{{Name: "force", Required: false, Type: "option", Options: []string{"--force"}}}, Usage: "/clear [--force]"},
-		{Name: "compact", Description: "Force context compaction/summarization", Category: "Session"},
+		{Name: "exit", Description: "Exit the interactive session", Category: "Session", Usage: "/exit"},
+		{Name: "ssh-workspace", Description: "Show, set or clear the session's SSH workspace", Category: "Session", Usage: "/ssh-workspace [<host> <absolute-directory> | clear]"},
+		{Name: "compact", Description: "Force context compaction/summarization", Category: "Session", Usage: "/compact [instructions]", Args: []ArgInfo{{Name: "instructions", Type: "string", Required: false}}},
 		{Name: "save", Description: "Save current session", Category: "Session",
 			Args: []ArgInfo{
 				{Name: "name", Required: false, Type: "string"},
@@ -354,8 +356,8 @@ func DefaultCommands() []CommandInfo {
 		{Name: "sessions", Description: "List saved sessions", Category: "Session",
 			Args: []ArgInfo{{Name: "scope", Required: false, Type: "option", Options: []string{"--all"}}}, Usage: "/sessions [--all]"},
 		{Name: "stats", Description: "Show detailed session statistics", Category: "Session"},
-		{Name: "tasks", Description: "List background agent + shell tasks, view results, or stop a running one", Category: "Session",
-			Args: []ArgInfo{{Name: "id", Required: false, Type: "string"}}, Usage: "/tasks [id]"},
+		{Name: "tasks", Description: "List background agent, shell and MCP tasks, view results, or request cancellation", Category: "Session",
+			Args: []ArgInfo{{Name: "id", Required: false, Type: "string"}}, Usage: "/tasks [id] | /tasks stop <id> | /tasks input <mcp_id>"},
 		{Name: "audit", Description: "Multi-agent find→verify audit of the current changes (or a given scope) for real bugs", Category: "Session",
 			Args: []ArgInfo{{Name: "path", Required: false, Type: "string"}}, Usage: "/audit [path or description]"},
 		{Name: "cost", Description: "Show token usage and cost", Category: "Session"},
@@ -528,15 +530,16 @@ func DefaultCommands() []CommandInfo {
 		{Name: "mcp", Description: "Manage MCP (Model Context Protocol) servers", Category: "Tools",
 			Args: []ArgInfo{
 				{Name: "subcommand", Required: false, Type: "option",
-					Options: []string{"list", "status", "enable", "disable", "add", "remove", "pause", "resume", "edit", "refresh", "preset", "setup", "help"}},
+					Options: []string{"list", "status", "enable", "disable", "add", "remove", "pause", "resume", "edit", "refresh", "login", "logout", "auth-status", "preset", "setup", "help"}},
 				{Name: "preset", Required: false, Type: "option",
 					// Offered only after `preset` (server names for pause/
 					// resume/edit are runtime state — no static options).
 					OptionsByPrevious: map[string][]string{
 						"preset": {"github", "filesystem", "sqlite", "brave-search", "puppeteer", "memory", "fetch", "sequential-thinking", "time", "postgres"},
 					}},
+				{Name: "login-option", Required: false, Type: "option", Options: []string{"--no-browser"}},
 			},
-			Usage: "/mcp [list|status|enable|disable|add|remove|pause|resume|edit|refresh|preset|setup|help]"},
+			Usage: "/mcp [list|status|enable|disable|add|remove|pause|resume|edit|refresh|login|logout|auth-status|preset|setup|help] [NAME] [--no-browser]"},
 		{Name: "skill", Description: "List or run reusable project/user workflows", Category: "Tools",
 			Args: []ArgInfo{
 				{Name: "name", Required: false, Type: "string"},
@@ -899,6 +902,10 @@ func (m InputModel) updateInput(msg tea.Msg) (InputModel, tea.Cmd) {
 			// Handle autocomplete on Enter
 			if m.showSuggestions {
 				if m.suggestionType == SuggestionCommand && len(m.suggestions) > 0 {
+					if m.exactArgumentlessCommand() {
+						m.clearCompletionState()
+						return m, nil
+					}
 					selected := m.suggestions[m.suggestionIndex]
 					m.textarea.SetValue("/" + selected.Name + " ")
 					m.textarea.CursorEnd()
@@ -3010,10 +3017,9 @@ func (m *InputModel) ShowingSuggestions() bool {
 	return m.showSuggestions
 }
 
-// SuggestionsBlockSubmit reports whether Enter belongs to the dropdown. Command
-// and file completion accept Enter; argument options intentionally require Tab
-// so a highlighted destructive flag such as --force is never inserted by an
-// ordinary submit keystroke.
+// SuggestionsBlockSubmit reports whether Enter belongs to the dropdown. An
+// exact command without arguments can submit immediately. Argument options
+// require Tab or explicit navigation before they can be accepted.
 func (m *InputModel) SuggestionsBlockSubmit() bool {
 	if !m.showSuggestions || !m.suggestionActionsReadable() {
 		return false
@@ -3024,7 +3030,15 @@ func (m *InputModel) SuggestionsBlockSubmit() bool {
 		// accepts the selected option (v0.100.106).
 		return m.argNavigated
 	}
-	return true
+	return !m.exactArgumentlessCommand()
+}
+
+func (m *InputModel) exactArgumentlessCommand() bool {
+	if m.suggestionType != SuggestionCommand || len(m.suggestions) == 0 {
+		return false
+	}
+	selected := m.suggestions[m.suggestionIndex]
+	return len(selected.Args) == 0 && m.textarea.Value() == "/"+selected.Name
 }
 
 // acceptFileSuggestion replaces the last word with the selected file path.

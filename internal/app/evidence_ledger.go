@@ -17,6 +17,7 @@ type responseEvidenceLedger struct {
 
 	MutatedPaths  []string
 	PartialWrites bool
+	MutationRoots map[string]struct{}
 }
 
 type responseEvidenceSnapshot struct {
@@ -38,7 +39,7 @@ func (a *App) recordResponseEvidence(toolName string, args map[string]any, resul
 
 	switch toolName {
 	case "read":
-		paths := donegate.NormalizeTouchedPaths(a.workDir, donegate.ExtractTouchedPaths(args))
+		paths := mergeToolWorkspacePaths(a.workDir, result.WorkDir(), nil, pathsFromToolWorkspace(result.WorkDir(), donegate.ExtractTouchedPaths(args)))
 		for _, path := range paths {
 			a.responseEvidence.ReadPaths = appendUniqueLimited(a.responseEvidence.ReadPaths, path, responseEvidenceMaxEntries)
 		}

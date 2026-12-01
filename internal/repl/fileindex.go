@@ -151,7 +151,7 @@ func gitRootIgnored(parent context.Context, gitPath, workDir, rel string) (bool,
 		"-c", "core.fsmonitor=false",
 		"check-ignore", "--no-index", "-q", "-z", "--stdin",
 	)
-	cmd.Env = fileIndexGitEnv()
+	cmd.Env = gitexec.InventoryEnvironment()
 	cmd.Stdin = strings.NewReader(rel + "\x00")
 	err := cmd.Run()
 	if err == nil {
@@ -170,20 +170,7 @@ func gitRootIgnored(parent context.Context, gitPath, workDir, rel string) (bool,
 func (m *Manager) writeGitFileIndex(parent context.Context, rel string) (fileIndexResult, error) {
 	ctx, cancel := context.WithTimeout(parent, fileIndexGitTimeout)
 	defer cancel()
-	args := []string{
-		"--no-optional-locks", "-C", m.opts.WorkDir,
-		"-c", "core.fsmonitor=false",
-		"ls-files", "--cached", "--others", "--exclude-standard", "-z",
-	}
-	if rel != "." {
-		// Git already scopes ls-files output/pathspecs to -C workDir. Do not use
-		// :(top): workDir is allowed to be a subdirectory of a larger repository,
-		// and top would incorrectly anchor this workspace-relative path at the
-		// outer repository root.
-		args = append(args, "--", ":(literal)"+rel)
-	}
-	cmd := gitexec.CommandContext(gitexec.WithExecutable(ctx, m.opts.GitPath), args...)
-	cmd.Env = fileIndexGitEnv()
+	cmd := gitexec.VisibleFilesCommand(gitexec.WithExecutable(ctx, m.opts.GitPath), m.opts.WorkDir, rel)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fileIndexResult{}, err
@@ -378,24 +365,6 @@ func (m *Manager) writeIndex(produce func(func(string) bool) error) (fileIndexRe
 	keep = true
 	result.Path = finalPath
 	return result, nil
-}
-
-func fileIndexGitEnv() []string {
-	env := []string{
-		"PATH=/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin",
-		"LANG=C", "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0",
-		"GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat",
-	}
-	// Do not inherit arbitrary GIT_* variables from the launcher: repository
-	// inventory must not gain config injection or alternate-index behavior.
-	// HOME/XDG_CONFIG_HOME are enough for Git's standard global excludes, and
-	// only absolute values can name host configuration roots.
-	for _, name := range []string{"HOME", "XDG_CONFIG_HOME"} {
-		if value := os.Getenv(name); filepath.IsAbs(value) {
-			env = append(env, name+"="+value)
-		}
-	}
-	return env
 }
 
 // REPL inventory omits credential-like files as well as credential directories.

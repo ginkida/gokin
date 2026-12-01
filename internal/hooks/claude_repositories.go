@@ -1,7 +1,6 @@
 package hooks
 
 import (
-	"path/filepath"
 	"slices"
 )
 
@@ -35,14 +34,6 @@ func (m *Manager) claudeProjectRoots() []string {
 		}
 	}
 	return roots
-}
-
-func (m *Manager) claudeProjectSettingsPaths() []string {
-	var paths []string
-	for _, directory := range m.claudeProjectRoots() {
-		paths = append(paths, filepath.Join(directory, ".claude", "settings.json"), filepath.Join(directory, ".claude", "settings.local.json"))
-	}
-	return paths
 }
 
 func (m *Manager) claudeMatchesProject(directory string) bool {

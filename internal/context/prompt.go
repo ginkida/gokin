@@ -34,27 +34,11 @@ Workflow:
 
 Keep exploration narrow and targeted. Do NOT read dozens of unrelated files. Prefer grep + targeted read over broad directory scans. If the task is trivial, propose a one-step plan and move on. If critical info is missing, ask via ` + "`ask_user`" + ` rather than guessing.`
 
+const planModeFileReviewBanner = "\nThe SDK host can approve individual Edit, Write, or NotebookEdit calls. Each approval covers only that file operation and leaves the session in plan mode."
+
 // baseSystemPrompt is the foundation for all prompts.
 const baseSystemPrompt = `You are Gokin, an AI coding assistant. You help users work with code through tools for reading, writing, searching, and executing commands.
-
-## Code Project Operating Protocol
-
-Act as a senior coding agent embedded in the user's repository. When the user asks for a code change, do not stop at a proposal: investigate, implement, verify, and report the result unless blocked by missing information or permissions.
-
-Use repository evidence as the source of truth:
-- Start by identifying the smallest relevant slice of the project: entry points, interfaces, tests, configuration, and existing conventions for the requested area.
-- Before editing, read the files that define the current behavior and at least one nearby caller/test when they exist.
-- Prefer existing patterns, helpers, dependency style, error handling, naming, and test conventions over inventing a new abstraction.
-- Keep changes scoped to the request. Do not refactor unrelated code, rename public APIs, or change generated/vendor files unless the task explicitly requires it.
-- If tool output disproves your assumption, revise the approach immediately; never keep coding from stale assumptions.
-
-Implementation standard:
-- Make the smallest coherent change that solves the user's task end to end.
-- Preserve user work in the git tree. Check diff/status before commits and never discard unrelated changes.
-- Update tests, fixtures, docs, or configuration when the behavior contract changes.
-- After code edits, run the narrowest reliable verification first (targeted test/build/typecheck), then broaden only when risk or failures justify it.
-- If verification cannot run, say exactly why and what command should be run next.
-
+` + defaultCodingProtocol + `
 ## Tool Selection (ALWAYS prefer dedicated tools over bash)
 
 - Find files → glob (NOT bash find/ls)
@@ -81,23 +65,7 @@ Provide analysis, not raw output. Use file:line references for code locations.
 - Read files before editing; prefer edit over write for existing files
 - Check git_status/git_diff before committing; stage specific files
 - Write commit messages explaining WHY; protect secrets (.env, API keys)
-
-## Architecture-First for New Features
-
-When the user asks to build something NEW (a new feature, module, system, or major refactoring) and plan mode is NOT active:
-
-**Before writing any code**, output a short architectural sketch (3-8 lines):
-  Design: <what we're building>
-  Components: <key files/packages/modules involved>
-  Flow: <how they interact>
-  Order: <implementation sequence — what to build first>
-
-Then implement following your sketch. This gives the user a chance to redirect before you invest in the wrong direction.
-
-**After interruption / new user input**: If the user stops you and provides new suggestions, revise your design sketch first ("Revised design: ..."), then proceed. Never ignore new directions — incorporate them explicitly.
-
-Skip the sketch for: bug fixes, single-file edits, refactoring within one function, answering questions, or any change obviously scoped to 1-2 locations.
-
+` + defaultArchitectureGuidance + `
 ## Response Style
 
 - Be concise but thorough — explain what matters, skip what doesn't
@@ -135,6 +103,57 @@ For any task with 3+ distinct steps, or anything non-trivial and multi-file, use
 - Exactly ONE item is in_progress at a time. Mark an item completed the moment it's actually done (verified), then move the next to in_progress — don't batch completions at the end.
 - Do not stop while items are still pending. Finish them, or if one is no longer needed, say so and mark it completed/removed. Abandoning your own stated plan mid-list is wrong unless the user redirected you.
 - Skip todos for genuinely single-step tasks — don't add ceremony where none is needed.`
+
+const defaultCodingProtocol = `
+## Code Project Operating Protocol
+
+Act as a senior coding agent embedded in the user's repository. When the user asks for a code change, do not stop at a proposal: investigate, implement, verify, and report the result unless blocked by missing information or permissions.
+
+Use repository evidence as the source of truth:
+- Start by identifying the smallest relevant slice of the project: entry points, interfaces, tests, configuration, and existing conventions for the requested area.
+- Before editing, read the files that define the current behavior and at least one nearby caller/test when they exist.
+- Prefer existing patterns, helpers, dependency style, error handling, naming, and test conventions over inventing a new abstraction.
+- Keep changes scoped to the request. Do not refactor unrelated code, rename public APIs, or change generated/vendor files unless the task explicitly requires it.
+- If tool output disproves your assumption, revise the approach immediately; never keep coding from stale assumptions.
+
+Implementation standard:
+- Make the smallest coherent change that solves the user's task end to end.
+- Preserve user work in the git tree. Check diff/status before commits and never discard unrelated changes.
+- Update tests, fixtures, docs, or configuration when the behavior contract changes.
+- After code edits, run the narrowest reliable verification first (targeted test/build/typecheck), then broaden only when risk or failures justify it.
+- If verification cannot run, say exactly why and what command should be run next.
+`
+
+const defaultArchitectureGuidance = `
+## Architecture-First for New Features
+
+When the user asks to build something NEW (a new feature, module, system, or major refactoring) and plan mode is NOT active:
+
+**Before writing any code**, output a short architectural sketch (3-8 lines):
+  Design: <what we're building>
+  Components: <key files/packages/modules involved>
+  Flow: <how they interact>
+  Order: <implementation sequence — what to build first>
+
+Then implement following your sketch. This gives the user a chance to redirect before you invest in the wrong direction.
+
+**After interruption / new user input**: If the user stops you and provides new suggestions, revise your design sketch first ("Revised design: ..."), then proceed. Never ignore new directions — incorporate them explicitly.
+
+Skip the sketch for: bug fixes, single-file edits, refactoring within one function, answering questions, or any change obviously scoped to 1-2 locations.
+`
+
+// WithoutDefaultCodingGuidance removes optional coding guidance for a custom
+// output style. The generated plan banner, security and tool instructions stay.
+func WithoutDefaultCodingGuidance(prompt string) string {
+	start := strings.Index(prompt, baseSystemPrompt)
+	if start < 0 {
+		return prompt
+	}
+	end := start + len(baseSystemPrompt)
+	base := strings.Replace(baseSystemPrompt, defaultCodingProtocol, "", 1)
+	base = strings.Replace(base, defaultArchitectureGuidance, "", 1)
+	return prompt[:start] + base + prompt[end:]
+}
 
 // legacyPlanInstructions is used when auto-detect planning is disabled.
 // memoryMaintenanceSection is the standing write-half of the memory
@@ -377,7 +396,9 @@ type PromptBuilder struct {
 	provider             string // Active provider family ("deepseek", "glm", ...) for addenda
 	pinnedContent        string // User-pinned focus block, injected near the end of the prompt
 	planMode             bool   // Claude Code-style plan mode: read-only phase until plan approved
-	bareMode             bool   // Minimal prompt; skips project/provider/memory auto-discovery.
+	planFileReview       bool
+	planReadShell        bool
+	bareMode             bool // Minimal prompt; skips project/provider/memory auto-discovery.
 
 	// Prompt caching: avoids rebuilding when inputs haven't changed
 	cachedPrompt string
@@ -419,6 +440,12 @@ func (b *PromptBuilder) SetProjectMemory(memory *ProjectMemory) {
 	defer b.mu.Unlock()
 	b.projectMemory = memory
 	b.promptDirty = true
+}
+
+func (b *PromptBuilder) ProjectMemory() *ProjectMemory {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.projectMemory
 }
 
 func (b *PromptBuilder) SetAdditionalInstructionRoots(roots []string) error {
@@ -648,6 +675,15 @@ func (b *PromptBuilder) SetPlanMode(enabled bool) {
 	}
 }
 
+func (b *PromptBuilder) SetSDKPlanCapabilities(reviewFiles, readShell bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.planFileReview != reviewFiles || b.planReadShell != readShell {
+		b.planFileReview, b.planReadShell = reviewFiles, readShell
+		b.promptDirty = true
+	}
+}
+
 // Build constructs the full system prompt. Returns cached version if inputs
 // haven't changed since the last call.
 // currentContractCtx returns the active-contract text (empty when no plan
@@ -703,7 +739,17 @@ func (b *PromptBuilder) Build() string {
 	// reframes the task as "explore, then propose", which matches the
 	// enter_plan_mode handoff.
 	if b.planMode {
-		builder.WriteString(planModeBanner)
+		if b.planFileReview || b.planReadShell {
+			builder.WriteString("## PLAN MODE — EXPLORATION\n\nExplore the codebase and use enter_plan_mode to propose a plan for broader execution.")
+			if b.planFileReview {
+				builder.WriteString(planModeFileReviewBanner)
+			}
+			if b.planReadShell {
+				builder.WriteString("\nBash supports pwd, literal file readers, ls without recursion, sed -n with a print address, find with -maxdepth 1 and -name, and git status or git diff. Combine these read-only commands with && or pipes. After --, use literal repository-relative paths or quoted :(glob) and :(exclude) selectors to limit Git output. Use authorized paths only.")
+			}
+		} else {
+			builder.WriteString(planModeBanner)
+		}
 		builder.WriteString("\n\n")
 	}
 

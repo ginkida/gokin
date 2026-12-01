@@ -40,8 +40,9 @@ func (t *RefactorTool) SetUndoManager(manager *undo.Manager) {
 
 // SetWorkDir sets the working directory and initializes path validator.
 func (t *RefactorTool) SetWorkDir(workDir string) {
+	workDir = canonicalToolWorkDir(workDir)
 	t.workDir = workDir
-	t.pathValidator = security.NewPathValidator([]string{workDir}, false)
+	t.pathValidator = security.NewWorkspacePathValidator(workDir, []string{workDir}, false)
 }
 
 // SetAllowedDirs expands the path validator to additional directories beyond
@@ -50,7 +51,7 @@ func (t *RefactorTool) SetWorkDir(workDir string) {
 func (t *RefactorTool) SetAllowedDirs(dirs []string) {
 	allDirs := append([]string{t.workDir}, dirs...)
 	if t.pathValidator == nil {
-		t.pathValidator = security.NewPathValidator(allDirs, false)
+		t.pathValidator = security.NewWorkspacePathValidator(t.workDir, allDirs, false)
 		return
 	}
 	t.pathValidator.SetAllowedDirs(allDirs)

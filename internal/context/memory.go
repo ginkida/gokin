@@ -12,19 +12,29 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"gokin/internal/claudesources"
+	"gokin/internal/hooks"
 	"gokin/internal/logging"
 )
 
 // ProjectMemory holds project-specific instructions loaded from files.
 type ProjectMemory struct {
-	workDir         string
-	instructions    string
-	sourcePath      string // Path where instructions were found
-	watchPaths      []string
-	mu              sync.RWMutex
-	loadMu          sync.Mutex
-	additionalRoots []string // loadMu
-	watchMu         sync.Mutex
+	workDir          string
+	claudeSources    claudesources.Selection
+	claudeUserDir    string
+	defaultClaudeDir string
+	instructions     string
+	sourcePath       string // Path where instructions were found
+	watchPaths       []string
+	pathRules        []pathRule
+	claudePolicy     hooks.ClaudeInstructionPolicy
+	loadedAgents     map[string]bool
+	projectRoot      string
+	agentsEnabled    bool
+	mu               sync.RWMutex
+	loadMu           sync.Mutex
+	additionalRoots  []string // loadMu
+	watchMu          sync.Mutex
 
 	// File watching
 	watcher         *FileWatcher
@@ -47,6 +57,8 @@ const (
 	maxInstructionIncludes      = 64
 	maxInstructionWatchPaths    = 256
 	maxProjectRuleFiles         = 128
+	maxExternalClaudeBytes      = 6000
+	minExternalClaudeBytes      = 2000
 )
 
 var (
@@ -63,22 +75,29 @@ const (
 )
 
 type memoryLayer struct {
-	label    string
-	paths    []string
-	origin   instructionOrigin
-	boundary string // Registered repositories retain their own include boundary.
+	label       string
+	paths       []string
+	origin      instructionOrigin
+	boundary    string // Registered repositories retain their own include boundary.
+	claudeRules bool
 }
 
 type instructionDocument struct {
-	label  string
-	source string
-	text   string
+	label          string
+	source         string
+	text           string
+	externalClaude bool
 }
 
 type projectMemorySnapshot struct {
-	instructions string
-	sourcePath   string
-	watchPaths   []string
+	instructions  string
+	sourcePath    string
+	watchPaths    []string
+	pathRules     []pathRule
+	claudePolicy  hooks.ClaudeInstructionPolicy
+	loadedAgents  map[string]bool
+	projectRoot   string
+	agentsEnabled bool
 }
 
 // instructionFiles is the ordered list of files to search for instructions in the project directory.
@@ -99,7 +118,7 @@ var instructionFiles = []string{
 //  2. User:   ~/.gokin/GOKIN.md
 //  3. Project: ./GOKIN.md (or .gokin/GOKIN.md, .gokin/rules/*.md)
 //  4. Local:   ./GOKIN.local.md (git-ignored, private)
-func memoryLayerPaths(workDir string) []memoryLayer {
+func memoryLayerPaths(workDir string, includeClaudeAliases bool) []memoryLayer {
 	layers := make([]memoryLayer, 0, 6)
 	// A missing home directory must fail closed. Joining an empty home with
 	// ".config/..." would reinterpret a repository-relative path as a trusted
@@ -124,6 +143,9 @@ func memoryLayerPaths(workDir string) []memoryLayer {
 	// in Load() only applies to instructionFiles, not to rules/*.md.
 	projectMainPaths := []string{}
 	for _, name := range instructionFiles {
+		if !includeClaudeAliases && strings.EqualFold(name, "CLAUDE.md") {
+			continue
+		}
 		projectMainPaths = append(projectMainPaths, filepath.Join(workDir, name))
 	}
 	layers = append(layers, memoryLayer{
@@ -166,11 +188,14 @@ func memoryLayerPaths(workDir string) []memoryLayer {
 }
 
 func containedProjectRulePaths(workDir string) []string {
+	return containedRulePaths(workDir, filepath.Join(workDir, ".gokin", "rules"))
+}
+
+func containedRulePaths(workDir, rulesDir string) []string {
 	root, err := canonicalInstructionRoot(workDir)
 	if err != nil {
 		return nil
 	}
-	rulesDir := filepath.Join(workDir, ".gokin", "rules")
 	resolvedRulesDir, err := canonicalInstructionRoot(rulesDir)
 	if err != nil || !pathContained(resolvedRulesDir, root) {
 		return nil
@@ -194,12 +219,72 @@ func InstructionFileNames() []string {
 
 // NewProjectMemory creates a new ProjectMemory instance.
 func NewProjectMemory(workDir string) *ProjectMemory {
+	return NewProjectMemoryWithClaudeSources(workDir, 0)
+}
+
+func NewProjectMemoryWithClaudeSources(workDir string, sources claudesources.Selection) *ProjectMemory {
 	if abs, err := filepath.Abs(workDir); err == nil {
 		workDir = filepath.Clean(abs)
 	}
-	return &ProjectMemory{
-		workDir: workDir,
+	userDir, _ := hooks.ClaudeUserSettingsDir()
+	defaultDir := ""
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		defaultDir = normalizeClaudeInstructionDir(filepath.Join(home, ".claude"))
 	}
+	return &ProjectMemory{
+		workDir: workDir, claudeSources: sources,
+		claudeUserDir: normalizeClaudeInstructionDir(userDir), defaultClaudeDir: defaultDir,
+	}
+}
+
+func normalizeClaudeInstructionDir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(dir)
+}
+
+func (m *ProjectMemory) isClaudeUserDir(dir string) bool {
+	dir = normalizeClaudeInstructionDir(dir)
+	return dir == m.claudeUserDir || dir == m.defaultClaudeDir
+}
+
+func (m *ProjectMemory) claudeInstructionLayers(directories []string, together, loadAgents, managedOnly bool) (project, local []memoryLayer) {
+	for i := len(directories) - 1; i >= 0; i-- {
+		dir := directories[i]
+		claudeDir := filepath.Join(dir, ".claude")
+		if m.claudeSources.Includes(claudesources.Project) {
+			var paths []string
+			userDir := m.isClaudeUserDir(claudeDir)
+			if !managedOnly && (i > 0 || together) {
+				paths = append(paths, filepath.Join(dir, "CLAUDE.md"))
+			}
+			if !managedOnly && !userDir {
+				paths = append(paths, filepath.Join(claudeDir, "CLAUDE.md"))
+			}
+			if together && m.claudeSources.Includes(claudesources.Local) {
+				paths = append(paths, filepath.Join(dir, "CLAUDE.local.md"))
+			}
+			if len(paths) > 0 {
+				project = append(project, memoryLayer{label: "claude-project", paths: paths, origin: projectInstructionOrigin, boundary: dir})
+			}
+			if !userDir {
+				if rules := containedClaudeRulePaths(dir, filepath.Join(claudeDir, "rules")); len(rules) > 0 {
+					project = append(project, memoryLayer{label: "claude-project-rules", paths: rules, origin: projectInstructionOrigin, boundary: dir, claudeRules: true})
+				}
+			}
+			if loadAgents {
+				project = append(project, memoryLayer{label: "agents", paths: m.agentsInstructionPaths(dir), origin: projectInstructionOrigin, boundary: dir})
+			}
+		}
+		if !managedOnly && (!together || !m.claudeSources.Includes(claudesources.Project)) && m.claudeSources.Includes(claudesources.Local) {
+			local = append(local, memoryLayer{label: "claude-local", paths: []string{filepath.Join(dir, "CLAUDE.local.md")}, origin: projectInstructionOrigin, boundary: dir})
+		}
+	}
+	return project, local
 }
 
 // Load searches for and loads project instructions from the multi-layer hierarchy.
@@ -236,6 +321,11 @@ func (m *ProjectMemory) loadAndCommit(generation uint64) (committed, changed boo
 	changed = m.instructions != snapshot.instructions || m.sourcePath != snapshot.sourcePath
 	m.instructions = snapshot.instructions
 	m.sourcePath = snapshot.sourcePath
+	m.pathRules = snapshot.pathRules
+	m.claudePolicy = snapshot.claudePolicy
+	m.loadedAgents = snapshot.loadedAgents
+	m.projectRoot = snapshot.projectRoot
+	m.agentsEnabled = snapshot.agentsEnabled
 	m.watchPaths = append(m.watchPaths[:0], snapshot.watchPaths...)
 	m.mu.Unlock()
 	m.loadMu.Unlock()
@@ -256,20 +346,73 @@ func (m *ProjectMemory) loadAndCommit(generation uint64) (committed, changed boo
 }
 
 func (m *ProjectMemory) loadSnapshot() projectMemorySnapshot {
-	layers := memoryLayerPaths(m.workDir)
+	managed := hooks.ClaudeManagedSettingsDir()
+	settingsDir := m.workDir
+	if m.isClaudeUserDir(filepath.Join(settingsDir, ".claude")) {
+		settingsDir = ""
+	}
+	policy, err := hooks.ReadClaudeInstructionPolicy(settingsDir, m.claudeUserDir, managed, m.claudeSources)
+	if err != nil {
+		logging.Debug("some Claude instruction settings could not be read", "error", err)
+	}
+	managedOnly := policy.Mode == hooks.ClaudeInstructionManagedOnly
+	directories := instructionDirectories(m.workDir)
+	together := policy.Mode == hooks.ClaudeInstructionBoth
+	loadAgents := m.claudeSources.Includes(claudesources.Project) &&
+		(together || policy.Mode == hooks.ClaudeInstructionFallback && !m.hasClaudeInstruction(directories, policy))
+	startupExclude := claudeInstructionExcluder(policy)
+	layers := []memoryLayer{{
+		label: "claude-managed", paths: []string{filepath.Join(managed, "CLAUDE.md")},
+		origin: projectInstructionOrigin, boundary: managed,
+	}}
+	if user := m.claudeUserDir; user != "" && m.claudeSources.Includes(claudesources.User) {
+		if !managedOnly {
+			layers = append(layers, memoryLayer{label: "claude-user", paths: []string{filepath.Join(user, "CLAUDE.md")}, origin: userInstructionOrigin})
+		}
+		if rules := containedClaudeRulePaths(user, filepath.Join(user, "rules")); len(rules) > 0 {
+			layers = append(layers, memoryLayer{label: "claude-user-rules", paths: rules, origin: userInstructionOrigin, claudeRules: true})
+		}
+	}
+	project, local := m.claudeInstructionLayers(directories, together, loadAgents, managedOnly)
+	layers = append(layers, project...)
+	layers = append(layers, memoryLayerPaths(m.workDir, !together && !managedOnly && m.claudeSources.Includes(claudesources.Project))...)
+	layers = append(layers, local...)
+	primaryLayerCount := len(layers)
 	for _, directory := range m.additionalRoots {
-		for _, layer := range memoryLayerPaths(directory) {
+		project, local := m.claudeInstructionLayers([]string{directory}, false, false, managedOnly)
+		layers = append(layers, project...)
+		for _, layer := range memoryLayerPaths(directory, !managedOnly && m.claudeSources.Includes(claudesources.Project)) {
 			if layer.origin == projectInstructionOrigin {
 				layer.boundary = directory
 				layers = append(layers, layer)
 			}
 		}
+		layers = append(layers, local...)
 	}
 	watchSet := make(map[string]struct{})
+	for _, path := range policy.Paths {
+		addInstructionWatchPath(watchSet, path)
+	}
+	if policy.Mode == hooks.ClaudeInstructionFallback && m.claudeSources.Includes(claudesources.Project) {
+		for _, dir := range directories {
+			for _, path := range m.folderClaudeInstructionPaths(dir, true) {
+				addInstructionWatchPath(watchSet, path)
+			}
+		}
+	}
 	for _, layer := range layers {
 		for _, path := range layer.paths {
 			addInstructionWatchPath(watchSet, path)
+			if layer.claudeRules {
+				addInstructionWatchPath(watchSet, filepath.Dir(path))
+			}
 		}
+		if layer.label == "claude-project" && !m.isClaudeUserDir(filepath.Join(layer.boundary, ".claude")) {
+			addInstructionWatchPath(watchSet, filepath.Join(layer.boundary, ".claude", "rules"))
+		}
+	}
+	if m.claudeUserDir != "" && m.claudeSources.Includes(claudesources.User) {
+		addInstructionWatchPath(watchSet, filepath.Join(m.claudeUserDir, "rules"))
 	}
 	// New files in the globbed rules directory are not represented in layer
 	// paths yet. Watching the directory catches create/delete/rename; each
@@ -284,9 +427,16 @@ func (m *ProjectMemory) loadSnapshot() projectMemorySnapshot {
 		logging.Warn("project instruction root is unavailable; repository instructions disabled",
 			"work_dir", m.workDir, "error", rootErr)
 	}
+	repositoryRoot := projectRoot
+	if roots := claudesources.RepositoryRoots(m.workDir); len(roots) > 0 {
+		repositoryRoot = roots[len(roots)-1]
+	}
 
 	documents := make([]instructionDocument, 0, len(layers))
-	for _, layer := range layers {
+	loadedAgents := make(map[string]bool)
+	var scopedRules []pathRule
+	scopedBytes := 0
+	for i, layer := range layers {
 		for _, path := range layer.paths {
 			containmentRoot := ""
 			if layer.origin == projectInstructionOrigin {
@@ -300,6 +450,14 @@ func (m *ProjectMemory) loadSnapshot() projectMemorySnapshot {
 				}
 			}
 
+			var excluded func(string) bool
+			if layer.label == "agents" || strings.HasPrefix(layer.label, "claude-") && layer.label != "claude-managed" ||
+				layer.label == "project" && strings.EqualFold(filepath.Base(path), "CLAUDE.md") {
+				excluded = startupExclude
+			}
+			if excluded != nil && excluded(path) {
+				continue
+			}
 			content, resolvedPath, err := readInstructionFile(path, containmentRoot, true)
 			if err != nil {
 				if !errors.Is(err, os.ErrNotExist) {
@@ -309,26 +467,52 @@ func (m *ProjectMemory) loadSnapshot() projectMemorySnapshot {
 				continue
 			}
 			text := strings.TrimSpace(content)
+			var patterns []string
+			if layer.claudeRules {
+				text, patterns = parseClaudeRule(text)
+				if managedOnly && patterns == nil {
+					continue
+				}
+			}
 			if text == "" {
 				continue
 			}
 
+			if patterns != nil && (len(patterns) == 0 || rootErr != nil ||
+				len(scopedRules) >= maxProjectRuleFiles || scopedBytes >= maxMergedInstructionBytes) {
+				continue
+			}
 			policy := instructionIncludePolicy{
 				containmentRoot: containmentRoot,
 				watchPaths:      watchSet,
+				excluded:        excluded,
+				loadedAgents:    loadedAgents,
 			}
-			expander := newInstructionIncludeExpander(policy)
-			expander.stack[resolvedPath] = struct{}{}
-			expander.render(text, filepath.Dir(resolvedPath), 0)
-			text = strings.TrimSpace(expander.String())
+			text = expandInstructionDocument(policy, resolvedPath, text)
 			if text == "" {
 				continue
 			}
+			if patterns != nil {
+				base := containmentRoot
+				if base == "" {
+					base = projectRoot
+				}
+				if scopedBytes+len(text) <= maxMergedInstructionBytes {
+					scopedRules = append(scopedRules, newPathRule(base, resolvedPath, text, patterns))
+					scopedBytes += len(text)
+				}
+				continue
+			}
 
+			externalClaude := false
+			switch layer.label {
+			case "claude-user", "claude-user-rules":
+				externalClaude = true
+			case "claude-project", "claude-project-rules", "claude-local":
+				externalClaude = i < primaryLayerCount && !pathContained(containmentRoot, repositoryRoot)
+			}
 			documents = append(documents, instructionDocument{
-				label:  layer.label,
-				source: path,
-				text:   text,
+				label: layer.label, source: path, text: text, externalClaude: externalClaude,
 			})
 			logging.Info("✓ Loaded instructions layer",
 				"layer", layer.label,
@@ -353,44 +537,79 @@ func (m *ProjectMemory) loadSnapshot() projectMemorySnapshot {
 		watchPaths = watchPaths[:maxInstructionWatchPaths]
 	}
 	return projectMemorySnapshot{
-		instructions: merged,
-		sourcePath:   strings.Join(sources, ", "),
-		watchPaths:   watchPaths,
+		instructions:  merged,
+		sourcePath:    strings.Join(sources, ", "),
+		watchPaths:    watchPaths,
+		pathRules:     scopedRules,
+		claudePolicy:  policy,
+		loadedAgents:  loadedAgents,
+		projectRoot:   projectRoot,
+		agentsEnabled: loadAgents,
 	}
 }
 
-// mergeInstructionDocuments enforces the total prompt budget without letting
-// low-priority global content crowd out higher-priority project/local rules.
-// Documents are selected from highest to lowest priority, then emitted in the
-// original low-to-high order expected by the prompt.
+// mergeInstructionDocuments bounds the loaded text and gives external Claude
+// sources a shared budget to leave room for repository instructions.
+// Selection runs from highest to lowest priority and emission keeps the
+// original order.
 func mergeInstructionDocuments(documents []instructionDocument) (string, []string) {
-	selected := make([]bool, len(documents))
+	const compacted = "\n[External Claude instructions compacted]"
+	// Reserve the rest of the instruction text and leave room for workspace
+	// details and guidance in the smallest prompt.
+	otherBytes := 0
+	for _, document := range documents {
+		if !document.externalClaude {
+			otherBytes += len(document.text) + 2
+		}
+	}
+	// The floor keeps a user's global instructions (language, conventions)
+	// present even when the repository's own instructions are large.
+	externalBudget := max(minExternalClaudeBytes, min(maxExternalClaudeBytes, maxSubAgentPromptChars-1500-otherBytes))
+	externalRemaining := externalBudget
+	selected := make([]string, len(documents))
 	used := 0
+	externalCompacted := false
 	for i := len(documents) - 1; i >= 0; i-- {
+		document := documents[i]
 		separator := 0
 		if used > 0 {
 			separator = 2
 		}
-		if len(documents[i].text)+separator > maxMergedInstructionBytes-used {
+		if document.externalClaude && len(document.text)+separator > externalRemaining {
+			externalCompacted = true
+			available := externalRemaining - separator - len(compacted)
+			if available <= 0 {
+				continue
+			}
+			document.text = strings.TrimSpace(truncateUTF8Safe(document.text, available)) + compacted
+		}
+		size := len(document.text) + separator
+		if size > maxMergedInstructionBytes-used {
 			logging.Warn("skipping lower-priority instructions beyond merged size limit",
-				"layer", documents[i].label, "path", documents[i].source)
+				"layer", document.label, "path", document.source)
 			continue
 		}
-		selected[i] = true
-		used += len(documents[i].text) + separator
+		if document.externalClaude {
+			externalRemaining -= size
+		}
+		selected[i] = document.text
+		used += size
+	}
+	if externalCompacted {
+		logging.Warn("compacted external Claude instructions", "limit_bytes", externalBudget)
 	}
 
 	var merged strings.Builder
 	sources := make([]string, 0, len(documents))
-	for i, document := range documents {
-		if !selected[i] {
+	for i, text := range selected {
+		if text == "" {
 			continue
 		}
 		if merged.Len() > 0 {
 			merged.WriteString("\n\n")
 		}
-		merged.WriteString(document.text)
-		sources = append(sources, document.source)
+		merged.WriteString(text)
+		sources = append(sources, documents[i].source)
 	}
 	return merged.String(), sources
 }
@@ -423,6 +642,8 @@ type instructionIncludePolicy struct {
 	// separate capabilities. Cross-root imports belong in user/global sources.
 	containmentRoot string
 	watchPaths      map[string]struct{}
+	excluded        func(string) bool
+	loadedAgents    map[string]bool
 }
 
 type instructionIncludeExpander struct {
@@ -442,6 +663,16 @@ func newInstructionIncludeExpander(policy instructionIncludePolicy) *instruction
 
 func (e *instructionIncludeExpander) String() string { return e.result.String() }
 
+func expandInstructionDocument(policy instructionIncludePolicy, resolvedPath, text string) string {
+	if !claimAgentsInstruction(policy.loadedAgents, resolvedPath) {
+		return ""
+	}
+	expander := newInstructionIncludeExpander(policy)
+	expander.stack[resolvedPath] = struct{}{}
+	expander.render(text, filepath.Dir(resolvedPath), 0)
+	return strings.TrimSpace(expander.String())
+}
+
 func (e *instructionIncludeExpander) render(content, baseDir string, depth int) {
 	for _, line := range strings.Split(content, "\n") {
 		if e.truncated {
@@ -457,6 +688,9 @@ func (e *instructionIncludeExpander) render(content, baseDir string, depth int) 
 		candidate, relative, ok := resolveInstructionIncludeCandidate(include, baseDir)
 		if !ok {
 			e.writeBounded(line + "\n")
+			continue
+		}
+		if e.policy.excluded != nil && e.policy.excluded(candidate) {
 			continue
 		}
 
@@ -483,6 +717,9 @@ func (e *instructionIncludeExpander) render(content, baseDir string, depth int) 
 		addInstructionWatchPath(e.policy.watchPaths, resolvedPath)
 		if _, cyclic := e.stack[resolvedPath]; cyclic {
 			e.writeBounded(line + "\n")
+			continue
+		}
+		if !claimAgentsInstruction(e.policy.loadedAgents, resolvedPath) {
 			continue
 		}
 
@@ -945,6 +1182,9 @@ func (m *ProjectMemory) reconcileInstructionWatchersLocked() {
 func (m *ProjectMemory) resolveInstructionWatchPath() (string, bool) {
 	root, rootErr := canonicalInstructionRoot(m.workDir)
 	for _, filename := range instructionFiles {
+		if !m.claudeSources.Includes(claudesources.Project) && strings.EqualFold(filename, "CLAUDE.md") {
+			continue
+		}
 		path := filepath.Join(m.workDir, filename)
 		if rootErr == nil && safeProjectInstructionPath(path, root) {
 			return path, false

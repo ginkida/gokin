@@ -367,7 +367,7 @@ func (m *Manager) launchAsyncHook(ctx context.Context, hook *Hook, hctx *Context
 		}
 		job.finish(result)
 		text := parseAsyncOutput(job.stdout, hook.Claude.Event)
-		if hook.Type == FileChanged || hook.Type == CwdChanged || hook.Type == DirectoryAdded {
+		if hook.Type == FileChanged || hook.Type == CwdChanged || hook.Type == DirectoryAdded || hook.Type == PreCompact || hook.Type == PostCompact {
 			text = ""
 		}
 		if receive, _ := ctx.Value(deferredHookResultKey{}).(func(Result)); receive != nil && valid() == nil {

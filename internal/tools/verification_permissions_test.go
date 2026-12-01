@@ -16,6 +16,7 @@ func TestHeadlessToolPolicyRetainsPotentialTrustedSkillGrants(t *testing.T) {
 	for _, test := range []struct {
 		name, source, grant string
 		trusted, hardDeny   bool
+		sdkDeny             bool
 		advertise           bool
 	}{
 		{name: "personal", source: "claude-global", grant: "Bash", advertise: true},
@@ -24,6 +25,7 @@ func TestHeadlessToolPolicyRetainsPotentialTrustedSkillGrants(t *testing.T) {
 		{name: "scoped grant", source: "claude-global", grant: "Bash(go test:*)", advertise: true},
 		{name: "unrelated grant", source: "claude-global", grant: "Read"},
 		{name: "advertisement cannot override deny", source: "claude-global", grant: "Bash", hardDeny: true, advertise: true},
+		{name: "live deny hides tool despite potential grant", source: "claude-global", grant: "Bash", sdkDeny: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -38,7 +40,11 @@ func TestHeadlessToolPolicyRetainsPotentialTrustedSkillGrants(t *testing.T) {
 				rules.SetPolicy("bash", permission.LevelDeny)
 			}
 			executor := NewExecutor(registry, nil, time.Second)
-			executor.SetPermissions(permission.NewManager(rules, true))
+			manager := permission.NewManager(rules, true)
+			if test.sdkDeny {
+				manager.SetSDKToolRules(permission.RunToolRules{Deny: []string{"bash"}})
+			}
+			executor.SetPermissions(manager)
 			ctx, state := ContextWithHeadlessPermissions(t.Context(), false, "acceptEdits")
 			ctx = executor.ContextWithHeadlessToolPolicy(ctx)
 			if advertised := slices.Contains(toolDeclarationNames(FilterHeadlessTools(ctx, registry.GeminiTools())), "bash"); advertised != test.advertise {

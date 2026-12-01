@@ -42,9 +42,11 @@ func TestRunPolicyCLIResumeContinueForkAndReset(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var advertised []string
+	var lastMessages json.RawMessage
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
-			Tools []struct {
+			Messages json.RawMessage `json:"messages"`
+			Tools    []struct {
 				Name string `json:"name"`
 			} `json:"tools"`
 		}
@@ -54,6 +56,7 @@ func TestRunPolicyCLIResumeContinueForkAndReset(t *testing.T) {
 			return
 		}
 		mu.Lock()
+		lastMessages = request.Messages
 		advertised = nil
 		for _, tool := range request.Tools {
 			advertised = append(advertised, tool.Name)
@@ -142,6 +145,41 @@ func TestRunPolicyCLIResumeContinueForkAndReset(t *testing.T) {
 	saved, names, stderr = run("--resume", legacy.GetID())
 	if saved.RunPolicy != nil || !slices.Contains(names, "write") || strings.Contains(stderr, "restrictions kept") {
 		t.Fatalf("legacy changed: %+v %s", saved.RunPolicy, stderr)
+	}
+	// A fork made offline must be usable through the normal provider path.
+	forkSource := chat.NewSession()
+	forkSource.SetWorkDir(work)
+	forkSource.SetProvider("glm")
+	forkSource.AddUserMessage("OFFLINE_PREFIX_MARKER")
+	forkSource.AddUserMessage("OFFLINE_EXCLUDED_MARKER")
+	forkSource.SetRunPolicy(&chat.SessionRunPolicy{PermissionMode: "default", ToolCeiling: []string{"read"}})
+	if err := history.SaveFull(forkSource); err != nil {
+		t.Fatal(err)
+	}
+	source := forkSource.GetState()
+	messageIDs, err := savedMessageUUIDs(source.ID, source.Transcript())
+	if err != nil {
+		t.Fatal(err)
+	}
+	forkCommand := exec.CommandContext(t.Context(), binary, "sessions", "fork", source.ID, "--up-to", messageIDs[0].String(), "--title", "Offline branch")
+	forkCommand.Dir, forkCommand.Env = work, replaceEnvironmentValue(os.Environ(), "GOKIN_TEST_AGENT_CALLER_CLI", "1")
+	forkOutput, err := forkCommand.CombinedOutput()
+	if err != nil {
+		t.Fatalf("offline fork: %v\n%s", err, forkOutput)
+	}
+	var fork struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(forkOutput, &fork); err != nil || fork.SessionID == "" {
+		t.Fatalf("offline fork receipt: %v\n%s", err, forkOutput)
+	}
+	saved, names, _ = run("--resume", fork.SessionID, "--tools", "read,write")
+	mu.Lock()
+	last := string(lastMessages)
+	mu.Unlock()
+	if saved.Title != "Offline branch" || !slices.Contains(names, "read") || slices.Contains(names, "write") ||
+		!strings.Contains(last, "OFFLINE_PREFIX_MARKER") || strings.Contains(last, "OFFLINE_EXCLUDED_MARKER") {
+		t.Fatalf("offline branch resume: title=%s tools=%v messages=%s", saved.Title, names, last)
 	}
 	// Presets are intentionally exclusive to --tools.
 	if _, err := resolveCLIDeniedToolRules([]string{"@read"}); err == nil {

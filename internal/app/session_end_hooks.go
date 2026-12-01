@@ -151,5 +151,8 @@ func (a *App) ClearConversationForSessionEnd(ctx context.Context, reason string)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := a.finishSDKBackgroundBeforeSessionReset(ctx); err != nil {
+		return err
+	}
 	return a.clearConversationChecked(func() (int, error) { return a.replaceConversationRootWithReason(nil, false, reason) })
 }

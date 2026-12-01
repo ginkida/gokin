@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gokin/internal/gitexec"
 )
 
 // SandboxStatus describes effective OS enforcement, independently of permission
@@ -460,47 +462,11 @@ func (s *sandboxPolicyState) wrap(cmd *exec.Cmd, scope CommandScope, seed bool) 
 }
 
 func worktreeMetadata(root string) []string {
-	file, err := os.Open(filepath.Join(root, ".git"))
+	admin, common, err := gitexec.LinkedWorktreeDirectories(root)
 	if err != nil {
 		return nil
 	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, 4097))
-	if err != nil || len(data) > 4096 || !strings.HasPrefix(string(data), "gitdir: ") {
-		return nil
-	}
-	dir := strings.TrimSpace(strings.TrimPrefix(string(data), "gitdir: "))
-	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(root, dir)
-	}
-	paths := []string{dir}
-	// A repository-controlled gitfile is not an arbitrary directory grant.
-	// Accept only a registered linked worktree with a matching backlink and
-	// the standard common/.git/worktrees/<name> relationship.
-	dir, err = canonicalSandboxPath(dir)
-	if err != nil {
-		return nil
-	}
-	common, err := readSandboxMetadata(filepath.Join(dir, "commondir"))
-	if err != nil {
-		return nil
-	}
-	if !filepath.IsAbs(common) {
-		common = filepath.Join(dir, common)
-	}
-	common, err = canonicalSandboxPath(common)
-	if err != nil || filepath.Base(common) != ".git" || filepath.Dir(filepath.Dir(dir)) != common || filepath.Base(filepath.Dir(dir)) != "worktrees" {
-		return nil
-	}
-	backlink, err := readSandboxMetadata(filepath.Join(dir, "gitdir"))
-	if err != nil {
-		return nil
-	}
-	backlink, err = canonicalSandboxPath(backlink)
-	if err != nil || backlink != filepath.Join(root, ".git") {
-		return nil
-	}
-	paths = []string{dir}
+	paths := []string{admin}
 	for _, name := range []string{"HEAD", "config", "objects", "refs", "logs", "packed-refs", "shallow", "info"} {
 		path := filepath.Join(common, name)
 		if resolved, err := canonicalSandboxPath(path); err == nil && pathWithin(resolved, common) {
@@ -508,22 +474,6 @@ func worktreeMetadata(root string) []string {
 		}
 	}
 	return paths
-}
-
-func readSandboxMetadata(path string) (string, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, 4097))
-	if err != nil {
-		return "", err
-	}
-	if len(data) > 4096 {
-		return "", fmt.Errorf("git metadata exceeds size limit")
-	}
-	return strings.TrimSpace(string(data)), nil
 }
 
 // Host caches are only mounted read-only. Bounded leaf symlinks seed a writable

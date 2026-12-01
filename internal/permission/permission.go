@@ -1,6 +1,7 @@
 package permission
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -45,10 +46,18 @@ func (r RiskLevel) String() string {
 
 // Request represents a permission request for a tool execution.
 type Request struct {
-	ToolName  string         // Name of the tool
-	Args      map[string]any // Arguments passed to the tool
-	RiskLevel RiskLevel      // Risk level of the operation
-	Reason    string         // Human-readable reason for the request
+	PlanFileReview                  bool
+	WorktreeDiscard                 bool
+	DirectoryApproval               string
+	DirectoryApproved               bool
+	PermissionUpdate                func(context.Context, string, func() bool) error
+	PermissionUpdateBeforeExecution bool
+	RestrictPermissions             func(context.Context, func() bool) error
+	UpdatedInput                    map[string]any
+	ToolName                        string         // Name of the tool
+	Args                            map[string]any // Arguments passed to the tool
+	RiskLevel                       RiskLevel      // Risk level of the operation
+	Reason                          string         // Human-readable reason for the request
 }
 
 // NewRequest creates a new permission request.
@@ -79,9 +88,47 @@ const (
 
 // Response represents the result of a permission check.
 type Response struct {
-	Allowed  bool
-	Decision Decision
-	Reason   string
+	UpdatedInput                    map[string]any
+	approvalCurrent                 func(context.Context) bool
+	bashCurrent                     func(context.Context) bool
+	permissionUpdate                func(context.Context, string, func() bool) error
+	PermissionUpdateBeforeExecution bool
+	Allowed                         bool
+	Decision                        Decision
+	Reason                          string
+}
+
+type scopedBashApprovalKey struct{}
+
+func (r *Response) WithScopedBashApproval(ctx context.Context) context.Context {
+	return context.WithValue(ctx, scopedBashApprovalKey{}, r.bashCurrent)
+}
+
+func ScopedBashApprovalCurrent(ctx context.Context) bool {
+	current, _ := ctx.Value(scopedBashApprovalKey{}).(func(context.Context) bool)
+	return current == nil || current(ctx)
+}
+
+func HasScopedBashApproval(ctx context.Context) bool {
+	current, _ := ctx.Value(scopedBashApprovalKey{}).(func(context.Context) bool)
+	return current != nil
+}
+
+func (r *Response) HasPermissionUpdate() bool {
+	return r.permissionUpdate != nil
+}
+
+func (r *Response) CommitPermissionUpdate(ctx context.Context, executedPath string) error {
+	if r.permissionUpdate == nil {
+		return nil
+	}
+	current := func() bool { return r.ApprovalCurrent(ctx) }
+	if !current() {
+		return fmt.Errorf("permission approval changed before the update")
+	}
+	update := r.permissionUpdate
+	r.permissionUpdate = nil
+	return update(ctx, executedPath, current)
 }
 
 // Per-tool risk level overrides — used by MCP servers to signal that their
@@ -172,7 +219,7 @@ func GetToolRiskLevel(toolName string) RiskLevel {
 		// will pay one prompt the first time per session in caution mode;
 		// in safe mode they go through silently.
 		return RiskMedium
-	case "write", "edit", "git_add", "copy", "move", "mkdir",
+	case "write", "edit", "notebook_edit", "git_add", "copy", "move", "mkdir",
 		"task", "batch":
 		return RiskMedium
 	case "bash", "delete", "git_commit", "ssh":
@@ -196,6 +243,9 @@ func buildReason(toolName string, args map[string]any) string {
 			return fmt.Sprintf("Edit file: %s", path)
 		}
 		return "Edit file"
+
+	case "notebook_edit":
+		return fmt.Sprintf("Edit notebook: %s", args["notebook_path"])
 
 	case "bash":
 		if cmd, ok := args["command"].(string); ok {
@@ -269,4 +319,10 @@ func buildMCPAdminReason(args map[string]any) string {
 	default:
 		return fmt.Sprintf("MCP admin: %s", action)
 	}
+}
+
+// ApprovalCurrent fences a rewritten invocation to the exact policy revision
+// under which its one-shot approval was issued.
+func (r *Response) ApprovalCurrent(ctx context.Context) bool {
+	return r != nil && r.approvalCurrent != nil && r.approvalCurrent(ctx)
 }

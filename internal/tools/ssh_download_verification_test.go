@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"net"
@@ -92,6 +93,11 @@ func TestSSHDownloadInvalidatesVerificationAndDeclaresWrites(t *testing.T) {
 	}
 	RecordHeadlessVerification(ctx, "earlier tests", "passed")
 	args := map[string]any{"action": "download", "host": "127.0.0.1", "port": port, "user": "fixture", "remote_path": "/remote.go", "local_path": target}
+	// This test covers download write evidence with the already authenticated
+	// in-process Go transport. Native OpenSSH has separate integration coverage.
+	tool.configForCall = func(context.Context, map[string]any) (*gokinssh.SSHConfig, error) {
+		return &gokinssh.SSHConfig{Host: "127.0.0.1", Port: port, User: "fixture", Password: "fixture", KnownHostsPath: hosts, Timeout: 5 * time.Second}, nil
+	}
 	result, err := tool.downloadFile(ctx, args)
 	ObserveHeadlessToolResult(ctx, &genai.FunctionCall{Name: "ssh", Args: args}, result)
 	data, readErr := os.ReadFile(target)

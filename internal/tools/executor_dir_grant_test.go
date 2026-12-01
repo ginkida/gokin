@@ -115,11 +115,12 @@ func TestDirGate_RelativePathSkipsGate(t *testing.T) {
 		return false, nil
 	})
 
-	// A relative path is always workspace-relative — the gate must skip it (it
-	// only guards absolute paths). We assert the GATE skipped (no prompt); the
-	// read tool's own relative-path resolution is a separate concern and depends
-	// on process cwd vs workDir, which differ under t.TempDir().
-	_ = exec.doExecuteTool(context.Background(), testFunctionCall("r4", "read", map[string]any{"file_path": "rel.txt"}))
+	// A relative path stays anchored to the workspace and bypasses the separate
+	// gate for requests to grant additional absolute paths.
+	result := exec.doExecuteTool(context.Background(), testFunctionCall("r4", "read", map[string]any{"file_path": "rel.txt"}))
+	if !result.Success {
+		t.Fatalf("relative read failed: %s", result.Error)
+	}
 	if prompted {
 		t.Error("a relative path must skip the gate (no prompt)")
 	}

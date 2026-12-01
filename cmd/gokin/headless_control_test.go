@@ -12,11 +12,167 @@ import (
 	"time"
 
 	"gokin/internal/app"
+	"gokin/internal/hooks"
+	"gokin/internal/mcp"
 )
 
 type sdkStreamTestRunner struct {
 	run     func(context.Context, string, app.HeadlessOptions) (app.HeadlessResult, error)
 	control func(context.Context, json.RawMessage) (map[string]any, error)
+}
+
+func TestSDKMCPLaunchRequiresInitializeFirst(t *testing.T) {
+	for _, input := range []string{
+		`{"type":"user","message":{"role":"user","content":"must not execute"}}`,
+		`{"type":"control_request","request_id":"early","request":{"subtype":"mcp_status"}}`,
+	} {
+		runner := &sdkStreamTestRunner{
+			run: func(context.Context, string, app.HeadlessOptions) (app.HeadlessResult, error) {
+				t.Error("startup admitted a model turn")
+				return app.HeadlessResult{}, nil
+			},
+			control: func(context.Context, json.RawMessage) (map[string]any, error) {
+				t.Error("startup admitted a non-initialize control")
+				return nil, nil
+			},
+		}
+		err := runHeadlessInputStream(t.Context(), runner, strings.NewReader(input),
+			app.HeadlessOptions{Stdout: io.Discard, SDKProtocol: true}, "fixture", &sdkMCPLaunchOptions{awaitInitialize: true})
+		if err == nil || !strings.Contains(err.Error(), "must be initialize") {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSDKMCPReverseMessageBypassesBlockedInitialization(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	input, host := io.Pipe()
+	defer input.Close()
+	defer host.Close()
+	output := make(sdkFrameWriter, 16)
+	notified := make(chan struct{}, 1)
+	runner := &sdkStreamTestRunner{control: func(ctx context.Context, data json.RawMessage) (map[string]any, error) {
+		cfg, err := mcp.NewSDKServerConfig(ctx, "host", 2*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		client, err := mcp.NewClient(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		defer client.Close()
+		client.SetNotificationHandler(func(method string, _ any) {
+			if method == "notifications/message" {
+				notified <- struct{}{}
+			}
+		})
+		return map[string]any{}, client.Initialize(ctx)
+	}, run: func(context.Context, string, app.HeadlessOptions) (app.HeadlessResult, error) {
+		t.Error("control became a model prompt")
+		return app.HeadlessResult{}, nil
+	}}
+	done := make(chan error, 1)
+	go func() {
+		done <- runHeadlessInputStream(ctx, runner, input, app.HeadlessOptions{Stdout: output, SDKProtocol: true}, "fixture")
+	}()
+	send := func(value any) {
+		t.Helper()
+		if err := json.NewEncoder(host).Encode(value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := func() map[string]any {
+		t.Helper()
+		select {
+		case data := <-output:
+			var frame map[string]any
+			if err := json.Unmarshal(data, &frame); err != nil {
+				t.Fatal(err)
+			}
+			return frame
+		case <-time.After(3 * time.Second):
+			t.Fatal("SDK initialization deadlocked")
+			return nil
+		}
+	}
+	send(map[string]any{"type": "control_request", "request_id": "boot", "request": map[string]any{"subtype": "initialize"}})
+	frame := next()
+	request := frame["request"].(map[string]any)
+	message := request["message"].(map[string]any)
+	if message["method"] != "initialize" {
+		t.Fatal(frame)
+	}
+	send(map[string]any{"type": "control_request", "request_id": "notification", "request": map[string]any{"subtype": "mcp_message", "server_name": "host", "message": map[string]any{"jsonrpc": "2.0", "method": "notifications/message", "params": map[string]any{}}}})
+	ack := next()
+	if ack["type"] != "control_response" || ack["response"].(map[string]any)["request_id"] != "notification" {
+		t.Fatal(ack)
+	}
+	select {
+	case <-notified:
+	case <-time.After(3 * time.Second):
+		t.Fatal("native MCP loop did not handle notification during initialize")
+	}
+	send(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": frame["request_id"], "response": map[string]any{"mcp_response": map[string]any{"jsonrpc": "2.0", "id": message["id"], "result": map[string]any{"protocolVersion": mcp.ProtocolVersion, "serverInfo": map[string]any{"name": "fixture", "version": "1"}}}}}})
+	initialized := next()
+	if initialized["request"].(map[string]any)["message"].(map[string]any)["method"] != "notifications/initialized" {
+		t.Fatal(initialized)
+	}
+	send(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": initialized["request_id"], "response": map[string]any{"mcp_response": map[string]any{"jsonrpc": "2.0", "id": 0, "result": map[string]any{}}}}})
+	complete := next()
+	if complete["response"].(map[string]any)["subtype"] != "success" {
+		t.Fatal(complete)
+	}
+	_ = host.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("connection did not drain")
+	}
+}
+
+func TestSDKMCPFailedStartupCannotRunQueuedPrompt(t *testing.T) {
+	input, host := io.Pipe()
+	defer input.Close()
+	defer host.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, release := make(chan struct{}), make(chan struct{})
+	called := false
+	runner := &sdkStreamTestRunner{control: func(ctx context.Context, _ json.RawMessage) (map[string]any, error) {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, fmt.Errorf("fixture setup rejected")
+	}, run: func(context.Context, string, app.HeadlessOptions) (app.HeadlessResult, error) {
+		called = true
+		return app.HeadlessResult{}, nil
+	}}
+	done := make(chan error, 1)
+	go func() {
+		done <- runHeadlessInputStream(ctx, runner, input, app.HeadlessOptions{Stdout: io.Discard, SDKProtocol: true}, "fixture")
+	}()
+	if _, err := io.WriteString(host, "{\"type\":\"control_request\",\"request_id\":\"boot\",\"request\":{\"subtype\":\"initialize\"}}\n"); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if _, err := io.WriteString(host, "{\"type\":\"user\",\"prompt\":\"must not run\"}\n"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err == nil || called {
+			t.Fatal("failed setup admitted model turn", err, called)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("failed startup hung")
+	}
 }
 
 func (r *sdkStreamTestRunner) RunHeadlessWithOptions(ctx context.Context, prompt string, opts app.HeadlessOptions) (app.HeadlessResult, error) {
@@ -75,7 +231,7 @@ func TestSDKControlsInterruptLiveTurnAndKeepSingleWriter(t *testing.T) {
 	}()
 	done := make(chan error, 1)
 	go func() {
-		done <- runHeadlessInputStream(t.Context(), runner, input, app.HeadlessOptions{Stdout: sink}, "session")
+		done <- runHeadlessInputStream(t.Context(), runner, input, app.HeadlessOptions{Stdout: sink, SDKProtocol: true}, "session")
 		_ = sink.Close()
 	}()
 	send := func(text string) {
@@ -105,21 +261,26 @@ func TestSDKControlsInterruptLiveTurnAndKeepSingleWriter(t *testing.T) {
 	if frame["type"] != "control_response" || frame["response"].(map[string]any)["request_id"] != "version-1" {
 		t.Fatal("control blocked behind active model", frame)
 	}
-	send(`{"type":"user","prompt":"second"}`)
+	send(`{"type":"user","prompt":"second","uuid":"4d465b70-e31c-4d2a-bb26-8afda6e6bf54"}`)
 	send(`{"type":"control_request","request_id":"interrupt-1","request":{"subtype":"interrupt"}}`)
 	_ = host.Close()
 	var turns []string
-	acknowledged := false
-	for range 3 {
+	ack := next()
+	response, _ := ack["response"].(map[string]any)
+	receipt, _ := response["response"].(map[string]any)
+	queued, _ := receipt["still_queued"].([]any)
+	if ack["type"] != "control_response" || response["request_id"] != "interrupt-1" ||
+		response["subtype"] != "success" || len(queued) != 1 || queued[0] != "4d465b70-e31c-4d2a-bb26-8afda6e6bf54" {
+		t.Fatalf("interrupt receipt must precede the cancelled result: %v", ack)
+	}
+	for range 2 {
 		frame := next()
 		if frame["type"] == "result" {
 			turns = append(turns, frame["result"].(string))
-		} else {
-			acknowledged = frame["response"].(map[string]any)["request_id"] == "interrupt-1"
 		}
 	}
-	if !acknowledged || strings.Join(turns, "|") != "first|second" {
-		t.Fatal("lost interrupt or FIFO turn", acknowledged, turns)
+	if strings.Join(turns, "|") != "first|second" {
+		t.Fatal("lost interrupt or FIFO turn", turns)
 	}
 	select {
 	case err := <-done:
@@ -128,6 +289,63 @@ func TestSDKControlsInterruptLiveTurnAndKeepSingleWriter(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("EOF did not drain the connection")
+	}
+}
+
+func TestSDKHooksMalformedInputClosesWaitingCallback(t *testing.T) {
+	for name, record := range map[string]string{
+		"duplicate JSON":     `{"type":"user","prompt":"one","prompt":"two"}`,
+		"unknown type":       `{"type":"unknown"}`,
+		"invalid user":       `{"type":"user","prompt":42}`,
+		"invalid control ID": `{"type":"control_request","request":{"subtype":"get_binary_version"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			input, host := io.Pipe()
+			defer input.Close()
+			defer host.Close()
+			output := make(sdkFrameWriter, 16)
+			observed := make(chan []hooks.Result, 1)
+			manager := hooks.NewManager(true, t.TempDir())
+			runner := &sdkStreamTestRunner{run: func(ctx context.Context, prompt string, opts app.HeadlessOptions) (app.HeadlessResult, error) {
+				if err := hooks.RegisterSDKHooks(ctx, manager, json.RawMessage(`{"PreToolUse":[{"onFailure":"block","hookCallbackIds":["waiting"]}]}`)); err != nil {
+					return app.HeadlessResult{}, err
+				}
+				observed <- manager.RunPreTool(ctx, "bash", nil)
+				return sdkTestReply(opts, prompt, nil)
+			}}
+			done := make(chan error, 1)
+			go func() {
+				done <- runHeadlessInputStream(ctx, runner, input, app.HeadlessOptions{Stdout: output, SDKProtocol: true}, "fixture")
+			}()
+			if _, err := io.WriteString(host, "{\"type\":\"user\",\"prompt\":\"first\"}\n"); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case frame := <-output:
+				if !bytes.Contains(frame, []byte(`"subtype":"hook_callback"`)) {
+					t.Fatalf("callback not pending: %s", frame)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("hook did not reach host")
+			}
+			if _, err := io.WriteString(host, record+"\n"); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("malformed input succeeded")
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("malformed input left callback waiting")
+			}
+			results := <-observed
+			if len(results) != 1 || results[0].Error == nil || results[0].BlockReason == "" {
+				t.Fatal("unreachable host did not fail closed", results)
+			}
+		})
 	}
 }
 

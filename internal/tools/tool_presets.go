@@ -24,6 +24,14 @@ func ExpandToolPresets(names []string) ([]string, error) {
 	var expand func(string) error
 	expand = func(name string) error {
 		name = strings.TrimSpace(name)
+		switch name {
+		case "NotebookEdit":
+			name = "notebook_edit"
+		case "EnterWorktree":
+			name = EnterWorktreeName
+		case "ExitWorktree":
+			name = ExitWorktreeName
+		}
 		if strings.HasPrefix(name, "@") {
 			members, ok := toolPresets[name]
 			if !ok {
