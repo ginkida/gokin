@@ -113,8 +113,10 @@ func (t *GitCommitTool) Execute(ctx context.Context, args map[string]any) (ToolR
 		return NewErrorResult(fmt.Sprintf("prepare trusted commit hooks: %v", err)), nil
 	}
 	defer cleanup()
-	cmd := newProcessGroupCommand(hookCtx, "git", cmdArgs...)
-	cmd.Dir = t.workDir
+	cmd, err := approvedGitCommand(hookCtx, t.workDir, cmdArgs...)
+	if err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {

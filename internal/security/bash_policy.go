@@ -407,11 +407,7 @@ func (s *sandboxPolicyState) wrap(cmd *exec.Cmd, scope CommandScope, seed bool) 
 	}
 	mounts = append(mounts, cacheMounts...)
 	mounts = append(mounts, sandboxMount{runtimeDir, true})
-	releaseConfig, removeRuntime := holdConfigDirectories(grants), cleanup
-	cleanup = func() {
-		removeRuntime()
-		releaseConfig()
-	}
+	createConfigDirectories(grants)
 	configMounts, err := sandboxConfigMounts(grants)
 	if err != nil {
 		cleanup()

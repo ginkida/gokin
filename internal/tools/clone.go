@@ -230,7 +230,7 @@ func cloneToolForWorkDir(tool Tool, workDir string) Tool {
 	case *GitBranchTool:
 		return NewGitBranchTool(pickWorkDir(workDir, t.workDir))
 	case *GitPRTool:
-		return NewGitPRTool(pickWorkDir(workDir, t.workDir))
+		return &GitPRTool{workDir: pickWorkDir(workDir, t.workDir), hooks: t.hooks}
 	case *RunTestsTool:
 		cloned := NewRunTestsTool(pickWorkDir(workDir, t.workDir))
 		cloned.SetSandboxPolicy(t.sandboxPolicy)

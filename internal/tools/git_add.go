@@ -113,8 +113,10 @@ func (t *GitAddTool) Execute(ctx context.Context, args map[string]any) (ToolResu
 		cmdArgs = append(cmdArgs, paths...)
 	}
 
-	cmd := newProcessGroupCommand(ctx, "git", cmdArgs...)
-	cmd.Dir = t.workDir
+	cmd, err := approvedGitCommand(ctx, t.workDir, cmdArgs...)
+	if err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -122,9 +124,10 @@ func (t *GitAddTool) Execute(ctx context.Context, args map[string]any) (ToolResu
 	}
 
 	// Get status after add to show what was staged
-	statusCmd := newProcessGroupCommand(ctx, "git", "status", "--short")
-	statusCmd.Dir = t.workDir
-	statusOutput, _ := statusCmd.Output()
+	var statusOutput []byte
+	if statusCmd, err := approvedGitCommand(ctx, t.workDir, "status", "--short"); err == nil {
+		statusOutput, _ = statusCmd.Output()
+	}
 
 	result := "Files staged for commit."
 	if len(statusOutput) > 0 {

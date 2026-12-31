@@ -644,6 +644,7 @@ func (m *Manager) askUser(
 	handler := m.promptHandler
 	currentRevision := m.revision
 	review := m.sdkMode == "plan" && IsSDKPlanFileTool(toolName)
+	runAllow := m.runRules.Allow
 	m.mu.RUnlock()
 	if review {
 		handler = PromptHandlerFromContext(ctx)
@@ -653,7 +654,7 @@ func (m *Manager) askUser(
 	}
 
 	canonical := canonicalInvocationTool(ctx, toolName)
-	hint := sensitiveReadHint(canonical, sensitiveInvocationPaths(canonical, args, workDir, nil), workDir)
+	hint := sensitiveReadHint(canonical, sensitiveInvocationPaths(canonical, args, workDir, runAllow), workDir)
 	if hint == "" && m.acceptsEdits() {
 		hint = protectedEditHint(protectedEditTarget(toolName, args, workDir), workDir)
 	}

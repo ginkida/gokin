@@ -102,7 +102,8 @@ func (t *GitBranchTool) Execute(ctx context.Context, args map[string]any) (ToolR
 }
 
 func (t *GitBranchTool) listBranches(ctx context.Context, args map[string]any) (ToolResult, error) {
-	cmdArgs := []string{"branch", "--format=%(refname)%00%(HEAD)%00%(refname:short) %(objectname:short) %(subject)"}
+	// An explicit order: branch.sort=signature would run the repository's gpg.program.
+	cmdArgs := []string{"branch", "--sort=refname", "--format=%(refname)%00%(HEAD)%00%(refname:short) %(objectname:short) %(subject)"}
 	if GetBoolDefault(args, "all", false) {
 		cmdArgs = append(cmdArgs, "-a")
 	}
@@ -153,8 +154,10 @@ func (t *GitBranchTool) createBranch(ctx context.Context, args map[string]any) (
 		cmdArgs = append(cmdArgs, from)
 	}
 
-	cmd := newProcessGroupCommand(ctx, "git", cmdArgs...)
-	cmd.Dir = t.workDir
+	cmd, err := approvedGitCommand(ctx, t.workDir, cmdArgs...)
+	if err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return NewErrorResult(fmt.Sprintf("failed to create branch: %s\n%s", err, string(output))), nil
@@ -176,8 +179,10 @@ func (t *GitBranchTool) deleteBranch(ctx context.Context, args map[string]any) (
 		flag = "-D"
 	}
 
-	cmd := newProcessGroupCommand(ctx, "git", "branch", flag, name)
-	cmd.Dir = t.workDir
+	cmd, err := approvedGitCommand(ctx, t.workDir, "branch", flag, name)
+	if err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		outStr := string(output)
@@ -205,8 +210,10 @@ func (t *GitBranchTool) switchBranch(ctx context.Context, args map[string]any) (
 	// Keep a missing ref from being interpreted as a path to restore.
 	cmdArgs = append(cmdArgs, name, "--")
 
-	cmd := newProcessGroupCommand(ctx, "git", cmdArgs...)
-	cmd.Dir = t.workDir
+	cmd, err := approvedGitCommand(ctx, t.workDir, cmdArgs...)
+	if err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		outStr := string(output)
@@ -233,8 +240,10 @@ func (t *GitBranchTool) mergeBranch(ctx context.Context, args map[string]any) (T
 		return NewErrorResult("invalid branch name: must not start with '-'"), nil
 	}
 
-	cmd := newProcessGroupCommand(ctx, "git", "merge", name)
-	cmd.Dir = t.workDir
+	cmd, err := approvedGitCommand(ctx, t.workDir, "merge", name)
+	if err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
 	output, err := cmd.CombinedOutput()
 	outStr := strings.TrimSpace(string(output))
 

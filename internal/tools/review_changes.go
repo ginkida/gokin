@@ -167,8 +167,8 @@ func (t *ReviewChangesTool) Execute(ctx context.Context, args map[string]any) (T
 	}
 
 	submodules := ""
-	if !staged && relFile == "" {
-		submodules = gitexec.SubmoduleNote(ctx, t.workDir, "")
+	if !staged {
+		submodules = gitexec.SubmoduleNote(ctx, t.workDir, relFile)
 	}
 	if len(tracked) == 0 && len(untracked) == 0 && submodules != "" {
 		return NewSuccessResult("No uncommitted changes in this repository itself. " + submodules), nil

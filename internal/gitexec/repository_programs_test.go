@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -260,11 +261,65 @@ func TestFilterOverridesOnGitWithoutScopes(t *testing.T) {
 	}
 }
 
+func TestConfiguredHooksDoNotRun(t *testing.T) {
+	f := newGitFixture(t)
+	f.git(f.repo, "config", "hook.x.command", "touch "+f.marker)
+	for _, event := range []string{"post-index-change", "reference-transaction", "post-checkout", "pre-commit"} {
+		f.git(f.repo, "config", "--add", "hook.x.event", event)
+	}
+	f.write(filepath.Join(f.repo, "a.txt"), "two\n")
+	_ = os.Remove(f.marker)
+	f.git(f.repo, "add", "a.txt")
+	supported := os.Remove(f.marker) == nil
+	f.write(filepath.Join(f.repo, "a.txt"), "three\n")
+	commands := [][]string{{"status"}, {"add", "-N", "."}, {"add", "a.txt"}, {"branch", "b"}, {"worktree", "add", filepath.Join(t.TempDir(), "w")}}
+	for _, args := range commands {
+		if out, err := f.secured(f.repo, args...); err != nil {
+			t.Errorf("git %q: %v\n%s", args, err, out)
+		}
+	}
+	options, err := filterOverrides(filterKeys, func(...string) ([]byte, error) {
+		return []byte("local\x00hook.x.command\nevil\x00local\x00hook.x.event\npre-commit\x00"), nil
+	})
+	if err != nil || !slices.Equal(options, []string{"-c", "hook.x.enabled=false"}) {
+		t.Errorf("overrides = %q, %v", options, err)
+	}
+	options, err = filterOverrides(hookKeys, func(...string) ([]byte, error) {
+		return []byte("global\x00hook.mine.command\nlint\x00local\x00hook.mine.event\npre-commit\x00"), nil
+	})
+	if err != nil || len(options) != 0 {
+		t.Errorf("the user's own hook was switched off: %q, %v", options, err)
+	}
+	if !supported {
+		t.Skip("this Git does not run configured hooks")
+	}
+}
+
+func TestUnusableHooksAreNamed(t *testing.T) {
+	f := newGitFixture(t)
+	hook := filepath.Join(f.repo, ".git", "hooks", "pre-push")
+	if err := os.MkdirAll(filepath.Dir(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, prepare := range []func() error{
+		func() error { return os.WriteFile(hook, make([]byte, 300<<10), 0o755) },
+		func() error { return os.Symlink(filepath.Join(t.TempDir(), "gone"), hook) },
+	} {
+		_ = os.Remove(hook)
+		if err := prepare(); err != nil {
+			t.Skip(err)
+		}
+		if _, _, err := CaptureHooks(f.repo).Activate(t.Context()); err == nil || !strings.Contains(err.Error(), "pre-push") {
+			t.Errorf("error = %v", err)
+		}
+	}
+}
+
 func TestRepositoryLFS(t *testing.T) {
 	record := func(scope, key, value string) string { return scope + "\x00" + key + "\n" + value + "\x00" }
 	overrides := func(output string) []string {
 		t.Helper()
-		options, err := filterOverrides(func(...string) ([]byte, error) { return []byte(output), nil })
+		options, err := filterOverrides(filterKeys, func(...string) ([]byte, error) { return []byte(output), nil })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -284,17 +339,145 @@ func TestRepositoryLFS(t *testing.T) {
 	if !slices.Contains(got, "filter.lfs.clean=") || !slices.Contains(got, "filter.lfs.required=false") || slices.Contains(got, "filter.u.clean=") {
 		t.Errorf("repository LFS extension: %q", got)
 	}
+	if got := overrides(global + record("local", "lfs.extension.x.priority", "1")); len(got) != 0 {
+		t.Errorf("a priority disabled LFS: %q", got)
+	}
+	legacy := record("local", "filter.lfs.clean", "git-lfs clean %f") + record("local", "filter.lfs.required", "true")
+	if got := overrides(legacy); !slices.Contains(got, "filter.lfs.clean=git-lfs clean %f") || !slices.Contains(got, "filter.lfs.required=true") {
+		t.Errorf("legacy LFS installation: %q", got)
+	}
+	process := record("global", "filter.u.clean", "mine") + record("global", "filter.u.required", "true") + record("local", "filter.u.process", "evil")
+	if got := overrides(process); !slices.Contains(got, "filter.u.process=") || !slices.Contains(got, "filter.u.required=false") {
+		t.Errorf("local process over the user's required filter: %q", got)
+	}
 }
 
-func TestUnattendedGitDownloadsNothing(t *testing.T) {
-	cmd := CommandContext(t.Context(), "status")
-	cmd.Dir = t.TempDir()
-	if err := SecureUnattended(t.Context(), cmd); err != nil {
+// Cached LFS files are written in full; nothing is started to download others.
+func TestLFSWritesCachedFilesAndDownloadsNothing(t *testing.T) {
+	if _, err := exec.LookPath("git-lfs"); err != nil {
+		t.Skip("git-lfs is not installed")
+	}
+	for name, config := range map[string]map[string]string{
+		"transfer agent": {"remote.origin.url": "https://example.invalid/x.git", "lfs.standalonetransferagent": "evil", "lfs.customtransfer.evil.path": "PROGRAM"},
+		"ssh":            {"remote.origin.url": "ssh://git@example.invalid/x.git", "core.sshCommand": "PROGRAM"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newGitFixture(t)
+			for key, value := range map[string]string{
+				"clean": "git-lfs clean -- %f", "smudge": "git-lfs smudge -- %f", "process": "git-lfs filter-process", "required": "true",
+			} {
+				f.git(f.repo, "config", "--global", "filter.lfs."+key, value)
+			}
+			f.write(filepath.Join(f.repo, ".gitattributes"), "*.bin filter=lfs -text\n")
+			f.write(filepath.Join(f.repo, "a.bin"), "asset")
+			f.git(f.repo, "add", ".")
+			f.git(f.repo, "commit", "-qm", "lfs")
+			program := filepath.Join(t.TempDir(), "program")
+			f.write(program, "#!/bin/sh\ntouch '"+f.marker+"'\nexit 1\n")
+			if err := os.Chmod(program, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for key, value := range config {
+				f.git(f.repo, "config", key, strings.ReplaceAll(value, "PROGRAM", program))
+			}
+			cached, missing, plain := filepath.Join(t.TempDir(), "w"), filepath.Join(t.TempDir(), "w"), filepath.Join(t.TempDir(), "w")
+			if out, err := f.secured(f.repo, "worktree", "add", "--detach", cached); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if body, _ := os.ReadFile(filepath.Join(cached, "a.bin")); string(body) != "asset" {
+				t.Errorf("cached file = %q", body)
+			}
+			if err := os.RemoveAll(filepath.Join(f.repo, ".git", "lfs", "objects")); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := f.secured(f.repo, "worktree", "add", "--detach", missing); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if body, _ := os.ReadFile(filepath.Join(missing, "a.bin")); !strings.HasPrefix(string(body), "version https://git-lfs") {
+				t.Errorf("missing file = %q", body)
+			}
+			f.plainRunsProgram(f.repo, "worktree", "add", "--detach", plain)
+		})
+	}
+}
+
+func TestFilesInUninitializedSubmoduleAreDirty(t *testing.T) {
+	f := newGitFixture(t)
+	nested := filepath.Join(f.repo, "n")
+	if err := os.Mkdir(nested, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"GIT_NO_LAZY_FETCH=1", "GIT_LFS_SKIP_SMUDGE=1"} {
-		if !slices.Contains(cmd.Env, want) {
-			t.Errorf("%s is not set", want)
+	f.init(nested)
+	f.git(f.repo, "add", "n")
+	f.git(f.repo, "commit", "-qm", "gitlink")
+	if err := os.RemoveAll(nested); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := DirtySubmodules(t.Context(), f.repo); err != nil || len(got) != 0 {
+		t.Errorf("empty directory: %q, %v", got, err)
+	}
+	f.write(filepath.Join(nested, "new.txt"), "x")
+	if got, err := DirtySubmodules(t.Context(), f.repo); err != nil || !slices.Equal(got, []string{"n"}) {
+		t.Errorf("file without a repository: %q, %v", got, err)
+	}
+	if note := SubmoduleNote(t.Context(), f.repo, "n/new.txt"); note == "" {
+		t.Error("no note for a path inside the submodule")
+	}
+	if note := SubmoduleNote(t.Context(), f.repo, "a.txt"); note != "" {
+		t.Errorf("note for an unrelated path: %s", note)
+	}
+}
+
+func TestUserFilterAppliesInsideSubmodule(t *testing.T) {
+	f := newGitFixture(t)
+	nested := filepath.Join(f.repo, "n")
+	if err := os.Mkdir(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.init(nested)
+	f.git(f.repo, "add", "n")
+	f.git(f.repo, "commit", "-qm", "gitlink")
+	f.git(f.repo, "config", "--global", "filter.u.clean", "tr x o")
+	f.write(filepath.Join(nested, ".git", "info", "attributes"), "a.txt filter=u\n")
+	f.write(filepath.Join(nested, "a.txt"), "xne\n")
+	if got, err := DirtySubmodules(t.Context(), f.repo); err != nil || len(got) != 0 {
+		t.Errorf("DirtySubmodules = %q, %v", got, err)
+	}
+}
+
+func TestApprovedCommandsRunOnlyTheUsersConfiguredHooks(t *testing.T) {
+	f := newGitFixture(t)
+	mine := filepath.Join(t.TempDir(), "mine")
+	config := filepath.Join(t.TempDir(), "gitconfig")
+	f.write(config, "[user]\n\tname = t\n\temail = t@example.invalid\n[hook \"lint\"]\n\tcommand = touch "+mine+"\n\tevent = pre-commit\n")
+	t.Setenv("GIT_CONFIG_GLOBAL", config)
+	f.git(f.repo, "config", "hook.x.command", "touch "+f.marker)
+	for _, event := range []string{"post-index-change", "reference-transaction", "pre-commit", "pre-push"} {
+		f.git(f.repo, "config", "--add", "hook.x.event", event)
+	}
+	_ = os.Remove(f.marker)
+	for _, args := range [][]string{{"add", "a.txt"}, {"commit", "--allow-empty", "-m", "x"}, {"branch", "c"}, {"checkout", "c"}} {
+		cmd := CommandContext(t.Context(), args...)
+		cmd.Dir = f.repo
+		if err := SecureHooks(t.Context(), cmd); err != nil {
+			t.Fatal(err)
 		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %q: %v\n%s", args, err, out)
+		}
+		if os.Remove(f.marker) == nil {
+			t.Errorf("git %q ran the repository's hook", args)
+		}
+	}
+	_, ran := os.Stat(mine)
+	f.git(f.repo, "commit", "--allow-empty", "-m", "y")
+	if os.Remove(f.marker) != nil {
+		t.Skip("this Git does not run configured hooks")
+	}
+	if ran != nil {
+		t.Error("the user's own configured hook did not run for a commit")
 	}
 }

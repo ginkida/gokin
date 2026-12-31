@@ -8,16 +8,19 @@ import (
 	"strings"
 
 	"google.golang.org/genai"
+
+	"gokin/internal/gitexec"
 )
 
 // GitPRTool creates and manages pull requests via gh CLI.
 type GitPRTool struct {
 	workDir string
+	hooks   *gitexec.Hooks
 }
 
 // NewGitPRTool creates a new GitPRTool instance.
 func NewGitPRTool(workDir string) *GitPRTool {
-	return &GitPRTool{workDir: workDir}
+	return &GitPRTool{workDir: workDir, hooks: gitexec.CaptureHooks(workDir)}
 }
 
 func (t *GitPRTool) Name() string { return "git_pr" }
@@ -143,8 +146,16 @@ func (t *GitPRTool) createPR(ctx context.Context, args map[string]any) (ToolResu
 	}
 
 	// Ensure branch is pushed
-	pushCmd := newProcessGroupCommand(ctx, "git", "push", "-u", "origin", "HEAD")
-	pushCmd.Dir = t.workDir
+	// pre-push is a check of the user's, or how Git LFS uploads its files.
+	hookCtx, cleanup, err := t.hooks.Activate(ctx)
+	if err != nil {
+		return NewErrorResult(fmt.Sprintf("prepare trusted push hooks: %v", err)), nil
+	}
+	defer cleanup()
+	pushCmd, err := approvedGitCommand(hookCtx, t.workDir, "push", "-u", "origin", "HEAD")
+	if err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
 	pushOutput, err := pushCmd.CombinedOutput()
 	if err != nil {
 		if ctx.Err() != nil {

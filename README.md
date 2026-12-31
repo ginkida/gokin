@@ -2881,12 +2881,17 @@ Two related limits on what a repository can make gokin run:
 
 - Sandboxed commands cannot write `.claude`, `.gokin` or `.mcp.json`, except
   linked worktrees in `.claude/worktrees`. If such files are tracked, run a
-  `git checkout` or `git pull` that changes them outside the sandbox.
+  `git checkout` or `git pull` that changes them outside the sandbox. On Linux
+  gokin creates these directories, empty, where they are missing, also in
+  directories added with `/add-dir`, and leaves them there. While they are
+  empty, `git clean -fd` and `git stash -u` in the sandbox report that they
+  cannot remove them; run these outside it.
 - Status, diffs and blame do not start programs named in the repository's own
   Git configuration, such as git-crypt filters or a custom diff driver, so those
   files show as stored. Git LFS and everything in your global Git configuration
-  keep working. Objects missing from a partial clone or from the local LFS cache
-  are not downloaded.
+  keep working, except that hooks defined there as settings run only for
+  approved commands such as a commit or a push. Objects missing from a partial
+  clone or from the local LFS cache are not downloaded.
 
 ### Minimal
 

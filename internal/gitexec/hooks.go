@@ -30,8 +30,8 @@ func CaptureHooks(root string) *Hooks {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var dir string
-	for _, scope := range []string{"--local", "--global"} {
-		cmd := CommandContext(ctx, "-C", root, "config", scope, "--path", "--get", "core.hooksPath")
+	for _, scope := range []string{"--local", "--global", "--system"} {
+		cmd := CommandContext(ctx, "-C", root, "config", scope, "--includes", "--path", "--get", "core.hooksPath")
 		if output, err := cmd.Output(); err == nil {
 			dir = strings.TrimSpace(string(output))
 			break
@@ -68,14 +68,19 @@ func CaptureHooks(root string) *Hooks {
 		}
 		count++
 		if count > 1000 {
-			return fs.ErrInvalid
+			return fmt.Errorf("%s has more than 1000 entries", dir)
 		}
 		if entry.IsDir() {
 			return nil
 		}
 		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() > 256<<10 || info.Size() > int64(budget) {
-			return fs.ErrInvalid
+		switch {
+		case err != nil:
+			return fmt.Errorf("%s cannot be read: %v", path, err) // not IsNotExist: a broken link is no reason to skip hooks
+		case !info.Mode().IsRegular():
+			return fmt.Errorf("%s is not a regular file", path)
+		case info.Size() > 256<<10 || info.Size() > int64(budget):
+			return fmt.Errorf("%s is too large: hooks may have 256 KiB each and 4 MiB together", path)
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {

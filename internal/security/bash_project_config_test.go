@@ -51,33 +51,58 @@ func TestSandboxCannotWriteProjectConfig(t *testing.T) {
 	if runtime.GOOS == "darwin" {
 		run(empty, "echo x > .mcp.json", false)
 	}
-	for _, name := range []string{".claude", ".gokin"} {
+	for _, name := range []string{".claude/settings.json", ".gokin/hooks.yaml"} {
 		if _, err := os.Lstat(filepath.Join(empty, name)); !os.IsNotExist(err) {
-			t.Errorf("%s was left behind: %v", name, err)
+			t.Errorf("%s was written: %v", name, err)
 		}
 	}
 }
 
-func TestHeldConfigDirectories(t *testing.T) {
+// Another process may rely on the directories as mount points.
+func TestConfigDirectoriesStayAfterACommand(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("placeholders are needed on Linux only")
 	}
 	root := t.TempDir()
-	first := holdConfigDirectories([]string{root})
-	second := holdConfigDirectories([]string{root})
-	first()
-	first()
-	if _, err := os.Stat(filepath.Join(root, ".claude", "worktrees")); err != nil {
-		t.Fatalf("removed while another command relies on it: %v", err)
+	createConfigDirectories([]string{root})
+	createConfigDirectories([]string{root})
+	for _, name := range []string{".gokin", ".claude", ".claude/worktrees"} {
+		if info, err := os.Stat(filepath.Join(root, name)); err != nil || !info.IsDir() {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
-	if err := os.WriteFile(filepath.Join(root, ".gokin", "config.yaml"), nil, 0o600); err != nil {
+}
+
+// Later mounts win, so the last one that covers a path decides.
+func TestNestedGrantsKeepWorktreesWritable(t *testing.T) {
+	root, err := canonicalSandboxPath(t.TempDir())
+	if err != nil {
 		t.Fatal(err)
 	}
-	second()
-	if _, err := os.Stat(filepath.Join(root, ".claude")); !os.IsNotExist(err) {
-		t.Errorf("empty .claude left behind: %v", err)
+	inner := filepath.Join(root, ".claude", "worktrees", "one")
+	if err := os.MkdirAll(filepath.Join(inner, ".claude", "worktrees", "two"), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(root, ".gokin", "config.yaml")); err != nil {
-		t.Errorf("a file the user created was removed: %v", err)
+	for _, grants := range [][]string{{root, inner}, {inner, root}} {
+		mounts, err := sandboxConfigMounts(grants)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for path, want := range map[string]bool{
+			filepath.Join(root, ".claude", "settings.json"):                false,
+			filepath.Join(inner, "main.go"):                                true,
+			filepath.Join(inner, ".claude", "settings.json"):               false,
+			filepath.Join(inner, ".claude", "worktrees", "two", "main.go"): true,
+		} {
+			writable := true
+			for _, mount := range mounts {
+				if pathWithin(path, mount.path) {
+					writable = mount.writable
+				}
+			}
+			if writable != want {
+				t.Errorf("grants %v: %s writable = %v", grants, path, writable)
+			}
+		}
 	}
 }

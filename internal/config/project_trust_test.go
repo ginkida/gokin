@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -137,6 +138,7 @@ func TestProjectModelKeepsUserProviderDefault(t *testing.T) {
 		{"api: {active_provider: deepseek, deepseek_key: d}", "model: {name: glm-5.3}", "deepseek", "deepseek-v4-pro"},
 		{"api: {active_provider: deepseek, deepseek_key: d}", "model: {name: glm-5.3-flash}", "deepseek", "deepseek-v4-pro"},
 		{"api: {active_provider: deepseek, deepseek_key: d}", "ui: {}", "deepseek", "deepseek-v4-pro"},
+		{"api: {active_provider: glm, glm_key: g}\nmodel: {provider: glm, name: glm-5.4}", "model: {name: ''}", "glm", "glm-5.4"},
 	} {
 		got := loadInProject(t, tc.user+"\n", tc.project+"\n", false)
 		if err := NormalizeConfig(got); err != nil {
@@ -145,6 +147,15 @@ func TestProjectModelKeepsUserProviderDefault(t *testing.T) {
 		if got.ModelProvider() != tc.provider || got.Model.Name != tc.model {
 			t.Errorf("%s + %s: %s/%s", tc.user, tc.project, got.ModelProvider(), got.Model.Name)
 		}
+	}
+}
+
+// An explicit "ask" is stricter than the inherited default in some modes.
+func TestIgnoredProjectPermissionLeavesNoRule(t *testing.T) {
+	got := loadInProject(t, "api: {glm_key: g}\n", "permission: {rules: {copy: allow, custom_tool: allow}}\n", false)
+	want := loadInProject(t, "api: {glm_key: g}\n", "ui: {}\n", false)
+	if !maps.Equal(got.Permission.Rules, want.Permission.Rules) {
+		t.Errorf("rules = %v, want %v", got.Permission.Rules, want.Permission.Rules)
 	}
 }
 

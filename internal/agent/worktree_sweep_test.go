@@ -93,7 +93,7 @@ func TestCancelledSubagentWorktreeAddRemovesOnlyItsRegistration(t *testing.T) {
 	// The wrapper then blocks so the real cancellation path kills it.
 	script := `#!/bin/sh
 set -eu
-if [ "$5" = worktree ] && [ "$6" = add ]; then
+case " $* " in *" worktree add "*)
     while [ "$1" != --reason ]; do shift; done
     reason=$2
     shift 2
@@ -103,7 +103,7 @@ if [ "$5" = worktree ] && [ "$6" = add ]; then
     printf '%s\n' "$reason" > .git/worktrees/partial/locked
     printf '%s\n' "$checkout" > "${0%/*}/ready"
     exec sleep 300
-fi
+esac
 exec git "$@"
 `
 	if err := os.WriteFile(wrapper, []byte(script), 0700); err != nil {

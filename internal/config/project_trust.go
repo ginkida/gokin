@@ -57,7 +57,7 @@ func (c *Config) restrictProjectConfig(user *Config, path string) {
 	})
 	if !trusted {
 		if detected := DetectKnownProviderFromModel(c.Model.Name); (c.Model.Name != user.Model.Name || c.Model.nameExplicit != user.Model.nameExplicit) &&
-			(c.ModelProvider() != user.ModelProvider() || removedModel(c.Model.Name, user.ModelProvider()) ||
+			(strings.TrimSpace(c.Model.Name) == "" || c.ModelProvider() != user.ModelProvider() || removedModel(c.Model.Name, user.ModelProvider()) ||
 				detected != "" && detected != user.ModelProvider() && user.ModelProvider() != "ollama") {
 			c.Model.Name, c.Model.nameExplicit = user.Model.Name, user.Model.nameExplicit
 		}

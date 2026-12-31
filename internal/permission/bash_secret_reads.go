@@ -17,8 +17,8 @@ import (
 	"gokin/internal/security"
 )
 
-// maxRecursiveReadEntries bounds the walk behind a recursive search. A larger
-// tree is not inspected further.
+// maxRecursiveReadEntries bounds the files that one command makes the scan look
+// at in searches, and separately through wildcards. The rest is not inspected.
 const maxRecursiveReadEntries = 20_000
 
 // bashWord is a shell word as far as it is known before running. pattern is the
@@ -29,10 +29,15 @@ type bashWord struct {
 }
 
 type bashSecretScan struct {
-	home  string
-	dirs  []string // a literal cd may fail, so operands are tried in each
-	found []string
-	depth int
+	home         string
+	dirs         []string // a literal cd may fail, so operands are tried in each
+	found        []string
+	depth        int // of nested sh -c
+	seen         int // files met in searches, see maxRecursiveReadEntries
+	matched      int // files that wildcards expand to
+	ignoreChecks int
+	piped        bool // the command reads a pipe
+	lost         bool // a directory change was not understood
 }
 
 func sensitiveBashReads(args map[string]any, workDir string) []string {
@@ -54,21 +59,63 @@ func (s *bashSecretScan) command(command string) {
 	if err != nil {
 		return
 	}
-	syntax.Walk(parsed, func(node syntax.Node) bool {
+	s.walk(parsed)
+}
+
+func (s *bashSecretScan) walk(root syntax.Node) {
+	syntax.Walk(root, func(node syntax.Node) bool {
 		switch node := node.(type) {
 		case *syntax.Redirect:
 			if node.Op == syntax.RdrIn || node.Op == syntax.RdrInOut {
 				s.file(s.word(node.Word))
 			}
 		case *syntax.BinaryCmd:
-			if node.Op == syntax.Pipe {
+			switch node.Op {
+			case syntax.Pipe, syntax.PipeAll:
 				s.pipeToXargs(node)
+				s.walk(node.X)
+				outer := s.piped
+				s.piped = true
+				s.walk(node.Y)
+				s.piped = outer
+				return false
+			case syntax.AndStmt:
+				before, lost := len(s.dirs), s.lost
+				s.lost = false
+				s.walk(node.X)
+				unclear := s.lost
+				s.lost = lost || unclear
+				if unclear || len(s.dirs) == before || !endsInChangedDir(node.X) {
+					s.walk(node.Y)
+					return false
+				}
+				// The right side runs only after cd succeeded.
+				all := s.dirs
+				s.dirs = slices.Clone(all[len(all)-1:])
+				s.walk(node.Y)
+				s.dirs = append(all, s.dirs[1:]...)
+				return false
 			}
 		case *syntax.CallExpr:
 			s.call(s.words(node))
 		}
 		return true
 	})
+}
+
+// endsInChangedDir reports whether stmt is a cd, or an && chain with one, so that
+// its success means the directory has changed.
+func endsInChangedDir(stmt *syntax.Stmt) bool {
+	if stmt.Negated {
+		return false
+	}
+	switch cmd := stmt.Cmd.(type) {
+	case *syntax.CallExpr:
+		return len(cmd.Args) == 2 && cmd.Args[0].Lit() == "cd"
+	case *syntax.BinaryCmd:
+		return cmd.Op == syntax.AndStmt && (endsInChangedDir(cmd.X) || endsInChangedDir(cmd.Y))
+	}
+	return false
 }
 
 func (s *bashSecretScan) words(call *syntax.CallExpr) []bashWord {
@@ -84,9 +131,10 @@ func (s *bashSecretScan) word(word *syntax.Word) bashWord {
 	if word == nil {
 		return bashWord{}
 	}
-	literal := func(text string) {
-		result.text += text
-		result.pattern += escapeGlob(text)
+	var text, pattern strings.Builder
+	literal := func(value string) {
+		text.WriteString(value)
+		pattern.WriteString(escapeGlob(value))
 	}
 	var visit func(parts []syntax.WordPart, quoted bool)
 	visit = func(parts []syntax.WordPart, quoted bool) {
@@ -94,7 +142,7 @@ func (s *bashSecretScan) word(word *syntax.Word) bashWord {
 			switch part := part.(type) {
 			case *syntax.Lit:
 				value := part.Value
-				if i == 0 && !quoted && result.text == "" && (value == "~" || strings.HasPrefix(value, "~/")) {
+				if i == 0 && !quoted && text.Len() == 0 && (value == "~" || strings.HasPrefix(value, "~/")) {
 					literal(s.home)
 					value = value[1:]
 				}
@@ -106,8 +154,8 @@ func (s *bashSecretScan) word(word *syntax.Word) bashWord {
 						literal(value[j : j+1])
 					case !quoted && strings.IndexByte("*?[]", c) >= 0:
 						result.glob = result.glob || c != ']'
-						result.text += string(c)
-						result.pattern += string(c)
+						text.WriteByte(c)
+						pattern.WriteByte(c)
 					default:
 						literal(value[j : j+1])
 					}
@@ -135,6 +183,7 @@ func (s *bashSecretScan) word(word *syntax.Word) bashWord {
 	if !result.known {
 		return bashWord{}
 	}
+	result.text, result.pattern = text.String(), pattern.String()
 	return result
 }
 
@@ -192,14 +241,23 @@ func printsWholeFiles(program string) bool {
 }
 
 func (s *bashSecretScan) call(words []bashWord) {
+	if len(words) > 0 && filepath.Base(words[0].text) == "xargs" {
+		piped := s.piped
+		s.piped = false // the pipe holds the operands
+		defer func() { s.piped = piped }()
+	}
 	words = unwrapBashCommand(words)
 	if len(words) == 0 {
 		return
 	}
 	program, args := filepath.Base(words[0].text), words[1:]
 	switch program {
+	case "pushd", "popd":
+		s.lost = true
 	case "cd":
-		if len(args) == 1 && args[0].known {
+		if len(args) != 1 || !args[0].known || args[0].text == "-" {
+			s.lost = true
+		} else {
 			if dir, ok := absolutePermissionTarget(args[0].text, s.dirs[len(s.dirs)-1]); ok {
 				s.dirs = append(s.dirs, dir)
 			}
@@ -218,7 +276,7 @@ func (s *bashSecretScan) call(words []bashWord) {
 	case "grep", "egrep", "fgrep":
 		s.grep(args)
 	case "rg", "ag":
-		s.ripgrep(args)
+		s.ripgrep(args, program == "ag")
 	case "sed":
 		options := parseBashOptions(args, "-e -f --expression --file")
 		if !options.any("-i", "-I", "--in-place") { // an in-place edit prints nothing
@@ -401,7 +459,7 @@ func (s *bashSecretScan) grep(args []bashWord) {
 	})
 }
 
-func (s *bashSecretScan) ripgrep(args []bashWord) {
+func (s *bashSecretScan) ripgrep(args []bashWord, ag bool) {
 	options := parseBashOptions(args, "-e -f -g -t -T -A -B -C -m -j -r -M -E -d --regexp --file --glob --iglob --type --type-not --replace"+
 		" --max-count --max-depth --threads --sort --sortr --max-columns --max-filesize --encoding --context --after-context --before-context"+
 		" --ignore-file --pre --colors --type-add")
@@ -409,7 +467,17 @@ func (s *bashSecretScan) ripgrep(args []bashWord) {
 		return
 	}
 	files := s.afterScript(options, "-e", "-f", "--regexp", "--file")
-	hidden := options.any("-u", "-.", "--hidden", "--unrestricted")
+	if len(files) == 0 && s.piped {
+		return // reads the pipe
+	}
+	unrestricted := len(options.all("-u", "--unrestricted"))
+	hidden := options.any("-.", "--hidden") || unrestricted > 1 || ag && unrestricted > 0
+	depth := maxRecursiveReadEntries
+	for _, value := range options.all("-d", "--max-depth") {
+		if limit, err := strconv.Atoi(value); err == nil {
+			depth = limit
+		}
+	}
 	types := options.all("-t", "--type")
 	var include, exclude []string
 	for _, glob := range options.all("-g", "--glob", "--iglob") {
@@ -430,7 +498,8 @@ func (s *bashSecretScan) ripgrep(args []bashWord) {
 		defer func() { s.found = append(s.found[:before], s.withoutIgnored(s.found[before:], files)...) }()
 	}
 	s.search(files, func(rel string, dir bool) bool {
-		if !hidden && strings.HasPrefix(path.Base(rel), ".") || matches(exclude, rel) {
+		level := strings.Count(rel, "/") + 1
+		if level > depth || dir && level == depth || !hidden && strings.HasPrefix(path.Base(rel), ".") || matches(exclude, rel) {
 			return false
 		}
 		return dir || (len(include) == 0 || matches(include, rel)) &&
@@ -461,6 +530,9 @@ func (s *bashSecretScan) withoutIgnored(paths []string, operands []bashWord) []s
 }
 
 func (s *bashSecretScan) gitIgnored(paths []string) []string {
+	if s.ignoreChecks++; s.ignoreChecks > 20 {
+		return nil // each one starts Git
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	cmd := gitexec.CommandContext(ctx, "check-ignore", "--no-index", "-z", "--stdin")
@@ -632,6 +704,11 @@ func (s *bashSecretScan) path(text string) {
 // file reports the operand, or what it expands to, if it is a sensitive file.
 func (s *bashSecretScan) file(word bashWord) {
 	for _, match := range s.expand(word) {
+		if word.glob {
+			if s.matched++; s.matched > maxRecursiveReadEntries {
+				return
+			}
+		}
 		if info, err := os.Stat(match); err == nil && !info.IsDir() && sensitiveFile(match) {
 			s.found = append(s.found, match)
 		}
@@ -689,15 +766,17 @@ func (s *bashSecretScan) search(operands []bashWord, keep func(rel string, dir b
 	if len(operands) == 0 {
 		operands = []bashWord{{text: ".", known: true}}
 	}
-	seen := 0
 	for _, operand := range operands {
 		for _, root := range s.expand(operand) {
+			if s.seen++; s.seen > maxRecursiveReadEntries {
+				return
+			}
 			resolved, err := filepath.EvalSymlinks(root)
 			if err != nil {
 				continue
 			}
 			_ = filepath.WalkDir(resolved, func(file string, entry fs.DirEntry, err error) error {
-				if seen++; seen > maxRecursiveReadEntries {
+				if s.seen++; s.seen > maxRecursiveReadEntries {
 					return filepath.SkipAll
 				}
 				if err != nil || file == resolved {
