@@ -2885,7 +2885,18 @@ Two related limits on what a repository can make gokin run:
   gokin creates these directories, empty, where they are missing, also in
   directories added with `/add-dir`, and leaves them there. While they are
   empty, `git clean -fd` and `git stash -u` in the sandbox report that they
-  cannot remove them; run these outside it.
+  cannot remove them; run these outside it, while no command is running.
+- Sandboxed commands cannot change the Git configuration, hooks or attributes in
+  `.git` of the workspace. On Linux gokin creates the missing ones there and
+  leaves them: `commondir`, `config.worktree`, `hooks` and `info`. Git works as
+  before, but with `commondir`, also outside gokin,
+  `git rev-parse --git-common-dir` prints the full path and `git count-objects -v`
+  counts Git's own files as garbage. Where `.git/config` sets `core.worktree` or
+  `core.bare`, Git would ignore them because of `commondir`, so gokin does not
+  create it and a command could. Delete `commondir` when you add one of these
+  settings later; gokin itself does so before its next command.
+- A repository that a sandboxed command creates itself, and the settings of
+  submodules, are not protected: look at them before you run Git there yourself.
 - Status, diffs and blame do not start programs named in the repository's own
   Git configuration, such as git-crypt filters or a custom diff driver, so those
   files show as stored. Git LFS and everything in your global Git configuration

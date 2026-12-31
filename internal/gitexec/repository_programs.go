@@ -107,6 +107,9 @@ func SecureSandboxed(ctx context.Context, cmd *exec.Cmd, prepare func(*exec.Cmd)
 		return nil
 	}
 	keys := filterKeys
+	if args[index] == "apply" && slices.ContainsFunc(args[index+1:], func(arg string) bool { return arg == "--3way" || arg == "-3" }) {
+		keys = applyKeys
+	}
 	if !convertsContent(args[index]) {
 		if !changesRepository(args[index]) {
 			return nil
@@ -197,6 +200,9 @@ func runConfigQuery(ctx context.Context, cmd *exec.Cmd, global, query []string, 
 // for transfers; and hooks, for Git versions that can switch them off only by
 // name. Git prints section and variable names in lower case.
 const filterKeys = `^(filter\.|hook\.|lfs\.extension\.|lfs\.customtransfer\.|lfs\.(.*\.)?standalonetransferagent$)`
+
+// applyKeys adds the merge drivers, which "git apply --3way" starts.
+const applyKeys = filterKeys + `|^merge\..*\.driver$`
 
 // hookKeys is for commands that run no filters.
 const hookKeys = `^hook\.`
@@ -337,7 +343,7 @@ func overrideKeys(keys []string, owned map[string]string) ([]string, error) {
 		}
 		seen[key] = true
 		if strings.ContainsAny(key, "=\r\n") {
-			return nil, fmt.Errorf("repository defines a Git filter or hook with an unsupported name %q", key)
+			return nil, fmt.Errorf("repository defines a Git filter, hook or merge driver with an unsupported name %q", key)
 		}
 		if strings.HasPrefix(key, "hook.") {
 			// Without a command of its own the repository only adjusts a hook of
@@ -348,6 +354,9 @@ func overrideKeys(keys []string, owned map[string]string) ([]string, error) {
 			continue
 		}
 		value, ok := owned[key]
+		if !ok && strings.HasPrefix(key, "merge.") {
+			value = "git merge-file --marker-size=%L %A %O %B" // an empty driver fails
+		}
 		if driver, required := strings.CutSuffix(key, ".required"); required && strings.HasPrefix(key, "filter.") {
 			_, clean := owned[driver+".clean"]
 			_, process := owned[driver+".process"]
@@ -410,11 +419,26 @@ func inspectionGit(ctx context.Context, dir string, depth int, args ...string) (
 	}
 	cmd := CommandContext(ctx, args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0")
+	// GIT_DIR and the like would name the outer repository instead of this one.
+	cmd.Env = append(WithoutRepositoryVariables(os.Environ()), "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0")
 	if err := SecureUnattended(ctx, cmd); err != nil {
 		return "", err
 	}
 	return worktreeGitOutput(cmd)
+}
+
+// WithoutRepositoryVariables drops the variables that choose a repository, so that
+// a command works on the one in its directory.
+func WithoutRepositoryVariables(env []string) []string {
+	return slices.DeleteFunc(env, func(entry string) bool {
+		name, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(name) { // Windows ignores the case
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_NAMESPACE",
+			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE":
+			return true
+		}
+		return false
+	})
 }
 
 func dirtySubmodules(ctx context.Context, dir string, depth int) ([]string, error) {
@@ -455,9 +479,15 @@ func dirtySubmodules(ctx context.Context, dir string, depth int) ([]string, erro
 
 // SubmoduleNote describes changes inside submodules for output that would
 // otherwise read as "clean". It is empty when there are none. path, relative to
-// dir, limits it to one file or directory.
+// dir, limits it to one file or directory; without one it covers the repository.
 func SubmoduleNote(ctx context.Context, dir, path string) string {
-	dirty, err := DirtySubmodules(ctx, dir)
+	root := dir
+	if path == "" { // like status, look beyond a subdirectory
+		if top, err := inspectionGit(ctx, dir, 0, "rev-parse", "--show-toplevel"); err == nil {
+			root = filepath.FromSlash(strings.TrimRight(top, "\r\n"))
+		}
+	}
+	dirty, err := DirtySubmodules(ctx, root)
 	if err != nil {
 		return "Changes inside submodules could not be checked: " + err.Error()
 	}
@@ -468,6 +498,13 @@ func SubmoduleNote(ctx context.Context, dir, path string) string {
 	}
 	if len(dirty) == 0 {
 		return ""
+	}
+	if base, err := filepath.EvalSymlinks(dir); err == nil && root != dir {
+		for i, module := range dirty {
+			if rel, err := filepath.Rel(base, filepath.Join(root, filepath.FromSlash(module))); err == nil {
+				dirty[i] = filepath.ToSlash(rel)
+			}
+		}
 	}
 	return "Uncommitted changes inside submodules (inspect each with git -C <submodule>): " + strings.Join(dirty, ", ")
 }

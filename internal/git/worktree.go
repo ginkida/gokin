@@ -39,10 +39,7 @@ func detectWorktree(workDir string, output gitOutput) *WorktreeInfo {
 	gitDirStr := strings.TrimSpace(string(gitDir))
 
 	// If git-dir != git-common-dir, we're in a worktree
-	absCommon, _ := filepath.Abs(filepath.Join(workDir, commonDirStr))
-	absGitDir, _ := filepath.Abs(filepath.Join(workDir, gitDirStr))
-
-	isWorktree := absCommon != absGitDir
+	isWorktree := resolveGitDir(workDir, commonDirStr) != resolveGitDir(workDir, gitDirStr)
 
 	_ = gitPath // unused but documents intent
 
@@ -56,6 +53,21 @@ func detectWorktree(workDir string, output gitOutput) *WorktreeInfo {
 		IsMainWorktree: !isWorktree,
 		IsCurrent:      true,
 	}
+}
+
+// resolveGitDir makes a directory printed by Git comparable. Git prints either a
+// path relative to workDir or an absolute one without symbolic links.
+func resolveGitDir(workDir, dir string) string {
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(workDir, dir)
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	return dir
 }
 
 // ListWorktrees returns all worktrees in the repository.
@@ -129,9 +141,8 @@ func getMainWorktreeRoot(workDir string, output gitOutput) string {
 		return workDir
 	}
 
-	// Common dir is absolute or relative — resolve it
-	absCommon, err := filepath.Abs(filepath.Join(workDir, commonDir))
-	if err != nil {
+	absCommon := resolveGitDir(workDir, commonDir)
+	if absCommon == resolveGitDir(workDir, ".git") {
 		return workDir
 	}
 

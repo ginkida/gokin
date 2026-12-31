@@ -102,10 +102,11 @@ func (t *GitBranchTool) Execute(ctx context.Context, args map[string]any) (ToolR
 }
 
 func (t *GitBranchTool) listBranches(ctx context.Context, args map[string]any) (ToolResult, error) {
-	// An explicit order: branch.sort=signature would run the repository's gpg.program.
-	cmdArgs := []string{"branch", "--sort=refname", "--format=%(refname)%00%(HEAD)%00%(refname:short) %(objectname:short) %(subject)"}
+	// Not "git branch": it also obeys branch.sort, and sorting by signature runs
+	// the repository's gpg.program.
+	cmdArgs := []string{"for-each-ref", "--sort=refname", "--format=%(refname)%00%(HEAD)%00%(refname:short) %(objectname:short) %(subject)", "refs/heads"}
 	if GetBoolDefault(args, "all", false) {
-		cmdArgs = append(cmdArgs, "-a")
+		cmdArgs = append(cmdArgs, "refs/remotes")
 	}
 
 	cmd := newProcessGroupCommand(ctx, "git", cmdArgs...)

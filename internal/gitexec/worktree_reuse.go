@@ -54,6 +54,15 @@ func RefreshNamedWorktree(ctx context.Context, path, common, branch string) erro
 		cmd.Env = append(PlanEnvironment(), "GIT_NO_REPLACE_OBJECTS=1", "GIT_REFLOG_ACTION="+worktreeRefreshAction)
 		return worktreeGitOutput(cmd)
 	}
+	// A status that looks into submodules would run programs from their settings.
+	clean := func() bool {
+		status, err := run("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=dirty")
+		if err != nil || status != "" {
+			return false
+		}
+		dirty, err := DirtySubmodules(ctx, path)
+		return err == nil && len(dirty) == 0
+	}
 	if actual, err := run("rev-parse", "--show-toplevel"); err != nil || !sameWorktreePath(actual, path) {
 		return nil
 	}
@@ -75,7 +84,7 @@ func RefreshNamedWorktree(ctx context.Context, path, common, branch string) erro
 			return nil
 		}
 	}
-	if status, err := run("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"); err != nil || status != "" {
+	if !clean() {
 		return nil
 	}
 	main := filepath.Dir(common)
@@ -107,7 +116,7 @@ func RefreshNamedWorktree(ctx context.Context, path, common, branch string) erro
 	if head, err := run("rev-parse", "--verify", "HEAD"); err != nil || head != tip {
 		return nil
 	}
-	if status, err := run("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"); err != nil || status != "" || !worktreeIdle(admin) {
+	if !clean() || !worktreeIdle(admin) {
 		return nil
 	}
 	if fastForward {
@@ -127,8 +136,7 @@ func RefreshNamedWorktree(ctx context.Context, path, common, branch string) erro
 		// Git can refuse to overwrite an ignored local file even when status
 		// is clean. Reopen the old checkout if the failed update left it intact.
 		after, headErr := run("rev-parse", "--verify", "HEAD")
-		status, statusErr := run("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
-		if headErr == nil && after == tip && statusErr == nil && status == "" {
+		if headErr == nil && after == tip && clean() {
 			return nil
 		}
 	}
@@ -214,6 +222,13 @@ func worktreeSafeOptions(ctx context.Context, path, admin, common, branch string
 				strings.HasPrefix(lower, "extensions.partialclone") || strings.HasSuffix(lower, ".promisor") ||
 				lower == "branch."+strings.ToLower(branch)+".mergeoptions" {
 				return nil, false
+			}
+			if hook, ok := strings.CutPrefix(key, "hook."); ok && strings.Contains(hook, ".") { // hook.jobs names no hook
+				end := strings.LastIndexByte(hook, '.')
+				if end < 1 || strings.ContainsAny(hook[:end], "=\r\n") {
+					return nil, false
+				}
+				options = append(options, "-c", "hook."+hook[:end]+".enabled=false")
 			}
 			if filter, ok := strings.CutPrefix(key, "filter."); ok {
 				end := strings.LastIndexByte(filter, '.')

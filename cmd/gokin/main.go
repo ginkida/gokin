@@ -45,7 +45,7 @@ var (
 	// via `-X main.version=$(git describe --tags)` — see .github/workflows/release.yml.
 	// Bump this when merging a sprint worth of changes so `go build` without
 	// ldflags still shows something sensible in /version.
-	version                = "0.105.1"
+	version                = "0.105.2"
 	cfgFile                string
 	model                  string
 	reasoningEffort        string

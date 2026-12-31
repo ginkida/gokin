@@ -846,8 +846,10 @@ func runGitCommandWithInput(workDir, index string, input []byte, args ...string)
 	cmdArgs := append([]string{"-C", workDir}, args...)
 	cmd := gitexec.CommandContext(ctx, cmdArgs...)
 	tools.KillProcessGroupOnCancel(cmd)
+	// An inherited GIT_WORK_TREE would make the isolated checkout look unchanged.
+	cmd.Env = gitexec.WithoutRepositoryVariables(cmd.Environ())
 	if index != "" {
-		cmd.Env = append(cmd.Environ(), "GIT_INDEX_FILE="+index)
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+index)
 	}
 	if err := gitexec.SecureUnattended(ctx, cmd); err != nil {
 		return nil, err

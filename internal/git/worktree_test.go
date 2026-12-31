@@ -47,6 +47,31 @@ func TestDetectWorktree_MainRepo(t *testing.T) {
 	}
 }
 
+// On Linux the sandbox leaves this file in the repository.
+func TestDetectWorktree_MainRepoWithCommonDir(t *testing.T) {
+	dir := setupGitRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, ".git", "commondir"), []byte("./\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if wt := DetectWorktree(dir); wt == nil || !wt.IsMainWorktree {
+		t.Errorf("main repository reported as %+v", wt)
+	}
+	linked := filepath.Join(t.TempDir(), "linked")
+	if out, err := exec.Command("git", "-C", dir, "worktree", "add", "-q", linked).CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if wt := DetectWorktree(linked); wt == nil || wt.IsMainWorktree {
+		t.Errorf("linked worktree reported as %+v", wt)
+	}
+	if root := GetMainWorktreeRoot(dir); root != dir {
+		t.Errorf("root of the main repository = %s", root)
+	}
+	want, err := filepath.EvalSymlinks(dir)
+	if root := GetMainWorktreeRoot(linked); err != nil || root != want {
+		t.Errorf("root of the linked worktree = %s, want %s", root, want)
+	}
+}
+
 func TestDetectWorktree_NotGitRepo(t *testing.T) {
 	dir := t.TempDir()
 	wt := DetectWorktree(dir)

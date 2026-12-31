@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 
+	"gokin/internal/gitexec"
+
 	"google.golang.org/genai"
 )
 
@@ -125,13 +127,19 @@ func (t *GitAddTool) Execute(ctx context.Context, args map[string]any) (ToolResu
 
 	// Get status after add to show what was staged
 	var statusOutput []byte
-	if statusCmd, err := approvedGitCommand(ctx, t.workDir, "status", "--short"); err == nil {
+	statusCmd := newProcessGroupCommand(ctx, "git", "status", "--short")
+	statusCmd.Dir = t.workDir
+	if err := gitexec.SecureUnattended(ctx, statusCmd); err == nil {
 		statusOutput, _ = statusCmd.Output()
 	}
 
 	result := "Files staged for commit."
 	if len(statusOutput) > 0 {
 		result = fmt.Sprintf("Files staged for commit:\n%s", strings.TrimSpace(string(statusOutput)))
+	}
+
+	if note := gitexec.SubmoduleNote(ctx, t.workDir, ""); note != "" {
+		result += "\n" + note
 	}
 
 	return NewSuccessResult(result), nil

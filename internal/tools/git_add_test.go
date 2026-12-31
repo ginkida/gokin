@@ -295,3 +295,23 @@ func TestGitAddTool_Execute_RejectsFlagInjection(t *testing.T) {
 		t.Fatalf("expected paths:[\"-A\"] to be rejected as flag injection, got success: %+v", result)
 	}
 }
+
+func TestGitAddReportsEditsInsideSubmodules(t *testing.T) {
+	repo := setupGitRepo(t)
+	runTestGit(t, repo, "init", "-q", "lib")
+	lib := filepath.Join(repo, "lib")
+	runTestGit(t, lib, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "one")
+	runTestGit(t, repo, "add", "lib")
+	runTestGit(t, repo, "commit", "-qm", "gitlink")
+	writeTestFiles(t, lib, map[string]string{"new.txt": "x"})
+	sub := filepath.Join(repo, "src")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for dir, name := range map[string]string{repo: "<submodule>): lib", sub: "<submodule>): ../lib"} {
+		result := executeTool(t, NewGitAddTool(dir), map[string]any{"all": true})
+		if text := resultText(result); !result.Success || !strings.HasSuffix(strings.TrimSpace(text), name) {
+			t.Errorf("%s: %s", dir, text)
+		}
+	}
+}
