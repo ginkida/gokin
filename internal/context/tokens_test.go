@@ -21,6 +21,54 @@ type providerIdentityStub struct {
 func (s *providerIdentityStub) GetModel() string    { return s.model }
 func (s *providerIdentityStub) GetProvider() string { return s.provider }
 
+func TestKimiModelLimitsFollowProviderAndRun(t *testing.T) {
+	cfg := config.ContextConfig{MaxInputTokens: 32768, ModelWindows: map[string]int{"kimi/k3.1-pro": 262144}}
+	kimi := &providerIdentityStub{provider: "kimi", model: "k3.1-pro"}
+	tc := NewTokenCounter(kimi, kimi.model, &cfg)
+	check := func(want int) {
+		t.Helper()
+		if n := tc.GetLimits().MaxInputTokens; n != want {
+			t.Fatalf("limit = %d, want %d", n, want)
+		}
+	}
+	check(262144)
+	cfg.ModelWindows["kimi/k3.1-pro"] = 100000
+	tc.SetClient(&providerIdentityStub{provider: "ollama", model: kimi.model})
+	check(32768)
+	tc.SetClient(kimi)
+	check(262144)
+	cfg.RuntimeWindow = 90000
+	tc.SetConfig(&cfg)
+	check(90000)
+	tc.SetConfig(nil)
+	check(1048576)
+	if cost, known := tc.UsageCost(200, 40, 90); known || cost != 0 {
+		t.Fatalf("unexpected subscription pricing: %v, %v", cost, known)
+	}
+	if cost := NewTokenCounter(nil, kimi.model, nil).CalculateCost(10000, 1000); cost != 0 {
+		t.Fatalf("Kimi inherited an unrelated provider's rate: %v", cost)
+	}
+}
+
+func TestOllamaLimitsIgnoreHostedNames(t *testing.T) {
+	for _, tag := range []string{"k3.1-pro", "kimi-k2:latest", "glm-5.4", "deepseek-flash"} {
+		cfg := &config.ContextConfig{ModelWindows: map[string]int{"kimi/k3.1-pro": 262144}}
+		c := &providerIdentityStub{provider: "ollama", model: tag}
+		counter := NewTokenCounter(c, tag, cfg)
+		if got := counter.GetLimits(); got != GetProviderModelLimits("ollama", "custom-local") {
+			t.Errorf("%s inherited hosted limits: %+v", tag, got)
+		}
+		cfg.ModelWindows["ollama/"+tag] = 16384
+		counter.SetConfig(cfg)
+		if got := counter.GetLimits().MaxInputTokens; got != 16384 {
+			t.Errorf("local override = %d, want 16384", got)
+		}
+	}
+	if got := GetProviderModelLimits("ollama", "qwen3:8b").MaxInputTokens; got != 40960 {
+		t.Errorf("known local profile limit = %d", got)
+	}
+}
+
 func TestGetModelLimits_ExactMatch(t *testing.T) {
 	tests := []struct {
 		model   string

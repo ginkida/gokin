@@ -300,6 +300,11 @@ func (t *EditTool) Execute(ctx context.Context, args map[string]any) (result Too
 		if result.Success && t.pathValidator != nil {
 			result.accessedFile, _ = t.pathValidator.ValidateFile(filePath)
 		}
+		if t.pathValidator != nil {
+			if path, pathErr := t.pathValidator.ValidateFile(filePath); pathErr == nil && credentialContent(path, t.pathValidator) {
+				result = withholdEditedText(result)
+			}
+		}
 	}()
 
 	// Read-before-Edit invariant. Must run before the sub-flow dispatch
@@ -828,6 +833,31 @@ func (t *EditTool) executeInsertAfterLine(ctx context.Context, filePath string, 
 	status := fmt.Sprintf("Inserted %d lines after line %d in %s", len(newLines), afterLine, filePath)
 	status += editedRegionSnippet(newContent, afterLine+1)
 	return editSuccess(status, string(data), newContent), nil
+}
+
+// withholdEditedText drops the file text an edit result quotes, for a file that
+// is only read with approval. Every edit message states its outcome on the
+// first line and quotes the file below it.
+func withholdEditedText(result ToolResult) ToolResult {
+	const note = " (file text withheld: credential-like file; the read tool shows it after approval)"
+	if result.Success {
+		outcome, _, quoted := strings.Cut(result.Content, "\n")
+		result.Content = outcome
+		if quoted {
+			result.Content += note
+		}
+		if data, ok := result.Data.(map[string]any); ok {
+			delete(data, "display_diff") // the model receives Data too
+		}
+		return result
+	}
+	outcome, _, quoted := strings.Cut(result.Error, "\n")
+	result.Error = outcome
+	if quoted || result.Content != "" {
+		result.Error += note
+	}
+	result.Content = ""
+	return result
 }
 
 // extractFileContext formats file content with line numbers for error context.

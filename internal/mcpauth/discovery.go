@@ -182,20 +182,24 @@ func (c *Client) discover(ctx context.Context) (metadata, string, error) {
 }
 
 func (c *Client) checkMetadata(m metadata, scope string) (metadata, string, error) {
-	for _, address := range []string{m.Issuer, m.AuthorizationEndpoint, m.TokenEndpoint} {
-		if _, err := validateURL(address); err != nil {
+	endpoints := []string{m.Issuer, m.AuthorizationEndpoint, m.TokenEndpoint}
+	for _, address := range []string{m.RegistrationEndpoint, m.RevocationEndpoint} {
+		if address != "" {
+			endpoints = append(endpoints, address)
+		}
+	}
+	for _, address := range endpoints {
+		endpoint, err := validateURL(address)
+		if err != nil {
+			return m, "", err
+		}
+		// The browser, not this client, opens the authorization endpoint.
+		if _, err := c.checkEndpoint(endpoint); err != nil {
 			return m, "", err
 		}
 	}
 	if !contains(m.ChallengeMethods, "S256") {
 		return m, "", fmt.Errorf("OAuth server does not advertise PKCE S256 support")
-	}
-	for _, address := range []string{m.RegistrationEndpoint, m.RevocationEndpoint} {
-		if address != "" {
-			if _, err := validateURL(address); err != nil {
-				return m, "", err
-			}
-		}
 	}
 	if c.Config.Scopes != nil {
 		scope = *c.Config.Scopes

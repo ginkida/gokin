@@ -60,8 +60,8 @@ func TestHeadlessGLMSelectsThinkingWithoutRouting(t *testing.T) {
 			if observed == initial {
 				t.Fatal("automatic headless request retained the factory max budget")
 			}
-			if tc.wantLow != (config.GLMEffortForBudget(observed) == "low") {
-				t.Fatalf("unexpected reasoning level: budget=%d effort=%s", observed, config.GLMEffortForBudget(observed))
+			if tc.wantLow != (config.EffortForBudget(observed) == "low") {
+				t.Fatalf("unexpected reasoning level: budget=%d effort=%s", observed, config.EffortForBudget(observed))
 			}
 		})
 	}

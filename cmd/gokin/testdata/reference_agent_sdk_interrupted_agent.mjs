@@ -76,7 +76,7 @@ try {
   await writeFile(join(cwd, 'fixture.txt'), 'UNEXECUTED_READ_MARKER\n');
   await writeFile(config, 'api: {active_provider: glm, glm_key: fixture-local-key}\nmodel: {provider: glm, name: glm-5.3-flash, fallback_providers: []}\nengine: {mode: tools}\nmemory: {enabled: false}\nsession_memory: {enabled: false}\nhooks: {enabled: false}\nmcp: {enabled: false}\nsession: {enabled: true, auto_load: false}\n', { mode: 0o600 });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const options = { cwd, env, pathToClaudeCodeExecutable: binary, includePartialMessages: true,
+  const options = { cwd, env, pathToClaudeCodeExecutable: binary, includePartialMessages: true, forwardSubagentText: true,
     allowedTools: ['Task', 'Agent', 'Read'],
     agents: { 'fixture-operator': { description: 'Works on the fixture', prompt: 'Answer the child prompt', tools: ['Read'] } },
     extraArgs: { config, 'base-url': `http://127.0.0.1:${server.address().port}`,
@@ -92,7 +92,7 @@ try {
   const live = [];
   let result, interrupt;
   for await (const frame of stream) {
-    if (frame.type === 'stream_event' && frame.agent_id && frame.event.type === 'message_start' && !interrupt) {
+    if (frame.type === 'system' && frame.subtype === 'task_started' && frame.tool_use_id === 'first-delegate' && !interrupt) {
       interrupt = partialSent.then(() => delay(200)).then(() => stream.interrupt());
       interrupt.catch(() => {});
     }
@@ -114,7 +114,9 @@ try {
   assert.deepEqual(cut.message.content, [{ type: 'text', text: prefix }]);
   const messages = () => JSON.parse(execFileSync(binary, ['sessions', 'messages', result.session_id, '--agent', agentID],
     { cwd, env, encoding: 'utf8' }));
-  assert.deepEqual(messages().map(frame => frame.uuid), [cut.uuid]);
+  assert.deepEqual(messages().map(frame => [frame.type, frame.message.content[0].text]),
+    [['user', 'Start the child reply.'], ['assistant', prefix]]);
+  assert.equal(messages()[1].uuid, cut.uuid);
 
   const continuation = [];
   for await (const frame of query({ prompt: 'Resume the interrupted child.', options: { ...options, resume: result.session_id } })) {
@@ -128,7 +130,11 @@ try {
   const wire = JSON.stringify(resumedHistory);
   assert.ok(wire.includes(prefix), wire);
   assert.ok(!wire.includes('proposed-read') && !wire.includes('UNEXECUTED_READ_MARKER'), wire);
-  assert.deepEqual(messages().map(frame => frame.uuid), [cut.uuid, continuation[0].uuid]);
+  const journal = messages();
+  assert.deepEqual(journal.filter(frame => frame.type === 'assistant').map(frame => frame.uuid), [cut.uuid, continuation[0].uuid]);
+  assert.deepEqual(journal.filter(frame => frame.type === 'user').map(frame =>
+    [frame.parent_tool_use_id, frame.message.content[0].text]),
+  [['first-delegate', 'Start the child reply.'], ['first-delegate', 'Continue the child reply.']]);
   console.log(JSON.stringify({ interruptedChild: true, sameAgentAfterRestart: true, originalParentCall: true, resumedPartialText: true }));
 } finally {
   server.closeAllConnections();

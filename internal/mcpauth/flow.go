@@ -243,12 +243,9 @@ func (c *Client) tokenRequest(ctx context.Context, credential Credential, values
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	response, err := c.httpClient().Do(req)
+	response, err := c.do(req, "OAuth token request failed")
 	if err != nil {
-		if ctx.Err() != nil {
-			return Credential{}, ctx.Err()
-		}
-		return Credential{}, fmt.Errorf("OAuth token request failed")
+		return Credential{}, err
 	}
 	var token struct {
 		Access  string      `json:"access_token"`
@@ -356,9 +353,9 @@ func (c *Client) revoke(ctx context.Context, value Credential, values url.Values
 		}
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	response, err := c.httpClient().Do(req)
+	response, err := c.do(req, "OAuth revocation request failed")
 	if err != nil {
-		return fmt.Errorf("OAuth revocation request failed")
+		return err
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {

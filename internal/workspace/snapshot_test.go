@@ -181,7 +181,7 @@ func TestSnapshotCRLFNormalizationThenIndexOnlyChange(t *testing.T) {
 	}
 }
 
-func TestSnapshotWarmCaptureUsesOneGitLaunch(t *testing.T) {
+func TestSnapshotWarmCaptureUsesOneStatusLaunch(t *testing.T) {
 	root := gitFixture(t)
 	bin := testkit.ResolvedTempDir(t)
 	git, err := exec.LookPath("git")
@@ -204,8 +204,10 @@ func TestSnapshotWarmCaptureUsesOneGitLaunch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before.Partial || after.Partial || strings.Count(string(calls), "call\n") != 1 {
-		t.Fatalf("warm capture must use one status launch, got %q (%s)", calls, after.Warning)
+	if before.Partial || after.Partial || strings.Count(string(calls), "call\n") != 2 {
+		// The configuration is read every time: it may include a file that
+		// changed since the last capture, so its answer is not cached.
+		t.Fatalf("warm capture must use one config read and one status launch, got %q (%s)", calls, after.Warning)
 	}
 }
 

@@ -39,12 +39,9 @@ func (a *Agent) recordResponseUsageLocked(resp *client.Response) {
 		if identified, ok := a.client.(client.ProviderIdentity); ok {
 			provider = strings.ToLower(strings.TrimSpace(identified.GetProvider()))
 		}
-		if provider == "ollama" {
-			a.usageCostTracked = true // known zero
-		} else if model != "" {
-			tc := appcontext.NewTokenCounter(nil, model, nil)
-			a.usageEstimatedCost += tc.CalculateCostWithCache(input, max(resp.OutputTokens, 0), cacheRead)
-			a.usageCostTracked = true
-		}
+		cost, known := appcontext.UsageCost(provider, model, input, max(resp.OutputTokens, 0), cacheRead)
+		a.usageEstimatedCost += cost
+		a.usageCostIncomplete = a.usageCostIncomplete || !known
+		a.usageCostTracked = known && !a.usageCostIncomplete
 	}
 }

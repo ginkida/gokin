@@ -7,6 +7,19 @@ import (
 	"gokin/internal/config"
 )
 
+func TestBuildModelEnhancementOllamaIgnoresHostedInstructions(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.SelectProvider(config.GetProvider("ollama"))
+	app := &App{config: cfg}
+	for _, tag := range []string{"glm-5.4", "deepseek-flash", "k3.2-flash"} {
+		cfg.Model.SelectName(tag)
+		got := app.buildModelEnhancement()
+		if strings.Contains(got, "Execution Policy") || strings.Contains(got, "Flash Model Note") {
+			t.Errorf("local model %s got hosted instructions: %s", tag, got)
+		}
+	}
+}
+
 func TestBuildModelEnhancement_GLM52IncludesExecutionContract(t *testing.T) {
 	app := &App{
 		config: &config.Config{

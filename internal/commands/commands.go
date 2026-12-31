@@ -30,6 +30,7 @@ type TokenStats struct {
 	TotalTokens                int
 	EstimatedCost              float64
 	CostTracked                bool
+	CostIncomplete             bool
 }
 
 // Command represents a slash command.
@@ -282,6 +283,8 @@ func NewHandler() *Handler {
 
 	// Register context commands
 	h.Register(&InstructionsCommand{})
+	h.Register(&ContextUsageCommand{})
+	h.Register(&UsageCommand{})
 
 	// Register onboarding commands
 	h.Register(&QuickstartCommand{})

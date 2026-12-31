@@ -66,7 +66,7 @@ func DefaultShortcuts() []ShortcutCategory {
 				{Keys: []string{"Ctrl", "p"}, Description: "Command Palette (All Actions)"},
 				{Keys: []string{"Ctrl", "S"}, Description: "Open settings (toggles)"},
 				{Keys: []string{"Alt", "N"}, Description: "Open notification history"},
-				{Keys: []string{"Ctrl", "K"}, Description: "Open model selector"},
+				{Keys: []string{"Ctrl", "K"}, Description: "Open model selector · Tab browses providers"},
 				{Keys: []string{"Ctrl", "E"}, Description: "Toggle last output (expand appends; compact keeps existing scrollback)"},
 				{Keys: []string{"E"}, Description: "Set expanded/compact default for new tool outputs"},
 				{Keys: []string{"Ctrl", "H"}, Description: "Context Observatory (Technical Health)"},
@@ -456,7 +456,7 @@ func (m *ShortcutsOverlay) View(width, height int) string {
 }
 
 func renderShortcutEntry(shortcut Shortcut, width int) string {
-	keyStyle := lipgloss.NewStyle().Foreground(ColorText).Background(ColorBorder).Bold(true).Padding(0, 1)
+	keyStyle := lipgloss.NewStyle().Foreground(ColorHighlight).Bold(true).Padding(0, 1)
 	descStyle := lipgloss.NewStyle().Foreground(ColorMuted)
 	keys := strings.Join(shortcut.Keys, " + ")
 	if width < 3 {
@@ -464,6 +464,9 @@ func renderShortcutEntry(shortcut Shortcut, width int) string {
 		return lipgloss.NewStyle().Foreground(ColorText).Bold(true).Render(truncateForWidth(keys, max(width, 1)))
 	}
 	keyPart := keyStyle.Render(keys)
+	if width >= 44 {
+		keyPart = padRight(keyPart, min(19, width/3))
+	}
 	remaining := width - lipgloss.Width(keyPart) - 1
 	if remaining <= 0 {
 		return keyStyle.Render(truncateForWidth(keys, max(width-2, 1)))

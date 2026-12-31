@@ -1,9 +1,48 @@
 package format
 
 import (
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/charmbracelet/x/ansi"
 )
+
+func TestModelRowPreservesIDAndWrapsUnicodeDetails(t *testing.T) {
+	const id, details = "k3.1-pro", "Plus 256K · 推理模式 · модель"
+	if got := ModelRow(id, "", 5); got != id {
+		t.Fatalf("ID changed: %q", got)
+	}
+	if got := ModelRow(id, details, 80); got != id+strings.Repeat(" ", 18)+details {
+		t.Fatalf("unexpected wide layout: %q", got)
+	}
+	got := ModelRow(id, details, 15)
+	if !strings.HasPrefix(got, id+"\n  ") || strings.Join(strings.Fields(got), " ") != id+" "+details {
+		t.Fatalf("lost model details: %q", got)
+	}
+	for _, line := range strings.Split(got, "\n") {
+		if ansi.StringWidth(line) > 15 {
+			t.Fatalf("row overflow: %q", line)
+		}
+	}
+}
+
+func TestHasDistinctOutputRequiresAnEntireDuplicate(t *testing.T) {
+	for _, test := range []struct {
+		message, output string
+		distinct        bool
+	}{
+		{"compile failed:\nSyntaxError\n", "SyntaxError", false},
+		{"exit 1", "exit 1", false},
+		{"exit 1", "", false},
+		{"exit 1", "1", true},
+		{"exit 1", "AssertionError: 5 != 0", true},
+	} {
+		if HasDistinctOutput(test.message, test.output) != test.distinct {
+			t.Errorf("incorrect output detection for %+v", test)
+		}
+	}
+}
 
 func TestDuration(t *testing.T) {
 	tests := []struct {

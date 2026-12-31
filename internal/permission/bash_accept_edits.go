@@ -142,11 +142,8 @@ func approvedBashEditTargets(ctx context.Context, args map[string]any, workDir s
 }
 
 func isAutoAcceptedBashPath(path string, roots []string, regularOnly, allowRoot bool) bool {
-	for _, component := range strings.Split(filepath.ToSlash(path), "/") {
-		switch strings.ToLower(component) {
-		case ".git", ".claude", ".gokin", ".vscode", ".idea", ".github", ".gitmodules", ".mcp.json", "claude.md", "agents.md":
-			return false
-		}
+	if protectedEditComponent(path) != "" {
+		return false
 	}
 	resolved, err := resolvePermissionPath(path)
 	if err != nil || resolved != path {

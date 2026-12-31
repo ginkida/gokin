@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"gokin/internal/client"
 	"gokin/internal/hooks"
 	"gokin/internal/skills"
@@ -36,6 +38,9 @@ type skillForkDispatcher struct {
 type forkedSkill struct {
 	skill          skills.Skill
 	rendered       string
+	prompt         string
+	toolUseID      string
+	forUser        bool
 	grants, denies []string
 }
 
@@ -120,7 +125,7 @@ func skillAgentType(name string) string {
 	}
 }
 
-func (t *SkillTool) executeFork(ctx context.Context, skill skills.Skill, arguments string, values []string) (ToolResult, error) {
+func (t *SkillTool) executeFork(ctx context.Context, skill skills.Skill, arguments string, values []string, forUser bool) (ToolResult, error) {
 	dispatcher, ok := ctx.Value(skillForkDispatcherKey{}).(skillForkDispatcher)
 	if !ok || dispatcher.registry == nil || dispatcher.invoke == nil {
 		return NewErrorResult("forked skills require an owning task dispatcher"), nil
@@ -207,7 +212,13 @@ func (t *SkillTool) executeFork(ctx context.Context, skill skills.Skill, argumen
 	if len(rendered) > skills.MaxRenderedSkillBytes {
 		return NewErrorResult("forked skill exceeds the rendered delivery limit"), nil
 	}
-	seed := forkedSkill{skill: skill, rendered: rendered, denies: append(t.ActivePermissionDenies(), skill.DisallowedTools...)}
+	toolUseID := hooks.RuntimeInfoFromContext(ctx).ToolUseID
+	if forUser {
+		toolUseID = "forked-command-" + uuid.NewString()
+	}
+	seed := forkedSkill{skill: skill, rendered: rendered, prompt: skillPayloadRedactor.Redact(body),
+		toolUseID: toolUseID, forUser: forUser,
+		denies: append(t.ActivePermissionDenies(), skill.DisallowedTools...)}
 	if skill.PersonalSource() || t.WorkspaceTrusted() {
 		seed.grants = append([]string(nil), skill.AllowedTools...)
 	}

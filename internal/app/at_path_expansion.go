@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"gokin/internal/logging"
+	"gokin/internal/security"
 )
 
 const (
@@ -82,6 +83,7 @@ func (a *App) expandAtReferences(message string) string {
 	seen := make(map[string]bool)
 	total := 0
 	limitHit := false
+	var withheld []string
 
 	for _, token := range atReferenceTokens(message) {
 		if len(refs) >= atRefMaxFiles {
@@ -118,6 +120,13 @@ func (a *App) expandAtReferences(message string) string {
 		info, err := os.Stat(abs)
 		if err != nil || !info.Mode().IsRegular() {
 			continue // missing, dir, device, symlink-to-non-regular
+		}
+		// Reading a credential-like file needs approval. An @-reference must not
+		// send it to the provider without one; the read tool asks for it.
+		if credentialReference(abs) {
+			seen[dedupKey] = true
+			withheld = append(withheld, body)
+			continue
 		}
 
 		// A ranged ref needs more of the file to reach the requested lines; bound
@@ -177,12 +186,18 @@ func (a *App) expandAtReferences(message string) string {
 		refs = append(refs, fileRef{rel: label, content: string(data), truncated: truncated})
 	}
 
-	if len(refs) == 0 {
+	if len(refs) == 0 && len(withheld) == 0 {
 		return message
 	}
 
 	var b strings.Builder
 	b.WriteString(message)
+	for _, path := range withheld {
+		fmt.Fprintf(&b, "\n\n[%s looks like a credential file and was not attached. If its content is needed, call the read tool, which asks the user first.]", path)
+	}
+	if len(refs) == 0 {
+		return b.String()
+	}
 	b.WriteString("\n\n--- Referenced files ---\n")
 	for _, r := range refs {
 		fmt.Fprintf(&b, "\n[file: %s]\n```\n%s", r.rel, r.content)
@@ -198,6 +213,18 @@ func (a *App) expandAtReferences(message string) string {
 		b.WriteString("\n[… reference expansion limit reached; remaining @files omitted]\n")
 	}
 	return b.String()
+}
+
+func credentialReference(path string) bool {
+	if sensitive, _ := security.ClassifySensitivePath(path); sensitive {
+		return true
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	sensitive, _ := security.ClassifySensitivePath(resolved)
+	return sensitive
 }
 
 func atReferenceTokens(message string) []string {

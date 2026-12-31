@@ -82,7 +82,7 @@ func TestObserveProviderStreamPublishesDoneAfterHealthPersistence(t *testing.T) 
 			var observed *StreamingResponse
 			if fallback {
 				fc := &FallbackClient{clients: []Client{&fakeFallbackClientStub{}}, providers: []string{"test-health-publication-fallback"}}
-				observed = fc.proxyStream(t.Context(), "test", []int{0}, 0, source, nil)
+				observed = fc.proxyStream(t.Context(), "test", []int{0}, 0, source, nil, nil)
 			} else {
 				observed = observeProviderStream(t.Context(), "test-health-publication", source)
 			}

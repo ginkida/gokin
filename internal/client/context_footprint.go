@@ -11,6 +11,7 @@ import (
 // ContextFootprint estimates the context prepared by the active transport.
 // It carries only counts and tool names, never prompts or schema bodies.
 type ContextFootprint struct {
+	Provider     string
 	Model        string
 	Instructions int
 	Messages     int
@@ -41,7 +42,7 @@ func (c *AnthropicClient) contextFootprint(history []*genai.Content) ContextFoot
 	c.mu.RUnlock()
 	historyCount, _ := c.estimateTokens(history, model, "", snapshot, nil)
 	report := ContextFootprint{
-		Model: model, Messages: int(historyCount.TotalTokens),
+		Provider: c.GetProvider(), Model: model, Messages: int(historyCount.TotalTokens),
 		Instructions: int(float64(utf8.RuneCountInString(instructions)) / anthropicCharsPerToken(model)),
 	}
 	for _, tool := range c.convertToolsToAnthropicFrom(tools) {
@@ -60,7 +61,7 @@ func (c *OllamaClient) contextFootprint(history []*genai.Content) ContextFootpri
 	c.mu.RLock()
 	model, tools := c.config.Model, c.tools
 	c.mu.RUnlock()
-	report := ContextFootprint{Model: model}
+	report := ContextFootprint{Provider: c.GetProvider(), Model: model}
 	messages := c.convertHistoryToMessages(history, "")
 	if c.NeedsToolCallFallback() {
 		messages = c.convertHistoryForFallback(history, nil)

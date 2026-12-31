@@ -53,6 +53,20 @@ func NewMemoryWriter(workDir string) *MemoryWriter {
 	return &MemoryWriter{workDir: workDir, deleted: make(map[string]bool)}
 }
 
+// dir returns the markdown directory. A repository can commit .gokin or
+// .gokin/loops as a link, and writing or deleting through it would reach files
+// outside the workspace.
+func (w *MemoryWriter) dir() (string, error) {
+	dir := w.workDir
+	for _, name := range []string{".gokin", "loops"} {
+		dir = filepath.Join(dir, name)
+		if info, err := os.Lstat(dir); err == nil && !info.IsDir() {
+			return "", fmt.Errorf("loops memory: %s is not a real directory; replace it with one to keep loop logs", dir)
+		}
+	}
+	return dir, nil
+}
+
 // WriteLoop renders the loop's full state as markdown and atomically
 // writes it to <workDir>/.gokin/loops/<loop_id>.md. Idempotent — safe
 // to call repeatedly with the same loop (each call regenerates the
@@ -80,7 +94,10 @@ func (w *MemoryWriter) WriteLoop(l *Loop) error {
 		// The loop was removed concurrently — don't resurrect its markdown.
 		return nil
 	}
-	dir := filepath.Join(w.workDir, ".gokin", "loops")
+	dir, err := w.dir()
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("loops memory: create dir: %w", err)
 	}
@@ -107,8 +124,11 @@ func (w *MemoryWriter) DeleteLoop(loopID string) error {
 	// Tombstone the id so a WriteLoop that raced this remove (a still-in-flight
 	// iteration finishing) can't recreate the file after we delete it.
 	w.deleted[loopID] = true
-	path := filepath.Join(w.workDir, ".gokin", "loops", loopID+".md")
-	err := os.Remove(path)
+	dir, err := w.dir()
+	if err != nil {
+		return err
+	}
+	err = os.Remove(filepath.Join(dir, loopID+".md"))
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("loops memory: delete %s: %w", loopID, err)
 	}

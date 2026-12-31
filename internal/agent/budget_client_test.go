@@ -482,3 +482,64 @@ func TestRunnerBindsPlannerAndReflectorToMeteredAgentClient(t *testing.T) {
 		t.Fatal("planner retained prototype reflector instead of metered agent reflector")
 	}
 }
+
+type namedProviderClient struct {
+	*testkit.MockClient
+	provider string
+}
+
+func (c *namedProviderClient) GetProvider() string { return c.provider }
+
+func TestSubAgentBudgetNeverReachesUnpricedFallback(t *testing.T) {
+	outage := &client.HTTPError{StatusCode: 503, Message: "service unavailable"}
+	for _, budget := range []float64{0, 1} {
+		primary := &namedProviderClient{testkit.NewMockClient().EnqueueStartupError(outage), "glm"}
+		primary.SetModel("glm-5.2")
+		// A subscription provider has no tariff, whatever its model ID says.
+		fallback := &namedProviderClient{testkit.NewMockClient().EnqueueText("served"), "kimi"}
+		fallback.SetModel("glm-5.2")
+		chain, err := client.NewFallbackClient([]client.Client{primary, fallback}, []string{"glm", "kimi"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := t.Context()
+		if budget > 0 {
+			ctx = tools.ContextWithMaxBudgetUSD(ctx, budget)
+		}
+		stream, err := newInvocationBudgetClient(chain).SendMessageWithHistory(ctx, nil, "work")
+		if err == nil {
+			_, err = stream.CollectContext(ctx)
+		}
+		if budget == 0 {
+			if err != nil || len(fallback.Calls()) != 1 {
+				t.Fatalf("fallback without a budget: calls=%d err=%v", len(fallback.Calls()), err)
+			}
+		} else if len(fallback.Calls()) != 0 || !errors.Is(err, outage) {
+			t.Fatalf("budgeted fallback: calls=%d err=%v", len(fallback.Calls()), err)
+		}
+	}
+}
+
+func TestSubAgentBudgetUsesPricedProviderBehindUnpricedOne(t *testing.T) {
+	// Health ordering can put a provider without a tariff first.
+	unpriced := &namedProviderClient{testkit.NewMockClient(), "kimi"}
+	priced := &namedProviderClient{testkit.NewMockClient().EnqueueText("served"), "glm"}
+	priced.SetModel("glm-5.2")
+	chain, err := client.NewFallbackClient([]client.Client{unpriced, priced}, []string{"kimi", "glm"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := tools.ContextWithMaxBudgetUSD(t.Context(), 1)
+	wrapped := client.WithRequestSettings(newInvocationBudgetClient(chain), func() client.RequestSettings { return client.RequestSettings{} })
+	if !client.HasPricedCandidate(wrapped, newInvocationBudgetClientWithCalculator(chain, defaultInvocationCostCalculator).priced) {
+		t.Error("wrappers hide the priced candidate")
+	}
+	stream, err := wrapped.SendMessageWithHistory(ctx, nil, "work")
+	if err != nil {
+		t.Fatalf("a priced provider was available: %v", err)
+	}
+	response, err := stream.CollectContext(ctx)
+	if err != nil || response.Text != "served" || len(unpriced.Calls()) != 0 {
+		t.Fatalf("response=%+v unpriced calls=%d err=%v", response, len(unpriced.Calls()), err)
+	}
+}

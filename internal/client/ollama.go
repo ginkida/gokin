@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"gokin/internal/security"
 	"gokin/internal/toolschema"
 
+	"github.com/google/uuid"
 	"github.com/ollama/ollama/api"
 	"google.golang.org/genai"
 )
@@ -38,6 +40,7 @@ type OllamaConfig struct {
 type OllamaClient struct {
 	toolschema.Publisher
 	client            *api.Client
+	closeIdle         func()
 	config            OllamaConfig
 	tools             []*genai.Tool
 	rateLimiter       RateLimiter
@@ -114,25 +117,26 @@ func NewOllamaClient(config OllamaConfig) (*OllamaClient, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP client: %w", err)
 	}
-	// Set ResponseHeaderTimeout on the transport
+	// The auth transport signs every request, including redirects. Never
+	// forward credentials, prompts or tool results to another origin.
+	secureClient.CheckRedirect = sameServerRedirects(baseURL)
+	var closeIdle func()
 	if transport, ok := secureClient.Transport.(*http.Transport); ok {
 		transport.ResponseHeaderTimeout = config.HTTPTimeout
+		closeIdle = transport.CloseIdleConnections
 	}
 
-	var httpClient *http.Client
 	if config.APIKey != "" {
 		secureClient.Transport = &authTransport{
 			base:   secureClient.Transport,
 			apiKey: config.APIKey,
 		}
 	}
-	httpClient = secureClient
-
-	// Create Ollama client
-	ollamaClient := api.NewClient(baseURL, httpClient)
+	ollamaClient := api.NewClient(baseURL, secureClient)
 
 	return &OllamaClient{
 		client:               ollamaClient,
+		closeIdle:            closeIdle,
 		config:               config,
 		tools:                make([]*genai.Tool, 0),
 		directHealthTracking: true,
@@ -156,10 +160,7 @@ func (c *OllamaClient) SendMessageWithHistory(ctx context.Context, history []*ge
 
 	// For fallback models, convert FunctionCall/FunctionResponse parts to text
 	if c.NeedsToolCallFallback() {
-		messages = c.convertHistoryForFallback(history, nil)
-		if message != "" {
-			messages = append(messages, api.Message{Role: "user", Content: message})
-		}
+		messages = c.ollamaMessages(history, nil, message, true)
 	} else {
 		messages = c.convertHistoryToMessages(history, message)
 	}
@@ -292,12 +293,8 @@ func (c *OllamaClient) streamChat(ctx context.Context, req *api.ChatRequest) (*S
 				cb.OnRetry(attempt, c.config.MaxRetries, delay, reason)
 			}
 
-			backoffTimer := time.NewTimer(delay)
-			select {
-			case <-backoffTimer.C:
-			case <-ctx.Done():
-				backoffTimer.Stop()
-				return nil, ContextErr(ctx)
+			if err := WaitForRetry(ctx, lastErr, attempt, c.config.MaxRetries, delay); err != nil {
+				return nil, err
 			}
 		}
 
@@ -436,7 +433,7 @@ func (c *OllamaClient) doStreamChat(ctx context.Context, req *api.ChatRequest) (
 			}
 
 			// Convert tool calls
-			for i, tc := range resp.Message.ToolCalls {
+			for _, tc := range resp.Message.ToolCalls {
 				data, err := json.Marshal(tc.Function.Arguments.ToMap())
 				if err != nil {
 					return err
@@ -448,7 +445,7 @@ func (c *OllamaClient) doStreamChat(ctx context.Context, req *api.ChatRequest) (
 				if err := checkToolArgumentRepetition(req.Model, tc.Function.Name, tc.Function.Arguments.ToMap()); err != nil {
 					return err
 				}
-				fc := c.convertOllamaToolCallToGenai(tc, i)
+				fc := c.convertOllamaToolCallToGenai(tc)
 				chunk.FunctionCalls = append(chunk.FunctionCalls, fc)
 			}
 
@@ -594,8 +591,14 @@ func (c *OllamaClient) CountTokens(ctx context.Context, contents []*genai.Conten
 	// Estimate tokens by character count
 	totalChars := 0
 	for _, content := range contents {
+		if content == nil {
+			continue
+		}
 		totalChars += 4 * 4 // role overhead (~4 tokens)
 		for _, part := range content.Parts {
+			if part == nil || part.Thought {
+				continue
+			}
 			if part.Text != "" {
 				totalChars += len(part.Text)
 			}
@@ -723,8 +726,38 @@ func (c *OllamaClient) NeedsToolCallFallback() bool {
 
 // Close closes the client connection.
 func (c *OllamaClient) Close() error {
-	// Ollama client doesn't require explicit close
+	// Discovery uses a short-lived client. Session clones share a transport
+	// and leave its idle connections to the original owner.
+	if c.closeIdle != nil {
+		c.closeIdle()
+	}
 	return nil
+}
+
+// InstalledOllamaModels reads only the selected Ollama server. Never follow a
+// fallback chain or infer a hosted provider from a locally installed tag.
+func InstalledOllamaModels(ctx context.Context, cfg *appconfig.Config) ([]string, error) {
+	if cfg == nil || cfg.ModelProvider() != "ollama" {
+		return nil, fmt.Errorf("Ollama is not the selected provider")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c, err := newOllamaClient(cfg, appconfig.GetProvider("ollama").DefaultModel)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	tags, err := c.ListModels(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list installed Ollama models: %w", err)
+	}
+	for _, tag := range tags {
+		if err := appconfig.ValidateModelSelection("ollama", "", tag); err != nil {
+			return nil, fmt.Errorf("invalid model tag from Ollama: %w", err)
+		}
+	}
+	slices.Sort(tags)
+	return slices.Compact(tags), nil
 }
 
 // ListModels returns a list of available models from the Ollama server.
@@ -806,35 +839,92 @@ func (c *OllamaClient) IsModelAvailable(ctx context.Context, modelName string) (
 	return false, nil
 }
 
-// convertHistoryToMessages converts Gemini history to Ollama messages format.
 func (c *OllamaClient) convertHistoryToMessages(history []*genai.Content, newMessage string) []api.Message {
-	messages := make([]api.Message, 0, len(history)+2)
+	return c.ollamaMessages(history, nil, newMessage, false)
+}
 
-	// Prepend system instruction if set
+func (c *OllamaClient) convertHistoryWithResults(
+	history []*genai.Content, results []*genai.FunctionResponse,
+) []api.Message {
+	return c.ollamaMessages(history, results, "", false)
+}
+
+func (c *OllamaClient) convertHistoryForFallback(
+	history []*genai.Content, results []*genai.FunctionResponse,
+) []api.Message {
+	return c.ollamaMessages(history, results, "", true)
+}
+
+// ollamaMessages serializes a fresh result exactly as it will be replayed.
+// One history entry can contain a batch of results plus a user follow-up.
+func (c *OllamaClient) ollamaMessages(
+	history []*genai.Content, results []*genai.FunctionResponse, prompt string, textTools bool,
+) []api.Message {
 	c.mu.RLock()
-	sysInstruction := c.systemInstruction
-	turnContext := c.turnContext
+	system, turn := c.systemInstruction, c.turnContext
 	c.mu.RUnlock()
-	if sysInstruction != "" {
-		messages = append(messages, api.Message{Role: "system", Content: sysInstruction})
+	messages := make([]api.Message, 0, len(history)+len(results)+2)
+	if system != "" {
+		messages = append(messages, api.Message{Role: "system", Content: system})
 	}
-
-	for _, content := range history {
-		msg := c.convertContentToMessage(content)
-		if msg.Role != "" {
-			messages = append(messages, msg)
+	addResult := func(r *genai.FunctionResponse) {
+		if r == nil {
+			return
 		}
+		text, _ := renderToolResult(r.Response)
+		if textTools {
+			messages = append(messages, api.Message{
+				Role: "user", Content: fmt.Sprintf("Tool result for %s:\n%s", r.Name, text),
+			})
+			return
+		}
+		messages = append(messages, api.Message{Role: "tool", ToolName: r.Name, ToolCallID: r.ID, Content: text})
 	}
 
-	// Add new user message
-	if newMessage != "" {
-		messages = append(messages, api.Message{
-			Role:    "user",
-			Content: newMessage,
-		})
+	lastUser := -1
+	for _, content := range history {
+		if content == nil {
+			continue
+		}
+		for _, part := range content.Parts {
+			if part != nil && part.FunctionResponse != nil {
+				addResult(part.FunctionResponse)
+			}
+		}
+		msg := c.convertContentToMessage(content)
+		if textTools && len(msg.ToolCalls) > 0 {
+			var body strings.Builder
+			body.WriteString(msg.Content)
+			for _, tool := range msg.ToolCalls {
+				if body.Len() > 0 {
+					body.WriteByte('\n')
+				}
+				args, _ := json.Marshal(tool.Function.Arguments.ToMap())
+				fmt.Fprintf(&body, "```json\n{\"tool\": %q, \"args\": %s}\n```", tool.Function.Name, args)
+			}
+			msg.Content, msg.ToolCalls = body.String(), nil
+		}
+		if msg.Role == "" || msg.Content == "" && len(msg.ToolCalls) == 0 {
+			continue
+		}
+		if msg.Role == "user" {
+			lastUser = len(messages)
+		}
+		messages = append(messages, msg)
 	}
-
-	return appendOllamaTurnContext(messages, turnContext)
+	for _, result := range results {
+		addResult(result)
+	}
+	if prompt != "" {
+		lastUser = len(messages)
+		messages = append(messages, api.Message{Role: "user", Content: prompt})
+	}
+	// Keep ephemeral task state on the last real input, even when the
+	// request ends in tool replies (including text-only model fallback).
+	if lastUser >= 0 {
+		appendOllamaTurnContext(messages[:lastUser+1], turn)
+	}
+	return messages
 }
 
 // convertContentToMessage converts a single genai.Content to api.Message.
@@ -856,6 +946,9 @@ func (c *OllamaClient) convertContentToMessage(content *genai.Content) api.Messa
 	var toolCalls []api.ToolCall
 
 	for _, part := range content.Parts {
+		if part == nil || part.Thought {
+			continue
+		}
 		if part.Text != "" {
 			textParts = append(textParts, part.Text)
 		}
@@ -868,136 +961,6 @@ func (c *OllamaClient) convertContentToMessage(content *genai.Content) api.Messa
 	msg.ToolCalls = toolCalls
 
 	return msg
-}
-
-// convertHistoryForFallback converts history for models using text-based tool calling.
-// FunctionCall parts in model messages become plain text, and tool results become user messages.
-func (c *OllamaClient) convertHistoryForFallback(history []*genai.Content, results []*genai.FunctionResponse) []api.Message {
-	messages := make([]api.Message, 0, len(history)+len(results)+1)
-
-	// Prepend system instruction if set
-	c.mu.RLock()
-	sysInstruction := c.systemInstruction
-	turnContext := c.turnContext
-	c.mu.RUnlock()
-	if sysInstruction != "" {
-		messages = append(messages, api.Message{Role: "system", Content: sysInstruction})
-	}
-
-	// Convert history, converting FunctionCall parts to text
-	for _, content := range history {
-		msg := api.Message{}
-
-		switch content.Role {
-		case genai.RoleUser:
-			msg.Role = "user"
-		case genai.RoleModel:
-			msg.Role = "assistant"
-		default:
-			msg.Role = string(content.Role)
-		}
-
-		var textParts []string
-		for _, part := range content.Parts {
-			if part.Text != "" {
-				textParts = append(textParts, part.Text)
-			}
-			// Convert FunctionCall to text representation for fallback models
-			if part.FunctionCall != nil {
-				argsJSON, _ := json.Marshal(part.FunctionCall.Args)
-				textParts = append(textParts, fmt.Sprintf(
-					"```json\n{\"tool\": \"%s\", \"args\": %s}\n```",
-					part.FunctionCall.Name, string(argsJSON)))
-			}
-			// Convert FunctionResponse to text
-			if part.FunctionResponse != nil {
-				var contentStr string
-				if val, ok := part.FunctionResponse.Response["content"].(string); ok {
-					contentStr = val
-				} else {
-					jsonBytes, _ := json.Marshal(part.FunctionResponse.Response)
-					contentStr = string(jsonBytes)
-				}
-				textParts = append(textParts, fmt.Sprintf(
-					"Tool result for %s:\n%s", part.FunctionResponse.Name, contentStr))
-			}
-		}
-
-		msg.Content = strings.Join(textParts, "\n")
-		if msg.Content != "" {
-			messages = append(messages, msg)
-		}
-	}
-
-	// Add new tool results as user messages
-	for _, result := range results {
-		var contentStr string
-		if result.Response != nil {
-			if val, ok := result.Response["content"].(string); ok {
-				contentStr = val
-			} else if data, ok := result.Response["data"]; ok {
-				if jsonBytes, err := json.Marshal(data); err == nil {
-					contentStr = string(jsonBytes)
-				}
-			}
-			if errStr, ok := result.Response["error"].(string); ok && errStr != "" {
-				contentStr = "Error: " + errStr
-			}
-		}
-		if contentStr == "" {
-			contentStr = "Operation completed"
-		}
-
-		messages = append(messages, api.Message{
-			Role:    "user",
-			Content: fmt.Sprintf("Tool result for %s:\n%s", result.Name, contentStr),
-		})
-	}
-
-	return appendOllamaTurnContext(messages, turnContext)
-}
-
-// convertHistoryWithResults converts history with function results to messages.
-func (c *OllamaClient) convertHistoryWithResults(history []*genai.Content, results []*genai.FunctionResponse) []api.Message {
-	messages := make([]api.Message, 0, len(history)+len(results))
-
-	// Convert history
-	for _, content := range history {
-		msg := c.convertContentToMessage(content)
-		if msg.Role != "" {
-			messages = append(messages, msg)
-		}
-	}
-
-	// Add tool results as separate messages
-	for _, result := range results {
-		// Extract content from response
-		var contentStr string
-		if result.Response != nil {
-			if val, ok := result.Response["content"].(string); ok {
-				contentStr = val
-			} else if data, ok := result.Response["data"]; ok {
-				if jsonBytes, err := json.Marshal(data); err == nil {
-					contentStr = string(jsonBytes)
-				}
-			}
-			if errStr, ok := result.Response["error"].(string); ok && errStr != "" {
-				contentStr = "Error: " + errStr
-			}
-		}
-		if contentStr == "" {
-			contentStr = "Operation completed"
-		}
-
-		messages = append(messages, api.Message{
-			Role:       "tool",
-			Content:    contentStr,
-			ToolName:   result.Name,
-			ToolCallID: result.ID,
-		})
-	}
-
-	return messages
 }
 
 // convertToolsToOllamaFrom converts the given genai tools to Ollama api.Tool format.
@@ -1052,14 +1015,12 @@ func (c *OllamaClient) convertToolsToOllamaFrom(genaiTools []*genai.Tool) []api.
 }
 
 // convertOllamaToolCallToGenai converts Ollama tool call to genai.FunctionCall.
-func (c *OllamaClient) convertOllamaToolCallToGenai(tc api.ToolCall, index int) *genai.FunctionCall {
-	// Use Ollama's ID if available, otherwise generate from index
+func (c *OllamaClient) convertOllamaToolCallToGenai(tc api.ToolCall) *genai.FunctionCall {
+	// Indexes restart in each stream and can be zero for every chunk.
+	// Assign the ID once, before history and tool results are paired.
 	id := tc.ID
 	if id == "" {
-		id = fmt.Sprintf("call_%d", index)
-		if tc.Function.Index > 0 {
-			id = fmt.Sprintf("call_%d", tc.Function.Index)
-		}
+		id = "call_" + uuid.NewString()
 	}
 	return &genai.FunctionCall{
 		ID:   id,

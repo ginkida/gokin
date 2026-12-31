@@ -539,9 +539,20 @@ func TestArgumentSuggestions_WideTerminalNavigationKeepsDropdown(t *testing.T) {
 	if m.suggestionIndex != 2 {
 		t.Fatalf("suggestionIndex = %d, want 2 after two downs", m.suggestionIndex)
 	}
-	// And Enter still selects the highlighted provider.
+	// Enter selects the highlighted provider, including the fourth row.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if got := m.Value(); got != "/provider kimi" {
+		t.Fatalf("Enter after navigation inserted %q, want /provider kimi", got)
+	}
+	m.textarea.SetValue("/provider ")
+	if !m.updateArgumentSuggestions("/provider ") {
+		t.Fatal("could not reopen provider suggestions")
+	}
+	for range 3 {
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	}
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if got := m.Value(); got != "/provider ollama" {
-		t.Fatalf("Enter after navigation inserted %q, want /provider ollama", got)
+		t.Fatalf("Enter on last row inserted %q, want /provider ollama", got)
 	}
 }

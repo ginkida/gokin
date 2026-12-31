@@ -165,8 +165,8 @@ func NewContextManager(
 		if cfg.SummarizationRatio > 0 {
 			summaryStrategy.TargetRatio = cfg.SummarizationRatio
 		}
-		if cfg.MaxInputTokens > 0 {
-			summaryStrategy.MaxHistorySize = cfg.MaxInputTokens / 2000 // Rough estimate
+		if limit := cfg.InputWindow(tokenCounter.provider, tokenCounter.model); limit > 0 {
+			summaryStrategy.MaxHistorySize = max(1, limit/2000) // Rough estimate
 		}
 	}
 
@@ -1294,21 +1294,9 @@ func (m *ContextManager) IncrementalCompact(ctx context.Context) error {
 	return nil
 }
 
-// EmergencyTruncate performs hard truncation of history when token count exceeds the model limit.
-// Unlike summarization, this is synchronous and guaranteed to fit within budget.
-//
-// Strategy: keep first 2 messages (system context) + a recent tail (continuity)
-// + the highest-IMPORTANCE messages rescued from the older region that the
-// recent-tail cut would otherwise drop wholesale. Pre-v0.86.6 this was
-// recency-only — an old-but-critical tool result or error was discarded purely
-// for being old, even though the budget had room. Now a slice of the budget is
-// reserved to rescue scored middle messages (errors/edits/tool results rank
-// highest via MessageScorer), so the survivor set is "recent + important", not
-// just "recent". Mirrors the agent's forceCompactViaTruncation intent while
-// keeping the emergency path's budget guarantee (it fires precisely because we
-// blew the limit, so it must produce a result that fits).
-// EmergencyTruncate retains the legacy count-only API. Request paths should
-// use EmergencyTruncateWithContext to propagate cancellation and hook refusal.
+// EmergencyTruncate retains the legacy API reporting the net message count.
+// Request paths should use RecoverByTruncation for the token reduction,
+// cancellation and hook refusal.
 func (m *ContextManager) EmergencyTruncate() int {
 	ctx := m.ctx
 	if ctx == nil {
@@ -1324,27 +1312,38 @@ func (m *ContextManager) EmergencyTruncate() int {
 // EmergencyTruncateWithContext honors PreCompact even when no model-backed
 // summary can fit. Hard truncation generates no summary and emits no PostCompact.
 func (m *ContextManager) EmergencyTruncateWithContext(ctx context.Context) (int, error) {
+	result, err := m.RecoverByTruncation(ctx)
+	return result.Removed, err
+}
+
+// RecoverByTruncation reports a token reduction even when a reminder
+// replaces one oversized input and the message count stays the same.
+func (m *ContextManager) RecoverByTruncation(ctx context.Context) (ContextRecoveryResult, error) {
 	ctx, cancel := m.compactionContext(ctx)
 	defer cancel()
 	ctx = context.WithValue(ctx, compactionRequestKey{}, struct{}{})
 	return m.emergencyTruncate(ctx, nil, nil)
 }
 
-func (m *ContextManager) emergencyTruncate(ctx context.Context, prepared *compactionHookRun, expectedVersion *int64) (int, error) {
+func (m *ContextManager) emergencyTruncate(
+	ctx context.Context, prepared *compactionHookRun, expectedVersion *int64,
+) (ContextRecoveryResult, error) {
+	var result ContextRecoveryResult
 	history, historyVersion, sessionID := m.session.GetHistoryWithIdentity()
 	if expectedVersion != nil && historyVersion != *expectedVersion {
-		return 0, nil
+		return result, nil
 	}
 	if len(history) <= 4 {
-		return 0, nil
+		return result, nil
 	}
 
 	targetTokens := int(float64(m.tokenCounter.GetLimits().MaxInputTokens) * 0.7)
 
 	// Nothing to do if the whole conversation already fits the budget. (Counts
 	// preserved too, since those messages are also kept against the budget.)
-	if EstimateContentsTokens(history) <= targetTokens {
-		return 0, nil
+	beforeTokens := EstimateContentsTokens(history)
+	if beforeTokens <= targetTokens {
+		return result, nil
 	}
 
 	run := prepared
@@ -1352,90 +1351,37 @@ func (m *ContextManager) emergencyTruncate(ctx context.Context, prepared *compac
 		var err error
 		run, err = m.beginCompactionHooks(ctx, sessionID)
 		if err != nil {
-			return 0, err
+			return result, err
 		}
 		defer run.close()
 	}
 	if run.event.SessionID != sessionID {
-		return 0, ErrCompactionSessionChanged
+		return result, ErrCompactionSessionChanged
 	}
 	ctx = run.ctx
 	_, currentVersion, currentID := m.session.GetHistoryWithIdentity()
 	if currentID != sessionID {
-		return 0, ErrCompactionSessionChanged
+		return result, ErrCompactionSessionChanged
 	}
 	if currentVersion != historyVersion {
-		return 0, nil
+		return result, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return result, err
 	}
 
-	// Always preserve first 2 messages (system/greeting) and build from the end.
-	preserved := history[:2]
-	tail := history[2:]
-
-	// Budget split: the recent tail gets the bulk (continuity matters most for
-	// resuming the task); reserve ~25% of the remaining budget to rescue the
-	// most important older messages that recency alone would drop.
-	budget := max(0, targetTokens-EstimateContentsTokens(preserved))
-	rescueBudget := budget / 4
-	recencyBudget := budget - rescueBudget
-
-	// Scan from newest to oldest within the recency budget, accumulating until
-	// the next message would overflow it.
-	tailTokens := 0
-	cutoff := len(tail)
-	for i := len(tail) - 1; i >= 0; i-- {
-		msgTokens := EstimateContentsTokens([]*genai.Content{tail[i]})
-		if tailTokens+msgTokens > recencyBudget {
-			cutoff = i + 1
-			break
-		}
-		tailTokens += msgTokens
-	}
-
-	// Adjust boundary so FunctionCall/FunctionResponse pairs are not split
-	cutoff = AdjustBoundaryForToolPairs(tail, cutoff)
-
-	recencyTail := tail[cutoff:]
-	dropped := tail[:cutoff]
-
-	// Rescue the highest-importance messages from the dropped region within the
-	// reserved budget, returned in chronological order.
-	rescued := m.selectImportantWithinBudget(dropped, rescueBudget)
-
-	// Re-grounding: emergency truncation keeps only history[:2] + the rescued
-	// middle + the recent tail, so the original task (~history[2]) and the
-	// working file-set may get dropped — the model then drifts off-task. Splice
-	// a concise re-grounding note where the task used to sit so it survives.
-	regrounding := m.buildRegroundingNote(history)
-
-	newHistory := make([]*genai.Content, 0, len(preserved)+1+len(rescued)+len(recencyTail))
-	newHistory = append(newHistory, preserved...)
-	if regrounding != nil {
-		newHistory = append(newHistory, regrounding)
-	}
-	newHistory = append(newHistory, rescued...)
-	newHistory = append(newHistory, recencyTail...)
-
-	// Rescued messages are non-contiguous picks, so a rescued FunctionResponse
-	// whose FunctionCall wasn't rescued (or vice versa) would be orphaned —
-	// strict providers 400 on that. Prune orphaned tool parts as a final pass.
-	newHistory = pruneOrphanedToolParts(newHistory)
-
-	carryAt := len(preserved)
-	if regrounding != nil {
-		carryAt++
+	newHistory, carryAt := m.emergencyWindow(history, targetTokens)
+	if len(newHistory) == 0 {
+		return result, nil
 	}
 	committedHistory, committed, err := m.commitCompaction(ctx, newHistory, historyVersion, carryAt, "Emergency Truncation")
 	if err != nil {
 		logging.Warn("emergency truncation failed", "error", err)
 		m.notifyOptimizeFailed("emergency truncation", err)
-		return 0, err
+		return result, err
 	}
 	if !committed {
-		return 0, nil
+		return result, nil
 	}
 	newHistory = committedHistory
 
@@ -1461,26 +1407,21 @@ func (m *ContextManager) emergencyTruncate(ctx context.Context, prepared *compac
 		m.OnCompact(oldTokensEstimate, tokens, removed, "Emergency Truncation (Limits hit)")
 	}
 
-	return removed, nil
+	return ContextRecoveryResult{Changed: tokens < beforeTokens, Removed: removed}, nil
 }
 
 // buildRegroundingNote synthesizes a compact reminder of the original task and
 // the working file-set, injected after a hard truncation so the model keeps the
 // thread. Returns nil when no task message is found (nothing useful to say).
 func (m *ContextManager) buildRegroundingNote(history []*genai.Content) *genai.Content {
-	// Original task = the first non-empty user message in the conversation.
-	task := ""
-	for _, c := range history {
-		if c == nil || c.Role != genai.RoleUser {
-			continue
+	var task string
+	for _, message := range history {
+		if isRegroundingNote(message) {
+			// Only the reminder survives when the original input was too
+			// large. Keep it ahead of later, narrower follow-up instructions.
+			return message
 		}
-		for _, p := range c.Parts {
-			if p != nil && strings.TrimSpace(p.Text) != "" {
-				task = p.Text
-				break
-			}
-		}
-		if task != "" {
+		if task = instructionText(message); task != "" {
 			break
 		}
 	}
@@ -1492,8 +1433,7 @@ func (m *ContextManager) buildRegroundingNote(history []*genai.Content) *genai.C
 	}
 
 	var sb strings.Builder
-	sb.WriteString("[Context was truncated to fit the model's limit — re-grounding so you keep the thread.]\n\n")
-	sb.WriteString("Original task: ")
+	sb.WriteString(regroundingPrefix)
 	sb.WriteString(task)
 
 	if files := m.GetKeyFiles(); len(files) > 0 {
@@ -1507,69 +1447,6 @@ func (m *ContextManager) buildRegroundingNote(history []*genai.Content) *genai.C
 	sb.WriteString("\n\nContinue from where you left off. Re-read a file if you need its current contents.")
 
 	return genai.NewContentFromText(sb.String(), genai.RoleUser)
-}
-
-// selectImportantWithinBudget ranks the given messages by importance
-// (MessageScorer: errors/system → Critical, edits → High, verbose reads → Low)
-// and greedily keeps the highest-scored ones whose token cost fits the budget,
-// returning them in chronological order so the spliced history stays ordered.
-// Used by EmergencyTruncate to rescue valuable older messages instead of
-// dropping the whole middle by age. Returns nil when there's no budget, no
-// scorer, or no messages.
-func (m *ContextManager) selectImportantWithinBudget(msgs []*genai.Content, budget int) []*genai.Content {
-	if budget <= 0 || len(msgs) == 0 || m.messageScorer == nil {
-		return nil
-	}
-
-	type scoredMsg struct {
-		idx    int
-		score  float64
-		tokens int
-		msg    *genai.Content
-	}
-
-	items := make([]scoredMsg, 0, len(msgs))
-	for i, msg := range msgs {
-		if msg == nil {
-			continue
-		}
-		s := m.messageScorer.ScoreMessage(msg)
-		items = append(items, scoredMsg{
-			idx:    i,
-			score:  float64(s.Priority) + s.Score,
-			tokens: EstimateContentsTokens([]*genai.Content{msg}),
-			msg:    msg,
-		})
-	}
-
-	// Highest score first; stable on original index for ties.
-	sort.SliceStable(items, func(a, b int) bool {
-		if items[a].score != items[b].score {
-			return items[a].score > items[b].score
-		}
-		return items[a].idx < items[b].idx
-	})
-
-	picked := make([]scoredMsg, 0, len(items))
-	used := 0
-	for _, it := range items {
-		if used+it.tokens > budget {
-			continue // try a smaller one — a single huge message shouldn't block the rest
-		}
-		used += it.tokens
-		picked = append(picked, it)
-	}
-
-	// Restore chronological order for splicing.
-	sort.SliceStable(picked, func(a, b int) bool {
-		return picked[a].idx < picked[b].idx
-	})
-
-	out := make([]*genai.Content, 0, len(picked))
-	for _, it := range picked {
-		out = append(out, it.msg)
-	}
-	return out
 }
 
 // Close cancels the lifecycle context, stopping any background goroutines.

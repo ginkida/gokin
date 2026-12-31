@@ -100,7 +100,7 @@ func (a *Agent) recordToolExecution(toolName string, args map[string]any, result
 		}
 		a.filesChanged = donegate.NormalizeTouchedPaths(a.workDir, append(a.filesChanged, written...))
 	}
-	if !observed && (!result.Success || !donegate.IsMutationTool(toolName)) || observed && len(tools.WrittenPathsFromResult(result)) == 0 && !tools.FilesChangedPartial(result) {
+	if !observed && (!result.Success || !donegate.ConfirmsMutation(a.workDir, toolName, result)) || observed && len(tools.WrittenPathsFromResult(result)) == 0 && !tools.FilesChangedPartial(result) {
 		return
 	}
 	// Every successful mutation bumps the generation — including a re-edit of
@@ -146,12 +146,14 @@ func (a *Agent) mutationGeneration() int {
 }
 
 // runDoneGateAtBreak evaluates the done-gate when the agent is about to
-// finish. fixes counts injected fix turns; checkedAtGen remembers the mutation
+// finish. repairs tracks failed checks and attempted fixes, while checkedAtGen remembers the mutation
 // generation at the last PASSING run so a later break with no new mutations
 // (e.g. after a claim-correction turn that only re-read files) doesn't re-run
 // the same checks — while a re-edit of an already-touched file still bumps the
 // generation and forces a re-check.
-func (a *Agent) runDoneGateAtBreak(ctx context.Context, prompt string, output *strings.Builder, fixes *int, checkedAtGen *int) (agentGateOutcome, error) {
+func (a *Agent) runDoneGateAtBreak(
+	ctx context.Context, prompt string, output *strings.Builder, repairs *donegate.RepairState, checkedAtGen *int,
+) (agentGateOutcome, error) {
 	policy := a.doneGatePolicySnapshot()
 	if policy == nil || !policy.Enabled {
 		return agentGateSkipped, nil
@@ -189,6 +191,7 @@ func (a *Agent) runDoneGateAtBreak(ctx context.Context, prompt string, output *s
 		return ok && tools.PreflightToolPermission(ctx, a.permissions, a.registry, a.hooks, tool, args, a.workDir)
 	})
 	checks := donegate.BuildChecks(reg, a.workDir, prompt, toolsUsed, profile, *policy)
+	checks = repairs.IncludeRechecks(a.workDir, checks)
 	if len(checks) == 0 {
 		return agentGateSkipped, nil
 	}
@@ -209,38 +212,32 @@ func (a *Agent) runDoneGateAtBreak(ctx context.Context, prompt string, output *s
 		return agentGateSkipped, nil
 	}
 	if donegate.Passed(results) {
+		repairs.ClearFailures()
 		*checkedAtGen = gen
 		logging.Info("sub-agent done-gate passed",
-			"agent_id", a.ID, "checks", len(results), "fix_turns", *fixes)
+			"agent_id", a.ID, "checks", len(results), "fix_turns", repairs.Attempts)
 		return agentGatePassed, nil
 	}
 
-	var failed []donegate.Result
-	for _, r := range results {
-		if !r.Success {
-			failed = append(failed, r)
-		}
-	}
-
 	maxFixes := agentDoneGateMaxFixes(policy)
-	if *fixes >= maxFixes {
+	failed, reason := repairs.Next(results, gen, maxFixes)
+	if reason != "" {
 		marker := fmt.Sprintf(
-			"\n[done-gate] verification checks are still failing after %d fix attempt(s): %s\n",
-			*fixes, donegate.FormatFailedSummary(failed, 3))
+			"\n[done-gate] verification checks are still failing after %d fix attempt(s): %s (%s)\n",
+			repairs.Attempts, donegate.FormatFailedSummary(results, 3), reason)
 		output.WriteString(marker)
 		a.safeOnText(marker)
-		logging.Warn("sub-agent done-gate: fix budget exhausted, finishing with failure marker",
-			"agent_id", a.ID, "failed_checks", len(failed), "fix_turns", *fixes)
+		logging.Warn("sub-agent done-gate: stopping auto-fix",
+			"agent_id", a.ID, "reason", reason, "fix_turns", repairs.Attempts)
 		return agentGateExhausted, nil
 	}
 
-	*fixes++
-	fixPrompt := donegate.BuildFixPrompt(prompt, failed, *fixes, maxFixes)
+	fixPrompt := donegate.BuildFixPrompt(prompt, failed, repairs.Attempts, maxFixes)
 	a.stateMu.Lock()
 	a.history = append(a.history, genai.NewContentFromText(fixPrompt, genai.RoleUser))
 	a.stateMu.Unlock()
 	logging.Info("sub-agent done-gate: checks failed, fix turn injected",
-		"agent_id", a.ID, "failed_checks", len(failed), "attempt", *fixes, "max", maxFixes)
+		"agent_id", a.ID, "reason", reason, "attempt", repairs.Attempts, "max", maxFixes)
 	return agentGateFixInjected, nil
 }
 

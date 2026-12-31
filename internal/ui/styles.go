@@ -374,10 +374,8 @@ func DefaultStyles() *Styles {
 
 		Input: lipgloss.NewStyle().
 			BorderStyle(lipgloss.RoundedBorder()).
-			// Quiet neutral frame (not the loud violet brand accent) so the input
-			// box doesn't dominate every idle frame — the model's prose, and the
-			// violet › prompt, are the focus (CC keeps the input border subtle).
 			BorderForeground(ColorDim).
+			BorderLeftForeground(ColorPrimary).
 			Padding(0, 1),
 
 		Viewport: lipgloss.NewStyle().

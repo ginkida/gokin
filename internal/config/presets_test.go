@@ -46,6 +46,7 @@ func TestApplyPreset(t *testing.T) {
 func TestApplyPresetTemperature(t *testing.T) {
 	cases := map[string]float32{
 		"coding":   1.0, // glm-5.3 provider recommendation
+		"kimi":     1.0,
 		"deepseek": 0.6,
 		"glm":      1.0,
 		"ollama":   0.7,
@@ -63,6 +64,7 @@ func TestApplyPresetMaxTokens(t *testing.T) {
 	cases := map[string]int32{
 		"coding":   65536, // glm-5.3 default coding cap (headroom)
 		"fast":     65536,
+		"kimi":     65536,
 		"deepseek": 16384,
 		"glm":      131072,
 		"ollama":   4096,
@@ -93,9 +95,9 @@ func TestIsValidPreset(t *testing.T) {
 
 func TestListPresets(t *testing.T) {
 	presets := ListPresets()
-	// Seven presets: coding, fast, balanced, creative, glm, deepseek, ollama.
-	if len(presets) != 7 {
-		t.Errorf("len(ListPresets) = %d, want 7", len(presets))
+	// Four task presets and one preset per provider.
+	if len(presets) != 8 {
+		t.Errorf("len(ListPresets) = %d, want 8", len(presets))
 	}
 	for _, p := range presets {
 		if !IsValidPreset(p) {
@@ -105,8 +107,8 @@ func TestListPresets(t *testing.T) {
 }
 
 func TestPresetCount(t *testing.T) {
-	if len(ModelPresets) != 7 {
-		t.Errorf("len(ModelPresets) = %d, want 7", len(ModelPresets))
+	if len(ModelPresets) != 8 {
+		t.Errorf("len(ModelPresets) = %d, want 8", len(ModelPresets))
 	}
 }
 
@@ -114,6 +116,7 @@ func TestProviderDefaultPreset(t *testing.T) {
 	cases := map[string]string{
 		"glm":      "glm",
 		"deepseek": "deepseek",
+		"kimi":     "kimi",
 		"ollama":   "ollama",
 		"unknown":  "", // unrecognised providers must not auto-apply
 		"":         "",

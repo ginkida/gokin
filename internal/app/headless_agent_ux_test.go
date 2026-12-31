@@ -256,11 +256,14 @@ func TestHeadlessDelegatedCapabilityCeilingRemainsTerminal(t *testing.T) {
 	task.SetRunner(&agentRunnerAdapter{runner: runner})
 	task.SetAgentTypeProvider(types)
 	model.EnqueueToolCall("task", map[string]any{"prompt": "Write forbidden.txt.", "subagent_type": "general", "max_turns": 5}).
-		EnqueueToolCall("write", map[string]any{"file_path": path, "content": "forbidden"}).EnqueueText("Denied.").EnqueueText("Finished.")
+		EnqueueToolCall("write", map[string]any{"file_path": path, "content": "forbidden"})
 	ctx := tools.ContextWithToolCapabilityCeiling(t.Context(), []string{"task", "read"})
 	result, err := application.RunHeadlessWithOptions(ctx, "Delegate work.", HeadlessOptions{Stdout: io.Discard, Stderr: io.Discard, NoSelfReview: true})
 	if err == nil || result.Status != "policy_blocked" || len(result.PermissionDenials) != 0 {
 		t.Fatalf("ceiling was demoted to ordinary denial: %+v %v", result, err)
+	}
+	if calls := len(model.Calls()); calls != 2 {
+		t.Fatalf("expected one parent and one child request, got %d", calls)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("forbidden file was written: %v", err)

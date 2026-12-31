@@ -311,11 +311,11 @@ func (m Model) settingsListRowBudget(hasMeta, hasSafety, bordered bool) int {
 		return 10
 	}
 	compact := m.height < 18
-	fixedRows := 1 // title
+	fixedRows := 2 // title and persistent status bar
 	if !compact {
 		fixedRows++ // breathing row after title
 	}
-	if hasMeta {
+	if hasMeta && !compact {
 		fixedRows++
 	}
 	if hasSafety {
@@ -324,7 +324,7 @@ func (m Model) settingsListRowBudget(hasMeta, hasSafety, bordered bool) int {
 	if (hasMeta || hasSafety) && !compact {
 		fixedRows++
 	}
-	if len(m.settingsItems) > 0 {
+	if m.showSettingDescription(compact) {
 		fixedRows++ // selected item description
 		if !compact {
 			fixedRows++ // breathing row before description
@@ -414,6 +414,14 @@ func (m Model) settingsPrimaryActionReadable() bool {
 	return promptPrimaryActionGeometryReadable(m.width, m.height, minHeight)
 }
 
+func (m Model) showSettingDescription(compact bool) bool {
+	if len(m.settingsItems) == 0 {
+		return false
+	}
+	item := m.settingsItems[min(max(m.settingsCursor, 0), len(m.settingsItems)-1)]
+	return !compact || strings.TrimSpace(item.Desc) != ""
+}
+
 // renderSettings draws the settings modal.
 func (m Model) renderSettings() string {
 	var b strings.Builder
@@ -425,7 +433,13 @@ func (m Model) renderSettings() string {
 	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(ColorPrimary)
 	subtitleStyle := lipgloss.NewStyle().Foreground(ColorDim).Italic(true)
 
+	hasMeta := m.settingsModel != "" || m.settingsProvider != ""
 	header := titleStyle.Render("Settings") + "  " + subtitleStyle.Render("/settings")
+	if compact && hasMeta {
+		label := strings.TrimSpace(providerShortName(m.settingsProvider) + " " + safeKeyEntryText(m.settingsModel))
+		header = titleStyle.Render("Settings") + "  " +
+			subtitleStyle.Render(truncateForWidth(label, max(1, contentWidth-10)))
+	}
 	b.WriteString(fitPanelContent(header, contentWidth))
 	if compact {
 		b.WriteString("\n")
@@ -437,8 +451,7 @@ func (m Model) renderSettings() string {
 	// one place that surfaces the whole picture. Permissions and sandbox are
 	// independent toggles; their combined effect must not be inferred from two
 	// distant on/off rows.
-	hasMeta := m.settingsModel != "" || m.settingsProvider != ""
-	if hasMeta {
+	if hasMeta && !compact {
 		hdr := lipgloss.NewStyle().Foreground(ColorMuted)
 		model := safeKeyEntryText(m.settingsModel)
 		if model == "" {
@@ -541,7 +554,7 @@ func (m Model) renderSettings() string {
 
 	// Description of the SELECTED item only — keeps the list compact (one line
 	// each) while still explaining what the cursor is on.
-	if selectedItem >= 0 && selectedItem < len(m.settingsItems) {
+	if selectedItem >= 0 && selectedItem < len(m.settingsItems) && m.showSettingDescription(compact) {
 		descStyle := m.styles.ModalMuted
 		description := safeKeyEntryText(m.settingsItems[selectedItem].Desc)
 		if description == "" {
@@ -594,7 +607,7 @@ func (m Model) renderSettings() string {
 	// users discover them without leaving for /set.
 	if !compact {
 		b.WriteString("\n")
-		b.WriteString(footerStyle.Render("Quick presets: /set preset safe · balanced · fast"))
+		b.WriteString(footerStyle.Render(truncateForWidth("Quick presets: /set preset safe · balanced · fast", contentWidth)))
 		b.WriteString("\n")
 	}
 

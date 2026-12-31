@@ -21,15 +21,15 @@ func TestSelectImportantWithinBudget(t *testing.T) {
 	msgs := []*genai.Content{low, crit, norm} // chronological
 
 	// No budget → nil. No scorer → nil.
-	if got := m.selectImportantWithinBudget(msgs, 0); got != nil {
+	if got := m.selectImportantWithinBudget(msgs, 0, nil); got != nil {
 		t.Errorf("budget 0: want nil, got %d msgs", len(got))
 	}
-	if got := (&ContextManager{}).selectImportantWithinBudget(msgs, 10000); got != nil {
+	if got := (&ContextManager{}).selectImportantWithinBudget(msgs, 10000, nil); got != nil {
 		t.Errorf("nil scorer: want nil, got %d msgs", len(got))
 	}
 
 	// Generous budget → all kept, in chronological (original) order.
-	all := m.selectImportantWithinBudget(msgs, 100000)
+	all := m.selectImportantWithinBudget(msgs, 100000, nil)
 	if len(all) != 3 {
 		t.Fatalf("generous budget: want 3 kept, got %d", len(all))
 	}
@@ -41,7 +41,7 @@ func TestSelectImportantWithinBudget(t *testing.T) {
 	// even though it's not the most recent. Budget computed from the real
 	// estimator so the test survives estimator tweaks.
 	critCost := EstimateContentsTokens([]*genai.Content{crit})
-	one := m.selectImportantWithinBudget(msgs, critCost)
+	one := m.selectImportantWithinBudget(msgs, critCost, nil)
 	if len(one) != 1 || one[0] != crit {
 		t.Fatalf("tight budget: want exactly the critical error message, got %d msgs", len(one))
 	}

@@ -48,6 +48,12 @@ var ModelPresets = map[string]ModelPreset{
 		Temperature:     0.6,
 		MaxOutputTokens: 16384,
 	},
+	"kimi": {
+		Provider:        "kimi",
+		Name:            DefaultKimiModel,
+		Temperature:     1.0,
+		MaxOutputTokens: 65536,
+	},
 	"ollama": {
 		Provider:        "ollama",
 		Name:            "llama3.2",
@@ -91,8 +97,7 @@ func ListPresets() []string {
 // user who sets `provider: glm` without an explicit preset still gets the
 // provider-appropriate output cap and model name.
 func providerDefaultPreset(provider string) string {
-	switch provider {
-	case "glm", "deepseek", "ollama":
+	if GetProvider(provider) != nil && IsValidPreset(provider) {
 		return provider
 	}
 	return ""

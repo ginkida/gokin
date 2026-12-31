@@ -439,7 +439,7 @@ func (m *OutputModel) AppendMarkdown(text string) {
 	if m.renderer != nil {
 		rendered, err := m.renderer.Render(text)
 		if err == nil {
-			text = rendered
+			text = strings.Trim(rendered, "\n")
 		}
 	}
 	m.state.mu.Lock()

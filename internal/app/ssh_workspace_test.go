@@ -35,6 +35,7 @@ func TestSSHWorkspacePersistsAndChecksDestinationOnResume(t *testing.T) {
 	installFixture(2222)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
+	handler := commands.NewHandler()
 	newApp := func() (*App, *tasks.Manager) {
 		t.Helper()
 		b := &Builder{
@@ -57,9 +58,9 @@ func TestSSHWorkspacePersistsAndChecksDestinationOnResume(t *testing.T) {
 		if b.sessionManager == nil {
 			t.Fatal("session storage was not initialized")
 		}
-		return &App{config: b.cfg, session: b.session, sessionManager: b.sessionManager, registry: b.registry}, b.taskManager
+		return &App{config: b.cfg, session: b.session, sessionManager: b.sessionManager,
+			registry: b.registry, commandHandler: handler}, b.taskManager
 	}
-	handler := commands.NewHandler()
 	runCommand := func(a *App, command string) string {
 		t.Helper()
 		name, args, ok := handler.Parse(command)
@@ -91,6 +92,10 @@ func TestSSHWorkspacePersistsAndChecksDestinationOnResume(t *testing.T) {
 	}
 	if result := runCommand(resumed, "/ssh-workspace"); !strings.Contains(result, `"/shared repo"`) {
 		t.Fatal(result)
+	}
+	_, prompt, description, handled, err := resumed.headlessSlashCommand(t.Context(), "/ssh-workspace")
+	if err != nil || !handled || prompt != "" || !strings.Contains(description, `"/shared repo"`) {
+		t.Fatalf("headless workspace inspection: handled=%t, prompt=%q, output=%q, err=%v", handled, prompt, description, err)
 	}
 	tool, _ := resumed.registry.Get("ssh")
 	info, err := tool.Execute(t.Context(), map[string]any{"action": "workspace"})

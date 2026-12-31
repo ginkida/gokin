@@ -82,6 +82,24 @@ releasing the session writer. The SDK process test uses a loopback model to
 hold a child reply until after the main result. It also verifies that `/clear`
 preserves the old child transcript in the original session.
 
+Subagents send a first `user` frame with the submitted task prompt, including
+when a model calls `Skill` to start a fork. Each frame uses the original
+`Agent` or `Skill` call ID. The prompt is also saved with the same UUID in the
+delegated journal. Foreground subagents then send completed tool-call and
+tool-result blocks by default. `forwardSubagentText`, `--forward-subagent-text` or
+`CLAUDE_CODE_FORWARD_SUBAGENT_TEXT=1` additionally forward text and thinking.
+Tracked background subagents continue to send completed text. The persisted
+journal keeps foreground text even when the live stream omits it. Subagent
+messages retain their parent ID, and partial stream events are scoped to the
+main session. A user prompt such as `/<skill-name>` gives the fork a
+`forked-command-` parent ID. Its conversation frames are emitted together
+when the fork finishes, including when the root turn has already returned.
+Nested runs keep their own tool call IDs. Native headless tests with a mock
+provider cover foreground and background slash commands. A presenter test
+checks nested attribution, journal UUIDs and late replies. External SDK
+acceptance for these cases remains open.
+[Claude Code subagent messages](https://code.claude.com/docs/en/headless#follow-subagent-messages)
+
 Local background subagents emit `task_started`, `task_updated` and
 `task_notification`. Membership changes emit `background_tasks_changed`
 with the live set, which a repeated `initialize` also returns as an event.
@@ -102,7 +120,42 @@ output on transfer. `run_in_background: true` starts Bash in the background
 and `stopTask(task_id)` can stop it. The terminal notification includes the
 output file when the task log is available. Scoped plan approvals, commands
 in isolated apply-back workspaces and internal verification commands remain
-foreground. Periodic task progress and the SDK task-output control remain open.
+foreground.
+
+The local SDK emits `task_progress` every five seconds for tracked subagents
+and background Bash tasks. Progress carries the existing `task_id` and
+`run_id`, elapsed time, subagent token and tool-use counts, and the latest
+tool name when available. Bash begins reporting after it enters the background.
+Set `agentProgressSummaries: true` in the SDK initialization to add one-line
+model summaries for foreground and background subagents. This is off by
+default. An isolated auxiliary request generates the summary from recent
+activity, subject to the invocation budget. Progress events continue while the
+request runs. Reinitializing with `false` cancels pending summaries. External
+SDK hosts and progress from other task types remain open.
+[Agent SDK task progress](https://code.claude.com/docs/en/agent-sdk/typescript#sdktaskprogressmessage)
+
+The SDK stream emits `tool_progress` with `heartbeat: true` every 30 seconds
+during main-thread tool execution. The event carries the original tool-use ID,
+the tool name, and elapsed seconds. Synchronous Claude-style hooks observed
+during the turn use their event name and a distinct `hook-` ID. The emitter
+stops when execution finishes or its context is canceled.
+
+During a subagent model retry, `tool_progress` includes `subagent_retry`
+with the agent ID, attempt, retry limit, delay and provider error category.
+The event uses the current tool-use ID and retains the subagent's original
+parent tool-use ID after resume. It clears the wait indicator when the delay
+ends or the wait is canceled. Attempts follow Gokin's existing transport and
+stream retry policies. Auxiliary summary requests do not update the subagent's
+retry indicator. External-host and live-provider coverage remain open.
+[Agent SDK tool progress](https://code.claude.com/docs/en/agent-sdk/typescript#sdktoolprogressmessage)
+
+The stdio control `get_task_output` accepts a Bash `task_id` and reads its
+latest 8 KiB, with `total_bytes` and `truncated`, without starting a model
+turn. It works while the shell runs and after it exits. Gokin keeps the
+latest 128 completed tails per persistent session in private storage, scoped
+to exact-session resume. Local tests cover session separation, and a
+control-only CLI run verified access after `--resume` and an empty response
+from an unrelated session. Monitor tasks and remote hosts remain open.
 
 The streaming SDK dispatches reports from main-thread background tasks as
 follow-up turns while the connection is open. A report that arrives during a
@@ -762,13 +815,20 @@ no footprint.
 Both detail modes return local estimates marked with `gokin.estimated`.
 They issue no provider requests. The separate `apiUsage` field reports the
 latest observed root response in the current conversation with independent
-uncached input, cache reads, cache creation and output counters. Native
+uncached input, cache reads, cache creation and output counters. A headless
+`/context` prompt uses the same estimate to render a Markdown report and,
+in SDK stream mode, attaches a `context_usage` object to its assistant
+frame. It leaves the model history intact and adds no provider turn. Native
 per-category counting in full mode and detailed per-file, per-agent, skill
 and message-part attribution are open.
 
 The official SDK checks the report before the first turn, from a pending
 tool permission callback, after a tool continuation and after a model change.
 The MCP case checks that a published tool appears under its visible server.
+The new slash-command branch has passed native dispatcher and stream tests.
+A compiled CLI process also emitted one report and a successful terminal
+result with zero provider turns.
+The updated official SDK fixture still needs a process run.
 
 All 80 official SDK scenarios passed with a race-built child (147.482 s).
 
@@ -785,7 +845,13 @@ responses, including partial output where it is measurable. An unpriced
 row keeps its token counters and has `costBasis: "unknown"`.
 
 The experimental `get_usage` control reads the same ledger without provider
-requests. The response includes completed-turn duration and timed observed
+requests. Gokin's interactive and headless `/usage` reports read that ledger
+with token counts, recorded time and supported cost estimates. The SDK stream
+attaches a `usage_report` object with `session` and `rate_limits` to its
+assistant frame. Reading the report does not append a turn to history or add
+to recorded usage. Ordinary model turns use the same accounting path.
+
+The control response includes completed-turn duration and timed observed
 model rounds. A fresh session starts a new ledger. Resume restores saved
 figures and a fork keeps an independent copy. Rewinding conversation history
 retains usage already incurred. Legacy sessions without recorded usage start
@@ -796,6 +862,9 @@ The official SDK fixture verifies separate rows through a provider-side
 model change and a tool continuation, query-wide cost, per-turn counters and
 agreement with `get_usage`. The native test covers unknown pricing, partial
 output and rejection of late responses attributed to an old session.
+The new `/usage` branch passes a native headless test covering a prior native
+turn, the command result and matching `get_usage` totals. Its official SDK
+fixture has been updated and still needs a process run.
 
 The previous 81-scenario suite passed on SDK 0.3.327 (236.698 s) and 0.3.328
 (164.168 s). The declared 41-control inventory matches both packages. An

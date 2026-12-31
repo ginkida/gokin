@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,12 +17,16 @@ import (
 type MessageEvent struct {
 	Kind, ID, Model, Provider, AgentID, ParentToolUseID string
 	ParentAgentID                                       string
+	ToolName                                            string
+	SubagentType                                        string
+	SubagentRetry                                       *SubagentRetry
 	Text                                                string
 	Content                                             *genai.Content
 	Response                                            *Response
 	ToolResult                                          json.RawMessage
 	Duration                                            time.Duration
 	Err                                                 error
+	Batch                                               *MessageBatch
 }
 
 // ObserveToolResult publishes host metadata without adding it to model history.
@@ -39,6 +44,8 @@ type messageObserver struct {
 	observe                          func(MessageEvent)
 	agentID, parentID, parentAgentID string
 	depth                            int
+	batch                            *MessageBatch
+	usageOnly                        bool
 }
 type messageRound struct {
 	id, model string
@@ -48,6 +55,36 @@ type messageRound struct {
 
 func ContextWithMessageObserver(ctx context.Context, observe func(MessageEvent)) context.Context {
 	return context.WithValue(ctx, messageObserverKey{}, messageObserver{observe: observe})
+}
+
+// ContextWithUsageObserver installs accounting when a streaming observer does
+// not already own the invocation. It leaves model messages and IDs untouched.
+func ContextWithUsageObserver(ctx context.Context, observe func(MessageEvent)) (context.Context, bool) {
+	observer, _ := ctx.Value(messageObserverKey{}).(messageObserver)
+	if observer.observe != nil {
+		return ctx, false
+	}
+	return context.WithValue(ctx, messageObserverKey{}, messageObserver{observe: observe, usageOnly: true}), true
+}
+
+// MessageBatch groups conversation frames from a slash-command fork. A nested
+// background agent may keep the observer and publish after the batch ends.
+type MessageBatch struct{ closed atomic.Bool }
+
+func (b *MessageBatch) Closed() bool { return b.closed.Load() }
+
+// BeginMessageBatch marks conversation events until the returned function runs.
+func BeginMessageBatch(ctx context.Context) (context.Context, func()) {
+	observer, _ := ctx.Value(messageObserverKey{}).(messageObserver)
+	if observer.observe == nil || observer.usageOnly || observer.batch != nil {
+		return ctx, func() {}
+	}
+	observer.batch = &MessageBatch{}
+	return context.WithValue(ctx, messageObserverKey{}, observer), func() {
+		if observer.batch.closed.CompareAndSwap(false, true) {
+			observer.emit(MessageEvent{Kind: "message_batch_end"})
+		}
+	}
 }
 
 func ObservedAgentID(ctx context.Context) string {
@@ -71,11 +108,12 @@ func ContextWithMessageParent(ctx context.Context, agentID, parentToolUseID, par
 }
 
 func (observer messageObserver) emit(event MessageEvent) {
-	if observer.observe == nil {
+	if observer.observe == nil || observer.usageOnly && event.Kind != "end" && event.Kind != "auxiliary_usage" {
 		return
 	}
 	event.AgentID, event.ParentToolUseID = observer.agentID, observer.parentID
 	event.ParentAgentID = observer.parentAgentID
+	event.Batch = observer.batch
 	defer func() {
 		if recover() != nil {
 			logging.Warn("conversation message observer panicked")
@@ -88,6 +126,13 @@ func BeginObservedMessage(ctx context.Context, request Client) (context.Context,
 	observer, _ := ctx.Value(messageObserverKey{}).(messageObserver)
 	if observer.observe == nil {
 		return ctx, func(*Response, error) {}
+	}
+	if observer.usageOnly {
+		started := time.Now()
+		return ctx, func(response *Response, err error) {
+			observer.emit(MessageEvent{Kind: "end", Model: request.GetModel(),
+				Provider: observedProvider(request), Response: response, Duration: time.Since(started), Err: err})
+		}
 	}
 	round := &messageRound{id: "msg_" + uuid.NewString(), model: request.GetModel(), started: time.Now(), observer: observer}
 	observer.emit(MessageEvent{Kind: "start", ID: round.id, Model: round.model})
@@ -108,7 +153,9 @@ func observedProvider(request Client) string {
 	return ""
 }
 
-func observeAuxiliaryUsage(ctx context.Context, request Client, response *Response) {
+// ObserveAuxiliaryUsage reports a model request that is not part of the
+// conversation, so usage accounting sees it without publishing its text.
+func ObserveAuxiliaryUsage(ctx context.Context, request Client, response *Response) {
 	observer, _ := ctx.Value(messageObserverKey{}).(messageObserver)
 	if observer.observe != nil {
 		observer.emit(MessageEvent{Kind: "auxiliary_usage", Model: request.GetModel(),
@@ -126,6 +173,14 @@ func ObserveConversationMessage(ctx context.Context, content *genai.Content, mod
 	observeConversationContent(ctx, "content", content, model, response)
 }
 
+// ObserveSubagentPrompt publishes the submitted input of an accepted delegation.
+func ObserveSubagentPrompt(ctx context.Context, prompt string) {
+	observer, _ := ctx.Value(messageObserverKey{}).(messageObserver)
+	if observer.observe != nil && !observer.usageOnly && observer.agentID != "" && observer.parentID != "" && ctx.Err() == nil {
+		observeConversationContent(ctx, "subagent_prompt", genai.NewContentFromText(prompt, genai.RoleUser), "", nil)
+	}
+}
+
 // ObserveAbortedMessage reports the exact assistant content retained after an
 // interrupted round. It carries no unexecuted tool calls.
 func ObserveAbortedMessage(ctx context.Context, content *genai.Content, model string, response *Response) {
@@ -134,7 +189,7 @@ func ObserveAbortedMessage(ctx context.Context, content *genai.Content, model st
 
 func observeConversationContent(ctx context.Context, kind string, content *genai.Content, model string, response *Response) {
 	observer, _ := ctx.Value(messageObserverKey{}).(messageObserver)
-	if observer.observe == nil {
+	if observer.observe == nil || observer.usageOnly {
 		return
 	}
 	if response != nil {

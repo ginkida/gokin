@@ -103,7 +103,5 @@ func (m *ContextManager) RecoverFromContextLimit(ctx context.Context) (ContextRe
 	if currentVersion != version {
 		return result, nil
 	}
-	result.Removed, err = m.emergencyTruncate(ctx, run, &version)
-	result.Changed = result.Removed > 0
-	return result, err
+	return m.emergencyTruncate(ctx, run, &version)
 }

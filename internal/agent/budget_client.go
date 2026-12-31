@@ -65,18 +65,21 @@ func defaultInvocationCostCalculator(
 	provider, model string,
 	inputTokens, outputTokens, cacheReadTokens int,
 ) (float64, bool) {
-	if strings.EqualFold(strings.TrimSpace(provider), "ollama") {
-		return 0, true
-	}
-	if !appcontext.HasKnownPricing(model) {
-		return 0, false
-	}
-	counter := appcontext.NewTokenCounter(nil, model, nil)
-	return counter.CalculateCostWithCache(
+	// The shared tariff lookup also knows that a subscription provider has no
+	// price even when its model ID resembles a priced one.
+	return appcontext.UsageCost(provider, model,
 		max(inputTokens, 0),
 		max(outputTokens, 0),
 		max(cacheReadTokens, 0),
-	), true
+	)
+}
+
+func (c *invocationBudgetClient) priced(provider, model string) bool {
+	if c.calculator == nil {
+		return false
+	}
+	_, tracked := c.calculator(provider, model, 0, 0, 0)
+	return tracked
 }
 
 func (c *invocationBudgetClient) identity() (provider, model string) {
@@ -95,11 +98,8 @@ func (c *invocationBudgetClient) preflight(ctx context.Context) (*tools.Invocati
 	if !budgeted {
 		return nil, nil
 	}
-	provider, model := c.identity()
-	if c.calculator == nil {
-		return nil, ledger.MarkCostUnavailable(provider, model)
-	}
-	if _, tracked := c.calculator(provider, model, 0, 0, 0); !tracked {
+	if !client.HasPricedCandidate(c.base, c.priced) {
+		provider, model := c.identity()
 		return nil, ledger.MarkCostUnavailable(provider, model)
 	}
 	if err := ledger.BeginRound(ctx); err != nil {
@@ -119,13 +119,17 @@ func (c *invocationBudgetClient) send(
 	if err != nil {
 		return nil, err
 	}
-	if !tools.ClaimInvocationModelTurn(ctx) {
+	if !tools.InvocationModelTurnUncounted(ctx) && !tools.ClaimInvocationModelTurn(ctx) {
 		if ledger != nil {
 			ledger.EndRound()
 		}
 		return nil, tools.ErrMaxTurnsExceeded
 	}
 	ctx = tools.ContextWithClaimedModelTurn(ctx)
+	if ledger != nil {
+		// The client picks the provider after preflight, from priced ones only.
+		ctx = client.ContextWithPricedFallbacks(ctx, c.priced)
+	}
 	stream, err := start(ctx)
 	if err != nil {
 		if ledger != nil {
@@ -357,6 +361,10 @@ func (c *invocationBudgetClient) TokenCountCacheKey() string {
 func (c *invocationBudgetClient) GetProvider() string {
 	provider, _ := c.identity()
 	return provider
+}
+
+func (c *invocationBudgetClient) HasPricedCandidate(priced func(provider, model string) bool) bool {
+	return client.HasPricedCandidate(c.base, priced)
 }
 
 func (c *invocationBudgetClient) NeedsToolCallFallback() bool {

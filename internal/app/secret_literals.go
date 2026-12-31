@@ -15,14 +15,11 @@ func registerConfigSecrets(cfg *config.Config) {
 	if cfg == nil {
 		return
 	}
-	for _, key := range []string{
-		cfg.API.APIKey,
-		cfg.API.GLMKey,
-		cfg.API.DeepSeekKey,
-		cfg.API.OllamaKey,
-		cfg.API.GetActiveKey(),
-		cfg.Web.SearchAPIKey,
-	} {
-		security.RegisterSecretLiteral(key)
+	for _, provider := range config.Providers {
+		security.RegisterSecretLiteral(provider.GetKey(&cfg.API))
+		// An environment key can hide the saved api_key that is actually sent.
+		security.RegisterSecretLiteral(cfg.API.LegacyKeyFor(provider.Name))
 	}
+	security.RegisterSecretLiteral(cfg.API.APIKey)
+	security.RegisterSecretLiteral(cfg.Web.SearchAPIKey)
 }

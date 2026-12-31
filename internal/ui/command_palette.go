@@ -307,7 +307,18 @@ func sanitizePaletteUsage(usage string) string {
 	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
-// sortCommands sorts commands by: recent first (by real timestamp), then by category priority, then by priority within category.
+// Give the empty palette and slash menu the same starting points.
+func launcherPriority(name string) int {
+	for i, command := range []string{"model", "resume", "diff", "context", "provider", "help"} {
+		if name == command {
+			return 10 - i
+		}
+	}
+	return 0
+}
+
+// Use the command name as a final tie-breaker. The registry is map-backed,
+// so a stable sort on priority alone changed the first action on each open.
 func (p *CommandPalette) sortCommands() {
 	sort.SliceStable(p.commands, func(i, j int) bool {
 		// Recent commands first
@@ -322,11 +333,19 @@ func (p *CommandPalette) sortCommands() {
 		if p.commands[i].IsRecent && p.commands[j].IsRecent {
 			ti := p.history.GetTimestamp(p.commands[i].Name)
 			tj := p.history.GetTimestamp(p.commands[j].Name)
-			return ti.After(tj)
+			if !ti.Equal(tj) {
+				return ti.After(tj)
+			}
 		}
 
-		// Then by priority (lower = higher priority)
-		return p.commands[i].Priority < p.commands[j].Priority
+		a, b := p.commands[i], p.commands[j]
+		if left, right := launcherPriority(a.Name), launcherPriority(b.Name); left != right {
+			return left > right
+		}
+		if a.Priority != b.Priority {
+			return a.Priority < b.Priority
+		}
+		return a.Name < b.Name
 	})
 }
 
@@ -1058,8 +1077,10 @@ func (p *CommandPalette) View(width, height int) string {
 		Foreground(ColorText).
 		Bold(true)
 
+	// Strip child styles on the focused row: their ANSI resets would punch
+	// holes in the background and put accent text on another accent color.
 	selectedBgStyle := lipgloss.NewStyle().
-		Background(ColorSecondary).
+		Background(ColorHighlight).
 		Foreground(ColorBg).
 		Bold(true).
 		Width(paletteWidth-6).
@@ -1090,7 +1111,7 @@ func (p *CommandPalette) View(width, height int) string {
 		Foreground(ColorMuted)
 
 	descStyle := lipgloss.NewStyle().
-		Foreground(ColorMuted)
+		Foreground(ColorText)
 
 	argHintStyle := lipgloss.NewStyle().
 		Foreground(ColorDim).
@@ -1258,9 +1279,9 @@ func (p *CommandPalette) View(width, height int) string {
 			// one-cell budget error wrapped every result into two visual rows.
 			lineStr := renderPaletteCommandLine(cmd, max(paletteWidth-10, 1), shortcutStyle, shortcutDisabledStyle, descStyle, argHintStyle, recentBadgeStyle)
 			if i == p.selected && !cmd.Enabled {
-				content.WriteString(selectedDisabledStyle.Render("\u00d7 " + lineStr))
+				content.WriteString(selectedDisabledStyle.Render("\u00d7 " + ansi.Strip(lineStr)))
 			} else if i == p.selected {
-				content.WriteString(selectedBgStyle.Render("> " + lineStr))
+				content.WriteString(selectedBgStyle.Render("> " + ansi.Strip(lineStr)))
 			} else if !cmd.Enabled {
 				content.WriteString(disabledStyle.Render("  " + lineStr))
 			} else {
@@ -1341,7 +1362,7 @@ func renderPaletteCommandLine(cmd EnhancedPaletteCommand, width int, shortcutSty
 		descriptionBudget = max(remaining-lipgloss.Width(metadataRendered)-1, 0)
 	}
 	description := truncateForWidth(cmd.Description, descriptionBudget)
-	line := prefix + description
+	line := prefix + descStyle.Render(description)
 	if metadataRendered != "" {
 		if description != "" {
 			line += " "

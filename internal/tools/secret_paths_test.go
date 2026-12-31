@@ -105,7 +105,7 @@ func TestSecretPathsSSHAndGrantDrift(t *testing.T) {
 		if err := security.IsGrantableDir(path); err == nil {
 			t.Errorf("grant admits %s", path)
 		}
-		if err := validateSSHLocalPath(path); err == nil {
+		if _, err := resolveSSHLocalPath(t.Context(), path); err == nil {
 			t.Errorf("SSH admits %s", path)
 		}
 	}
@@ -266,7 +266,7 @@ func TestWalkScopedFiles_NonRecursivePatternAndSymlinkedFile(t *testing.T) {
 	err := walkScopedFiles(root, "*", validator, func(path string, _ fs.DirEntry) error {
 		matches = append(matches, filepath.Base(path))
 		return nil
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

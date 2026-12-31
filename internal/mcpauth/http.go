@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
+
+	"gokin/internal/security"
 )
 
 func validateURL(address string) (*url.URL, error) {
@@ -31,13 +35,84 @@ func sameOrigin(a, b *url.URL) bool {
 	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
 }
 
-func (c *Client) httpClient() *http.Client {
+// resolveHost is a variable so that tests never ask a real name server.
+var resolveHost = net.DefaultResolver.LookupIPAddr
+
+func isLocalHost(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	ip := net.ParseIP(host)
+	return host == "localhost" || strings.HasSuffix(host, ".localhost") || ip != nil && !security.DefaultIPValidator.ValidateIP(ip).Valid
+}
+
+func localEndpointError(host string) error {
+	return fmt.Errorf("the MCP server's OAuth metadata points to %s, a local or private address, and was refused; if this is your authorization server, set oauth.auth_server_metadata_url", host)
+}
+
+// checkEndpoint keeps a public MCP server from steering sign-in requests to
+// this machine or its network through the metadata it supplies. Its own origin,
+// a server that is local itself and metadata the user selected are exempt.
+func (c *Client) checkEndpoint(endpoint *url.URL) (exempt bool, err error) {
+	resource, err := url.Parse(c.Resource)
+	if err != nil {
+		return false, fmt.Errorf("invalid OAuth resource")
+	}
+	if c.Config.AuthServerMetadataURL != "" || sameOrigin(resource, endpoint) || isLocalHost(resource.Hostname()) {
+		return true, nil
+	}
+	if isLocalHost(endpoint.Hostname()) {
+		return false, localEndpointError(endpoint.Host)
+	}
+	return false, nil
+}
+
+// resourceIsInternal recognizes a server on a private network known by name;
+// its authorization server is usually there too. Names decide only about other
+// names: checkEndpoint has already refused literal local addresses.
+func (c *Client) resourceIsInternal(ctx context.Context) bool {
+	resource, err := url.Parse(c.Resource)
+	if err != nil {
+		return false
+	}
+	addresses, err := resolveHost(ctx, resource.Hostname())
+	return err == nil && len(addresses) > 0 && !slices.ContainsFunc(addresses, func(address net.IPAddr) bool {
+		return security.DefaultIPValidator.ValidateIP(address.IP).Valid
+	})
+}
+
+// do sends an OAuth request. net/http errors include full URLs, and discovery
+// URLs and token responses can contain credentials, so a failure is reported
+// under the given text only.
+func (c *Client) do(req *http.Request, failure string) (*http.Response, error) {
+	exempt, err := c.checkEndpoint(req.URL)
+	if err != nil {
+		return nil, err
+	}
+	guarded := !exempt && !c.resourceIsInternal(req.Context())
+	response, err := c.httpClient(guarded).Do(req)
+	if err != nil {
+		if req.Context().Err() != nil {
+			return nil, req.Context().Err()
+		}
+		if guarded && strings.Contains(err.Error(), "SSRF protection") {
+			return nil, localEndpointError(req.URL.Host)
+		}
+		return nil, errors.New(failure)
+	}
+	return response, nil
+}
+
+// httpClient checks the address actually dialed when guarded, as web_fetch
+// does: a public name can resolve to a local address.
+func (c *Client) httpClient(guarded bool) *http.Client {
 	client := http.Client{Timeout: 30 * time.Second}
 	if c.HTTP != nil {
 		client = *c.HTTP
 	}
 	if client.Timeout == 0 {
 		client.Timeout = 30 * time.Second
+	}
+	if guarded {
+		client = *security.WithSSRFRedirectProtection(&client)
 	}
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) > 5 || !sameOrigin(req.URL, via[0].URL) {
@@ -74,16 +149,7 @@ func (c *Client) request(ctx context.Context, method, address string, body io.Re
 		req.Header.Set("Content-Type", contentType)
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		// net/http errors include full URLs. Discovery URLs and token responses
-		// can contain credentials, so diagnostics deliberately omit their text.
-		return nil, fmt.Errorf("OAuth HTTP request failed")
-	}
-	return resp, nil
+	return c.do(req, "OAuth HTTP request failed")
 }
 
 func decodeDocument(response *http.Response, out any) error {

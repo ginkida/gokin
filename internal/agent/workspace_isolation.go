@@ -567,8 +567,7 @@ func (w *isolatedWorkspace) HasWorktreeChanges(ctx context.Context) (bool, error
 	if head != w.BaseCommit {
 		return true, nil
 	}
-	status, err := gitexec.RunWorktreeGit(ctx, w.Root, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
-	return status != "", err
+	return gitexec.WorktreeDirty(ctx, w.Root)
 }
 
 func createWorkspaceTempDir(pattern string) (string, error) {
@@ -621,6 +620,9 @@ func applyGitWorkspaceChangesForPaths(baseWorkDir, isolatedWorkDir, baseCommit s
 	if !isolatedRepo {
 		return nil, fmt.Errorf("isolated workspace is not a git repository")
 	}
+	if err := refuseSubmoduleChanges(isolatedWorkDir); err != nil {
+		return nil, err
+	}
 
 	if _, err := runGitCommand(isolatedWorkDir, "add", "-N", "--all"); err != nil {
 		return nil, fmt.Errorf("failed to stage isolated workspace paths: %w", err)
@@ -664,6 +666,22 @@ func applyGitWorkspaceChangesForPaths(baseWorkDir, isolatedWorkDir, baseCommit s
 	}, nil
 }
 
+// refuseSubmoduleChanges fails when an isolated workspace has edits inside a
+// submodule. A patch of the outer repository cannot carry them, and success
+// would remove the only copy.
+func refuseSubmoduleChanges(isolatedWorkDir string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), workspaceGitTimeout)
+	defer cancel()
+	dirty, err := gitexec.DirtySubmodules(ctx, isolatedWorkDir)
+	if err != nil {
+		return fmt.Errorf("failed to inspect submodules of the isolated workspace: %w", err)
+	}
+	if len(dirty) > 0 {
+		return fmt.Errorf("changes inside submodules cannot be applied back: %s; they remain in %s", strings.Join(dirty, ", "), isolatedWorkDir)
+	}
+	return nil
+}
+
 func normalizeWorkspaceApplyPaths(files []string) ([]string, error) {
 	seen := make(map[string]struct{}, len(files))
 	paths := make([]string, 0, len(files))
@@ -684,6 +702,9 @@ func normalizeWorkspaceApplyPaths(files []string) ([]string, error) {
 }
 
 func collectGitWorkspaceChangePreviews(isolatedWorkDir, baseCommit string) ([]WorkspaceChangePreview, error) {
+	if err := refuseSubmoduleChanges(isolatedWorkDir); err != nil {
+		return nil, err
+	}
 	if _, err := runGitCommand(isolatedWorkDir, "add", "-N", "--all"); err != nil {
 		return nil, fmt.Errorf("failed to stage isolated workspace paths for review: %w", err)
 	}
@@ -827,6 +848,9 @@ func runGitCommandWithInput(workDir, index string, input []byte, args ...string)
 	tools.KillProcessGroupOnCancel(cmd)
 	if index != "" {
 		cmd.Env = append(cmd.Environ(), "GIT_INDEX_FILE="+index)
+	}
+	if err := gitexec.SecureUnattended(ctx, cmd); err != nil {
+		return nil, err
 	}
 	if len(input) > 0 {
 		cmd.Stdin = bytes.NewReader(input)

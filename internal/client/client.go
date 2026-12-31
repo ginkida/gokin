@@ -3,9 +3,10 @@ package client
 import (
 	"context"
 	"fmt"
-	"gokin/internal/config"
 	"reflect"
 	"time"
+
+	"gokin/internal/config"
 
 	"google.golang.org/genai"
 )
@@ -13,12 +14,13 @@ import (
 // Default base URLs for API providers.
 // DefaultAnthropicBaseURL is the fallback endpoint inside AnthropicClient when
 // a provider doesn't set its own BaseURL. The anthropic provider itself has
-// been removed from Providers/factory in v0.65.0, but GLM/DeepSeek still
+// been removed from Providers/factory in v0.65.0, but GLM/DeepSeek/Kimi still
 // route through AnthropicClient in compat mode with explicit BaseURL values
 // that override this constant, so keeping it here avoids accidental requests
 // against api.anthropic.com.
 const (
 	DefaultAnthropicBaseURL = "https://api.anthropic.com"
+	DefaultKimiBaseURL      = config.KimiBaseURL
 	DefaultGLMBaseURL       = "https://api.z.ai/api/anthropic"
 	// DefaultDeepSeekBaseURL points at DeepSeek's Anthropic-compatible
 	// endpoint. The root https://api.deepseek.com serves the OpenAI-compat
@@ -32,8 +34,9 @@ type ModelInfo struct {
 	ID          string // Model identifier (e.g., "glm-5.2", "deepseek-v4-pro")
 	Name        string // Human-readable name
 	Description string // Short description
-	Provider    string // Provider: "glm", "deepseek", or "ollama"
+	Provider    string // Provider: "glm", "deepseek", "kimi", or "ollama"
 	BaseURL     string // Custom base URL for Anthropic-compatible APIs
+	Legacy      bool   // Still selectable but not offered on a fresh setup
 }
 
 // AvailableModels is the list of supported models across all providers.
@@ -45,72 +48,85 @@ type ModelInfo struct {
 var AvailableModels = []ModelInfo{
 	// GLM models (via Anthropic-compatible API on Z.AI)
 	{
+		ID:          "glm-5.4",
+		Name:        "GLM-5.4",
+		Description: "Flagship · vision · 1M · Coding Plan",
+		Provider:    "glm",
+		BaseURL:     DefaultGLMBaseURL,
+	},
+	{
 		ID:          "glm-5.3",
 		Name:        "GLM-5.3",
-		Description: "Flagship coding model — 1M context, 128K output, always-on reasoning (Coding Plan)",
+		Description: "Coding · 1M · 128K output · Coding Plan",
 		Provider:    "glm",
 		BaseURL:     DefaultGLMBaseURL,
 	},
 	{
 		ID:          "glm-5.3-flash",
 		Name:        "GLM-5.3 Flash",
-		Description: "Fast multimodal coding — images, 1M context, always-on reasoning (Coding Plan)",
+		Description: "Fast coding · vision · 1M · Coding Plan",
 		Provider:    "glm",
 		BaseURL:     DefaultGLMBaseURL,
 	},
 	{
 		ID:          "glm-5.3-flashx",
 		Name:        "GLM-5.3 FlashX",
-		Description: "High-speed multimodal model — requires pay-as-you-go API access",
+		Description: "High speed · vision · 1M · pay-as-you-go API",
 		Provider:    "glm",
 		BaseURL:     DefaultGLMBaseURL,
 	},
 	{
 		ID:          "glm-5.2",
 		Name:        "GLM-5.2",
-		Description: "Previous flagship GLM model — 1M context, 131K output (Coding Plan)",
+		Description: "Legacy GLM model, 1M context, verify API access",
+		Legacy:      true,
 		Provider:    "glm",
 		BaseURL:     DefaultGLMBaseURL,
 	},
 	{
 		ID:          "glm-5.1",
 		Name:        "GLM-5.1",
-		Description: "Previous flagship GLM model (Coding Plan)",
+		Description: "Legacy GLM model, verify API access",
+		Legacy:      true,
 		Provider:    "glm",
 		BaseURL:     DefaultGLMBaseURL,
 	},
 	{
 		ID:          "glm-5",
 		Name:        "GLM-5",
-		Description: "Flagship GLM model (Coding Plan)",
+		Description: "Legacy GLM model, verify API access",
+		Legacy:      true,
 		Provider:    "glm",
 		BaseURL:     DefaultGLMBaseURL,
 	},
 	{
 		ID:          "glm-5-turbo",
 		Name:        "GLM-5 Turbo",
-		Description: "Fast GLM-5 variant — lower latency (Coding Plan)",
+		Description: "Legacy GLM-5 variant, verify API access",
+		Legacy:      true,
 		Provider:    "glm",
 		BaseURL:     DefaultGLMBaseURL,
 	},
 	{
 		ID:          "glm-4.7",
 		Name:        "GLM-4.7",
-		Description: "Coding assistant: 131K max output (Coding Plan)",
+		Description: "Legacy coding model, verify API access",
+		Legacy:      true,
 		Provider:    "glm",
 		BaseURL:     DefaultGLMBaseURL,
 	},
 	{
 		ID:          "glm-4.5",
 		Name:        "GLM-4.5",
-		Description: "Balanced GLM model — good quality/speed (Coding Plan)",
+		Description: "Legacy GLM model, verify API access",
+		Legacy:      true,
 		Provider:    "glm",
 		BaseURL:     DefaultGLMBaseURL,
 	},
 	{
 		ID:          "deepseek-flash",
 		Name:        "DeepSeek Flash",
-		Description: "1M context, thinking and tool use",
+		Description: "V4.1 Flash · vision · 1M · reasoning",
 		Provider:    "deepseek",
 		BaseURL:     DefaultDeepSeekBaseURL,
 	},
@@ -118,22 +134,50 @@ var AvailableModels = []ModelInfo{
 	{
 		ID:          "deepseek-v4-pro",
 		Name:        "DeepSeek V4 Pro",
-		Description: "Flagship reasoning — top SWE-bench, Anthropic-compat API",
+		Description: "Flagship reasoning · 1M · Strong tier",
 		Provider:    "deepseek",
 		BaseURL:     DefaultDeepSeekBaseURL,
 	},
 	{
 		ID:          "deepseek-v4-flash",
 		Name:        "DeepSeek V4 Flash",
-		Description: "Fast & cheap V4 variant — lower latency, same wire format",
+		Description: "Legacy alias served by deepseek-flash",
+		Legacy:      true,
 		Provider:    "deepseek",
 		BaseURL:     DefaultDeepSeekBaseURL,
 	},
+	// Subscription model IDs differ from the developer platform's kimi-k* IDs.
+	// https://www.kimi.com/code/docs/en/kimi-code/models
+	{
+		ID:          config.DefaultKimiModel,
+		Name:        "Kimi K3.2 Flash",
+		Description: "Plus+ · 1M · vision · always-on reasoning",
+		Provider:    "kimi",
+		BaseURL:     DefaultKimiBaseURL,
+	},
+	{
+		ID:          config.KimiProModel,
+		Name:        "Kimi K3.1 Pro",
+		Description: "Plus up to 256K · Pro+ 1M · vision · reasoning",
+		Provider:    "kimi",
+		BaseURL:     DefaultKimiBaseURL,
+	},
+	{
+		ID:          "k3.1-pro-highspeed",
+		Name:        "Kimi K3.1 Pro Highspeed",
+		Description: "Pro+ · 1M · about 2x quota usage · vision",
+		Provider:    "kimi",
+		BaseURL:     DefaultKimiBaseURL,
+	},
+	{ID: "k3", Name: "Kimi K3", Description: "Previous generation, up to 1M by plan, retiring", Legacy: true, Provider: "kimi", BaseURL: DefaultKimiBaseURL},
+	{ID: "k3-256k", Name: "Kimi K3 256K", Description: "Previous generation, 256K context, retiring", Legacy: true, Provider: "kimi", BaseURL: DefaultKimiBaseURL},
+	{ID: "kimi-for-coding", Name: "Kimi K2.8 Preview", Description: "Legacy alias, moves to K3.2 Flash on 2027-01-12", Legacy: true, Provider: "kimi", BaseURL: DefaultKimiBaseURL},
+	{ID: "kimi-for-coding-highspeed", Name: "Kimi K2.7 Code Highspeed", Description: "256K context, retiring 2027-01-12", Legacy: true, Provider: "kimi", BaseURL: DefaultKimiBaseURL},
 	// Ollama (local models - use exact name from 'ollama list')
 	{
-		ID:          "ollama",
+		ID:          config.GetProvider("ollama").DefaultModel,
 		Name:        "Ollama (Local)",
-		Description: "Local LLM. Use --model <name> from 'ollama list'",
+		Description: "Local tags from gokin models ollama --installed",
 		Provider:    "ollama",
 	},
 }

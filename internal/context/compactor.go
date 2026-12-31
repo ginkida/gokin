@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"gokin/internal/format"
 	"gokin/internal/skills"
 	"gokin/internal/tools"
 )
@@ -57,16 +58,8 @@ const maxErrorChars = 10000
 func (c *ResultCompactor) Compact(result tools.ToolResult) tools.ToolResult {
 	// Error results get a higher limit but are still bounded
 	if !result.Success {
-		if len(result.Content) > maxErrorChars {
-			runes := []rune(result.Content)
-			truncated := string(runes[:min(maxErrorChars, len(runes))])
-			truncated += fmt.Sprintf("\n...[error truncated, showing %d of %d chars]", maxErrorChars, len(runes))
-			return tools.ToolResult{
-				Content: truncated,
-				Data:    result.Data,
-				Success: false,
-			}
-		}
+		// Keep the rest of the result, including error and policy provenance.
+		result.Content = format.ClipDiagnostic(result.Content, maxErrorChars, "\n...[error truncated]...\n")
 		return result
 	}
 
@@ -271,7 +264,10 @@ func (c *ResultCompactor) CompactForType(toolName string, result tools.ToolResul
 	if toolName == "skill" && result.Success && len(result.Content) <= skills.MaxRenderedSkillBytes {
 		return result
 	}
-	if !result.Success || len(result.Content) <= c.maxChars {
+	if !result.Success {
+		return c.Compact(result)
+	}
+	if len(result.Content) <= c.maxChars {
 		return result
 	}
 

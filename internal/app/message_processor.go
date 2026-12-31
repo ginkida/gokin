@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"gokin/internal/agent"
@@ -19,7 +20,6 @@ import (
 	"gokin/internal/hooks"
 	"gokin/internal/hybrid"
 	"gokin/internal/logging"
-	"gokin/internal/permission"
 	"gokin/internal/plan"
 	"gokin/internal/router"
 	"gokin/internal/tools"
@@ -432,6 +432,31 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 	if !ok {
 		turnLineage = a.captureConversationLineage()
 	}
+	var accountUsage bool
+	// Routed turns do not report usage through turnUsage. Remember here that a
+	// fallback without a known tariff served one of their rounds.
+	var unpricedRound atomic.Bool
+	ctx, accountUsage = client.ContextWithUsageObserver(ctx, func(event client.MessageEvent) {
+		if event.AgentID == "" && event.Kind == "end" && event.Response != nil {
+			if _, known := appcontext.UsageCost(event.Provider, event.Model, 0, 0, 0); !known {
+				unpricedRound.Store(true)
+			}
+		}
+		a.observeSDKSessionUsage(turnLineage, event)
+	})
+	if accountUsage {
+		if a.contextManager != nil {
+			a.contextManager.SetAuxiliaryRequestContext(ctx)
+		}
+		usageStarted := time.Now()
+		defer func() {
+			a.sessionLeaseMu.Lock()
+			defer a.sessionLeaseMu.Unlock()
+			if a.session != nil && a.session.GetID() == turnLineage.sessionID && a.recoveryEpoch.Load() == turnLineage.epoch {
+				a.session.AddSDKTurnDuration(turnLineage.sessionID, time.Since(usageStarted).Milliseconds())
+			}
+		}()
+	}
 	abortIfConversationChanged := func() bool {
 		if a.conversationLineageMatches(turnLineage) {
 			return false
@@ -585,14 +610,15 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 	a.mu.Lock()
 	headlessDirect := a.headlessDirect
 	a.mu.Unlock()
+	if !headlessDirect {
+		ctx = tools.ContextWithTurnVerification(ctx)
+	}
 	// Headless schemas need promoted grants. Interactive routing must still
 	// see the pending inline settings before selecting their owning executor.
 	if a.executor != nil && headlessDirect {
 		ctx = a.executor.PreparePermissionTurn(ctx)
 	}
-	sdkPlan := a.permManager.SDKMode() == "plan"
-	reviewPlanFiles := sdkPlan && permission.SDKPlanFileReviewAvailable(ctx)
-	readPlanShell := sdkPlan && permission.SDKPlanShellAvailable(ctx)
+	reviewPlanFiles, readPlanShell := a.sdkPlanCapabilities(ctx)
 	turnTools := a.toolsForMessageDecisionWithSDKPlan(message, policyDecision, reviewPlanFiles, readPlanShell)
 	if a.promptBuilder != nil {
 		a.promptBuilder.SetSDKPlanCapabilities(reviewPlanFiles, readPlanShell)
@@ -703,6 +729,7 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 	var response string
 	var err error
 	contextTruncated := false
+	promptCommitted := false // recovery stored this turn's prompt with its progress
 	requestRetryCount := 0
 	partialIdleRetryCount := 0
 	overloadRetryCount := 0
@@ -741,8 +768,16 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 		}
 		history = a.session.GetHistory() // Re-read history on each attempt (partial saves possible)
 		currentMessage := retryMessage
+		// A recovered window can still hold this turn's whole prompt. Sending
+		// it twice could overflow the window again, with no recovery left.
+		promptInHistory := false
+		if promptCommitted {
+			currentMessage, promptInHistory = referRetainedPrompt(retryMessage, originalMessage, history)
+		}
 		unaugmentedMessage := currentMessage
-		if (a.taskRouter == nil || headlessDirect || goalTurn != nil || retainAsyncOwner) && directHybridHint != "" {
+		// Delegated routes see only the message, never the history it refers to.
+		runDirect := a.taskRouter == nil || headlessDirect || goalTurn != nil || retainAsyncOwner || promptInHistory
+		if runDirect && directHybridHint != "" {
 			currentMessage = directHybridHint + "\n\n" + currentMessage
 		}
 		execFn := func() error {
@@ -752,7 +787,7 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 			// "background work finished" directive can otherwise spawn another
 			// async agent instead of consuming the completed task's evidence.
 			// The worker can still explicitly delegate through its task tool.
-			if a.taskRouter != nil && !headlessDirect && goalTurn == nil && !retainAsyncOwner {
+			if !runDirect {
 				// Route the task intelligently
 				newHistory, response, err = a.taskRouter.ExecuteWithPolicyDecisions(
 					ctx, history, currentMessage, mode, policyDecision, autoDecision)
@@ -764,12 +799,9 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 						"type", analysis.Type,
 						"strategy", analysis.Strategy,
 						"reasoning", analysis.Reasoning)
-					// Surface non-trivial routing decisions. Direct / single-tool are
-					// the common boring case — no toast. Sub-agent / executor-with-
-					// complexity deserves a one-time heads-up so the user knows why
-					// the first response may take longer than a simple Q&A.
-					if requestRetryCount == 0 && analysis.Strategy != router.StrategyDirect &&
-						analysis.Strategy != router.StrategySingleTool {
+					// The ordinary executor has already finished by this point.
+					// Keep routine routing in the debug log and surface delegation.
+					if requestRetryCount == 0 && analysis.Strategy == router.StrategySubAgent {
 						msg := fmt.Sprintf("Routing: %s (complexity %d)", analysis.Strategy, analysis.Score)
 						if analysis.Reasoning != "" {
 							msg = fmt.Sprintf("Routing: %s — %s", analysis.Strategy, analysis.Reasoning)
@@ -812,37 +844,28 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 			// of a proper 400 context-too-long error).
 			if !contextTruncated && a.contextManager != nil &&
 				strings.HasPrefix(response, "⚠ Model returned an empty response") {
-				history := a.session.GetHistory()
-				tokens := appcontext.EstimateContentsTokens(history)
-				limits := appcontext.GetModelLimits(a.turnPrimaryModel())
-				// If context is >50% of limit, try compaction + retry
+				tokens := appcontext.EstimateContentsTokens(a.session.GetHistory())
+				limits := a.contextManager.GetTokenCounter().GetLimits()
 				if limits.MaxInputTokens > 0 && tokens > limits.MaxInputTokens/2 {
 					contextTruncated = true
-					// Persist any partial history from the just-finished
-					// (empty-response) attempt before we EmergencyTruncate
-					// the session. Otherwise tool side-effects that ran
-					// during the round (writes, edits, etc.) are recorded
-					// only on disk, but the session history loses the
-					// matching FunctionCall/FunctionResponse pairs — the
-					// next attempt's model has no record those tools ran
-					// and may re-execute them.
-					if len(newHistory) > len(history) {
-						cleaned := stripOrphanFunctionCalls(newHistory)
-						a.setRetainedToolHistory(history, cleaned)
-						a.syncToolCheckpoints()
-						if a.sessionManager != nil {
-							_ = a.sessionManager.SaveAfterMessage()
-						}
+					recovery, progress, compactErr := a.recoverInterruptedContext(ctx, turnLineage, history, newHistory, true)
+					if abortIfConversationChanged() {
+						return
 					}
-					removed, compactErr := a.contextManager.EmergencyTruncateWithContext(ctx)
 					if compactErr != nil {
+						newHistory = nil // the retained window already owns this attempt
 						err = compactErr
 						break
 					}
-					if removed > 0 {
+					if recovery.Changed {
+						if len(progress) > 0 {
+							promptCommitted = true
+							retryMessage = buildContinuationRetryMessage(originalMessage, progress)
+						}
 						a.safeSendToProgram(ui.StatusUpdateMsg{
 							Type:    ui.StatusRetry,
-							Message: fmt.Sprintf("Empty response — compacted %d messages, retrying", removed),
+							Message: "Empty response — compacted context, retrying",
+							Details: map[string]any{"messages_removed": recovery.Removed},
 						})
 						response = ""
 						continue
@@ -852,7 +875,7 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 			break
 		}
 
-		if tools.IsHookStopError(err) {
+		if tools.IsHookStopError(err) || tools.IsPermissionStopError(err) {
 			if ctx.Err() != nil {
 				err = errors.Join(client.ContextErr(ctx), err)
 			}
@@ -889,10 +912,13 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 		// Recover context with a guided summary, then retry at most once.
 		if client.IsContextTooLongError(err) && a.contextManager != nil && !contextTruncated {
 			contextTruncated = true
-			if a.executor != nil {
-				a.executor.SetSideEffectDedup(true)
+			recovery, progress, compactErr := a.recoverInterruptedContext(ctx, turnLineage, history, newHistory, false)
+			if abortIfConversationChanged() {
+				return
 			}
-			recovery, compactErr := a.contextManager.RecoverFromContextLimit(ctx)
+			// Do not overwrite the compacted or hook-protected window with an
+			// older snapshot in the terminal-error path below.
+			newHistory = nil
 			if compactErr != nil {
 				// A refused recovery must surface the original provider error;
 				// neither truncation nor another request may bypass the hook.
@@ -904,14 +930,18 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 			if !recovery.Changed {
 				break
 			}
+			if len(progress) > 0 {
+				promptCommitted = true
+				retryMessage = buildContinuationRetryMessage(originalMessage, progress)
+			}
 			action := "compacted"
 			if recovery.Summarized {
 				action = "summarized"
 			}
 			a.safeSendToProgram(ui.StatusUpdateMsg{
 				Type:    ui.StatusRetry,
-				Message: fmt.Sprintf("Context too long — %s %d messages, retrying", action, recovery.Removed),
-				Details: map[string]any{"attempt": 1, "maxAttempts": 1},
+				Message: fmt.Sprintf("Context too long — %s history, retrying", action),
+				Details: map[string]any{"attempt": 1, "maxAttempts": 1, "messages_removed": recovery.Removed},
 			})
 			continue
 		}
@@ -1085,6 +1115,7 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 		}
 
 		cancelled := errors.Is(err, context.Canceled)
+		stopped := tools.IsHookStopError(err) || tools.IsPermissionStopError(err)
 		ft := client.DetectFailureTelemetry(err)
 		if _, ok := client.OutputRecoveryError(err); ok {
 			a.recordHeadlessTerminalOutcome("degenerate_output", err.Error())
@@ -1106,7 +1137,7 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 			"provider":        ft.Provider,
 		})
 		// Don't count user cancellation (Esc) as a failure — only real API errors
-		if a.reliability != nil && !cancelled && !tools.IsHookStopError(err) {
+		if a.reliability != nil && !cancelled && !stopped {
 			a.reliability.RecordFailure()
 		}
 		if errors.Is(err, ErrRequestCircuitOpen) {
@@ -1120,7 +1151,7 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 		// If it ends with a user/tool-result message, the model never responded —
 		// saving it would create an orphaned tool_result that breaks subsequent API calls.
 		if len(newHistory) > len(history) {
-			if tools.IsHookStopError(err) {
+			if stopped {
 				// The executor committed every tool-use/result pair before stopping.
 				// Keep completed writes and skipped outcomes in the next prompt.
 				a.setRetainedToolHistory(history, stripOrphanFunctionCalls(newHistory))
@@ -1174,8 +1205,8 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 			a.safeSendToProgram(ui.ResponseDoneMsg{})
 			return
 		}
-		if tools.IsHookStopError(err) {
-			// A hook explicitly stopped this invocation. It owns no retry timer.
+		if stopped {
+			// Local policy stops must never schedule a provider retry.
 			a.clearRateLimitRetry(message)
 			a.clearAutoResume(originalMessage)
 			a.mu.Lock()
@@ -1371,7 +1402,7 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 			// Compact the context BEFORE the retry — this is the actual
 			// recovery mechanism. Without it, retrying with the same large
 			// context would hit the same timeout.
-			removed := a.performAutoResumeCompaction()
+			compaction := a.performAutoResumeCompaction(ctx)
 
 			// An unchanged FIRST retry is worthwhile even for model timeout:
 			// provider latency/reasoning length are nondeterministic, and compact
@@ -1379,7 +1410,7 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 			// also times out, avoiding an unproductive second 14m cycle. Other
 			// transient errors retain both attempts because provider recovery alone
 			// can resolve them.
-			if removed == 0 && shouldSkipUnchangedAutoResume(err, resumeAttempt) {
+			if !compaction.Changed && shouldSkipUnchangedAutoResume(err, resumeAttempt) {
 				logging.Info("auto-resume skipped: repeated model timeout with unchanged context",
 					"reason", reason, "attempt", resumeAttempt, "error", err.Error())
 				a.refundAutoResume(resumeMsg)
@@ -1395,8 +1426,8 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 
 			provider := a.shortActiveProviderName()
 			compactNote := ""
-			if removed > 0 {
-				compactNote = fmt.Sprintf(", compacted %d messages", removed)
+			if compaction.Changed {
+				compactNote = ", compacted context"
 			} else if errors.Is(err, client.ErrModelRoundTimeout) {
 				compactNote = ", context already compact — retrying transiently"
 			}
@@ -1408,7 +1439,7 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 					"maxAttempts":       maxAutoResumeAttempts,
 					"reason":            reason,
 					"provider":          provider,
-					"compactedMessages": removed,
+					"compactedMessages": compaction.Removed,
 				},
 			})
 			a.safeSendToProgram(ui.ResponseDoneMsg{})
@@ -1573,8 +1604,10 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 			// derives its own "Files changed / Verification" lines from the raw
 			// touched-paths + commands snapshots, so folding the footer back in
 			// would produce redundant entries on the next turn.
-			if footer := a.buildEvidenceFooterIfEnabled(response); footer != "" {
-				a.safeSendToProgram(ui.StreamTextMsg(footer))
+			if !headlessDirect {
+				if footer := a.buildEvidenceFooterIfEnabled(response, tools.TurnVerification(ctx)); footer != nil {
+					a.safeSendToProgram(*footer)
+				}
 			}
 
 			a.updateWorkingMemoryFromTurn(message, response)
@@ -1618,6 +1651,7 @@ func (a *App) processMessageWithMemoryQuery(ctx context.Context, message, memory
 	// response without publishing usage.
 	if turnUsage.empty() && (estimatedContextInput > 0 || response != "") {
 		turnUsage.add(0, 0, 0, 0, estimatedContextInput, response, 0, false)
+		turnUsage.costUnavailable = unpricedRound.Load()
 	}
 
 	// Session totals back /stats and /cost. Provider-reported values are true
@@ -1767,8 +1801,11 @@ type turnUsageAccumulator struct {
 	// A mixed priced/unpriced invocation must not advertise a partial sum as a
 	// fully tracked cost.
 	costIncomplete bool
-	samples        int
-	modelRounds    int
+	// costUnavailable means a provider without a known tariff served a sample.
+	// The session's own model must not price it instead.
+	costUnavailable bool
+	samples         int
+	modelRounds     int
 }
 
 func (u *turnUsageAccumulator) add(
@@ -1804,11 +1841,19 @@ func (u *turnUsageAccumulator) commit(a *App) (float64, bool) {
 	if u == nil || a == nil || u.samples == 0 {
 		return 0, false
 	}
-	cost, tracked := a.commitSessionUsage(
-		u.apiInput, u.input, u.output, u.cacheCreation, u.cacheRead, u.cost, u.costTracked)
+	cost, tracked := 0.0, false
+	if u.costUnavailable && !u.costTracked {
+		a.accumulateTurnTokenUsage(u.apiInput, u.input, u.output, u.cacheCreation, u.cacheRead)
+		if u.cost > 0 {
+			cost = a.commitTrackedCost(u.cost)
+		}
+	} else {
+		cost, tracked = a.commitSessionUsage(
+			u.apiInput, u.input, u.output, u.cacheCreation, u.cacheRead, u.cost, u.costTracked)
+	}
 	a.recordHeadlessModelRounds(u.modelRounds)
 	if !tracked || (u.costTracked && u.costIncomplete) {
-		a.markHeadlessCostIncomplete()
+		a.markCostIncomplete()
 		tracked = false
 	}
 	return cost, tracked
@@ -1876,14 +1921,18 @@ func (a *App) executeTrackedExchange(ctx context.Context, history []*genai.Conte
 		// token fallback: that would invent billable usage and session spend for
 		// a request that never left the process. A post-response pricing failure
 		// has a recorded provider/model identity and remains fully accounted.
-		if errors.Is(err, tools.ErrCostUnavailable) {
-			provider, model := a.executor.GetLastProviderIdentity()
-			if provider == "" && model == "" {
-				return
-			}
+		provider, model := a.executor.GetLastProviderIdentity()
+		answered := provider != "" || model != ""
+		if errors.Is(err, tools.ErrCostUnavailable) && !answered {
+			return
 		}
 		beforeInput, beforeOutput := usage.input, usage.output
 		usage.add(input, output, cacheCreation, cacheRead, estimatedInput, response, cost, tracked)
+		if answered && !tracked {
+			// Keep the priced rounds of a loop that also used an unpriced one.
+			usage.costUnavailable = true
+			usage.cost += max(cost, 0)
+		}
 		client.RecordContextTokenUsage(ctx, usage.input-beforeInput, usage.output-beforeOutput)
 		usage.modelRounds += max(modelRounds, 0)
 	}()
@@ -1957,8 +2006,7 @@ func (a *App) commitSessionUsage(apiInput, turnInput, output, cacheCreation, cac
 
 	if !costTracked && a.contextManager != nil {
 		if tc := a.contextManager.GetTokenCounter(); tc != nil {
-			cost = tc.CalculateCostWithCache(turnInput, output, cacheRead)
-			costTracked = true
+			cost, costTracked = tc.UsageCost(turnInput, output, cacheRead)
 		}
 	}
 	if costTracked {
@@ -1974,7 +2022,7 @@ func (a *App) commitTrackedCost(cost float64) float64 {
 	cost = max(cost, 0)
 	a.mu.Lock()
 	a.totalEstimatedCost += cost
-	a.costTracked = true
+	a.costTracked = !a.costIncomplete
 	if a.headlessRunActive {
 		a.headlessInvocationCost.EstimatedUSD += cost
 		a.headlessInvocationCost.Tracked = true
@@ -1983,8 +2031,9 @@ func (a *App) commitTrackedCost(cost float64) float64 {
 	return cost
 }
 
-func (a *App) markHeadlessCostIncomplete() {
+func (a *App) markCostIncomplete() {
 	a.mu.Lock()
+	a.costIncomplete, a.costTracked = true, false
 	if a.headlessRunActive {
 		a.headlessCostIncomplete = true
 		a.headlessInvocationCost.Tracked = false
@@ -3731,7 +3780,7 @@ func buildContinuationRetryMessage(baseMessage string, history []*genai.Content)
 	}
 
 	var parts []string
-	parts = append(parts, "[System note: previous response was interrupted by a stream timeout.")
+	parts = append(parts, "[System note: previous response was interrupted.")
 	if anchor != "" {
 		parts = append(parts, fmt.Sprintf(" Last complete sentence: %q.", anchor))
 	}

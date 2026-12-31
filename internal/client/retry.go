@@ -249,10 +249,10 @@ func AdaptiveStreamRetryPolicy(provider string) StreamRetryPolicy {
 
 // streamStallProneProvider reports whether a provider's endpoint is prone to
 // mid-stream silent stalls (partial data, then a pause before more) — warranting
-// extra cold + partial stream-idle retries. GLM uses this patient profile.
+// extra cold + partial stream-idle retries. GLM and Kimi use this patient profile.
 func streamStallProneProvider(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "glm":
+	case "glm", "kimi":
 		return true
 	}
 	return false

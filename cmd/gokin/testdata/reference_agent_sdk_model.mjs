@@ -77,7 +77,7 @@ function gate() {
   const promise = new Promise(done => { resolve = done; });
   return {promise, resolve};
 }
-const prompts = Array.from({length:6}, gate);
+const prompts = Array.from({length:checkContext || checkUsage ? 7 : 6}, gate);
 const results = prompts.map(gate);
 async function* input() {
   for (const gate of prompts) {
@@ -213,6 +213,41 @@ try {
     assert.equal(await turn(4,'Use the lowest reasoning setting.'),session);
     await q.setMaxThinkingTokens(null,null);
     assert.equal(await turn(5,'Use the launch reasoning setting.'),session);
+  }
+  if (checkContext) {
+    assert.ok((await q.supportedCommands()).some(command => command.name === 'context'));
+    const controlReport = await q.getContextUsage({detail:'summary'});
+    const providerRequests = requests.length;
+    prompts[6].resolve('/context');
+    const outcome = await results[6].promise;
+    assert.equal(outcome?.is_error,false);
+    assert.equal(outcome.num_turns,0);
+    assert.match(outcome.result,/Context usage/);
+    const reportFrames = messages.filter(message => message.type === 'assistant' && message.context_usage);
+    assert.equal(reportFrames.length,1);
+    const frame = reportFrames[0];
+    assert.equal(frame.parent_tool_use_id,null);
+    assert.equal(frame.context_usage.model,controlReport.model);
+    assert.equal(frame.context_usage.total_tokens,controlReport.totalTokens);
+    assert.equal(frame.context_usage.raw_max_tokens,controlReport.rawMaxTokens);
+    assert.ok(frame.context_usage.categories.some(row => row.kind === 'free'));
+    assert.equal(requests.length,providerRequests);
+  }
+  if (checkUsage) {
+    assert.ok((await q.supportedCommands()).some(command => command.name === 'usage'));
+    const baselineUsage = await getUsage();
+    const providerRequests = requests.length;
+    prompts[6].resolve('/usage');
+    const outcome = await results[6].promise;
+    assert.equal(outcome?.is_error,false);
+    assert.equal(outcome.num_turns,0);
+    assert.match(outcome.result,/Session usage/);
+    const reports = messages.filter(message => message.type === 'assistant' && message.usage_report);
+    assert.equal(reports.length,1);
+    assert.equal(reports[0].parent_tool_use_id,null);
+    assert.deepEqual(reports[0].usage_report.session,baselineUsage.session);
+    assert.equal(reports[0].usage_report.rate_limits,null);
+    assert.equal(requests.length,providerRequests);
   }
   await reading;
 

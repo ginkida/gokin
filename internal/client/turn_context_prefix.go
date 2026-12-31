@@ -40,7 +40,7 @@ type turnContextPlacement struct {
 func (c *AnthropicClient) appendStableTurnContext(messages []map[string]any, snapshot string, remember bool) []map[string]any {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.isProvider("deepseek") && !c.isProvider("glm") {
+	if !c.isProvider("deepseek") && !c.isProvider("glm") && !c.isProvider("kimi") {
 		return appendTurnContextBlock(messages, snapshot)
 	}
 	if len(messages) == 0 {

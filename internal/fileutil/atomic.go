@@ -1,9 +1,11 @@
 package fileutil
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -32,6 +34,23 @@ func (e *atomicWriteCommitUncertainError) Is(target error) bool {
 // durable across a power loss as well.
 func AtomicWrite(path string, data []byte, perm os.FileMode) error {
 	return atomicWrite(path, data, perm, systemAtomicWriteOps())
+}
+
+// AtomicWriteStream writes to a private temporary file and replaces the
+// destination only after write succeeds and the context is still active.
+func AtomicWriteStream(ctx context.Context, path string, perm os.FileMode, write func(io.Writer) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ops := systemAtomicWriteOps()
+	replace := ops.replace
+	ops.replace = func(from, to string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return replace(from, to)
+	}
+	return writeAtomicFile(path, perm, ops, write)
 }
 
 type atomicWriteOps struct {
@@ -94,6 +113,13 @@ func AtomicWriteInRoot(root *os.Root, name string, data []byte, perm os.FileMode
 }
 
 func atomicWrite(path string, data []byte, perm os.FileMode, ops atomicWriteOps) error {
+	return writeAtomicFile(path, perm, ops, func(target io.Writer) error {
+		_, err := target.Write(data)
+		return err
+	})
+}
+
+func writeAtomicFile(path string, perm os.FileMode, ops atomicWriteOps, write func(io.Writer) error) error {
 	dir := filepath.Dir(path)
 
 	// Create temporary file in the same directory (required for atomic rename)
@@ -117,7 +143,7 @@ func atomicWrite(path string, data []byte, perm os.FileMode, ops atomicWriteOps)
 	}()
 
 	// Write data to temporary file
-	if _, err := tmp.Write(data); err != nil {
+	if err := write(tmp); err != nil {
 		return fmt.Errorf("write atomic-write temp file: %w", err)
 	}
 

@@ -8,6 +8,23 @@ import (
 	"unicode/utf8"
 )
 
+func TestClipDiagnostic(t *testing.T) {
+	txt := "начало" + strings.Repeat("界🚀", 100000) + "сбой"
+	const gap = "\n...\n"
+	for _, n := range []int{-1, 0, 1, 3, 5, 36, 1001} {
+		got := ClipDiagnostic(txt, n, gap)
+		if !utf8.ValidString(got) || utf8.RuneCountInString(got) != max(0, n) {
+			t.Fatalf("invalid result at limit %d", n)
+		}
+		if n > 30 && (!strings.HasPrefix(got, "начало") || !strings.HasSuffix(got, "сбой") || !strings.Contains(got, gap)) {
+			t.Fatalf("missing diagnostic context at limit %d", n)
+		}
+	}
+	if got := ClipDiagnostic("界🌐", 2, gap); got != "界🌐" {
+		t.Fatalf("short message changed: %q", got)
+	}
+}
+
 func TestTrimSplitTrailingRuneOnlyRemovesASplitSequence(t *testing.T) {
 	cases := []struct {
 		name string

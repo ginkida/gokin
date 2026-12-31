@@ -76,8 +76,9 @@ func (s *Snapshot) incomplete(reason string) {
 
 // Capture keeps a bounded worktree baseline, including existing ignored files:
 // changing ignore rules must not invent creations or deletions. Warm Git captures
-// run one status probe and refresh only paths dirty in either capture. HEAD or
-// index changes refresh the whole baseline, including clean checkout conversions.
+// read the filter configuration, run one status probe and refresh only paths dirty
+// in either capture. HEAD or index changes refresh the whole baseline, including
+// clean checkout conversions.
 func Capture(parent context.Context, root string, limits Limits, previous *Snapshot) *Snapshot {
 	return capture(parent, root, limits, previous, false)
 }
@@ -509,6 +510,9 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 func gitOutput(ctx context.Context, dir string, limit int, args ...string) ([]byte, error) {
 	cmd := gitexec.CommandContext(ctx, args...)
 	cmd.Dir = dir
+	if err := gitexec.SecureUnattended(ctx, cmd); err != nil {
+		return nil, err
+	}
 	gitexec.KillProcessGroupOnCancel(cmd)
 	cmd.WaitDelay = 100 * time.Millisecond
 	out := &boundedBuffer{limit: limit}

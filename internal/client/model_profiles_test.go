@@ -12,6 +12,10 @@ func TestGetModelProfile_ExactMatch(t *testing.T) {
 		wantTools  bool
 	}{
 		{"llama3.2", "llama", 128000, true},
+		{"qwen3:8b", "qwen", 40960, true},
+		{"qwen3-coder-next:latest", "qwen", 262144, true},
+		{"qwen3.5:9b", "qwen", 262144, true},
+		{"qwen3.6:35b", "qwen", 262144, true},
 		// gemini removed in v0.65; profile gone in v0.78.30
 		{"glm-5.2", "glm", 1000000, true}, // 1M context (Z.AI, Jun 2026)
 		{"glm-5.1", "glm", 200000, true},

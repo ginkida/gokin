@@ -25,6 +25,7 @@ func TestSDKDelegatedTranscriptOrdersEventsAcrossTurns(t *testing.T) {
 	second := newSDKJSONPresenter(&out, lineage.sessionID, false, false)
 	for _, presenter := range []*sdkJSONPresenter{first, second} {
 		presenter.delegated, presenter.lineage = &transcript, lineage
+		presenter.forwardSubagentText = true
 	}
 	observe := func(presenter *sdkJSONPresenter, agentID, content string) {
 		presenter.Observe(client.MessageEvent{Kind: "content", AgentID: agentID, ParentToolUseID: "task",

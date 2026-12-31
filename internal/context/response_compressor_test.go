@@ -4,8 +4,27 @@ import (
 	"strings"
 	"testing"
 
+	"unicode/utf8"
+
+	"gokin/internal/tools"
 	"google.golang.org/genai"
 )
+
+func TestFailedToolDiagnosticKeepsTracebackThroughCompression(t *testing.T) {
+	const exit = "command exited with code 1"
+	const tail = "AssertionError: 5 != 0"
+	input := tools.NewErrorResultWithContext(exit, "test_price.py\n"+strings.Repeat("проверка 日志\n", 8000)+tail)
+	for _, r := range []tools.ToolResult{input, NewResultCompactor(500).CompactForType("bash", input)} {
+		got := NewResponseCompressor(250).CompressFunctionResponse(&genai.FunctionResponse{
+			ID: "check-2", Name: "bash", Response: r.ToMap(),
+		})
+		text, _ := got.Response["content"].(string)
+		if got.Response["error"] != exit || !strings.HasPrefix(text, "test_price.py") ||
+			!strings.HasSuffix(text, tail) || !utf8.ValidString(text) || utf8.RuneCountInString(text) > 250 {
+			t.Fatalf("lost failure context: %v", got.Response)
+		}
+	}
+}
 
 func TestCompressContentsHandlesNilEntries(t *testing.T) {
 	rc := NewResponseCompressor(16)

@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -38,7 +39,7 @@ func (t *GitBranchTool) Declaration() *genai.FunctionDeclaration {
 				},
 				"name": {
 					Type:        genai.TypeString,
-					Description: "Branch name (for create, delete, switch, merge)",
+					Description: "Branch name (for create, delete, switch, merge) or commit-ish (for switch)",
 				},
 				"from": {
 					Type:        genai.TypeString,
@@ -101,7 +102,7 @@ func (t *GitBranchTool) Execute(ctx context.Context, args map[string]any) (ToolR
 }
 
 func (t *GitBranchTool) listBranches(ctx context.Context, args map[string]any) (ToolResult, error) {
-	cmdArgs := []string{"branch", "--format=%(refname:short) %(objectname:short) %(subject)"}
+	cmdArgs := []string{"branch", "--format=%(refname)%00%(HEAD)%00%(refname:short) %(objectname:short) %(subject)"}
 	if GetBoolDefault(args, "all", false) {
 		cmdArgs = append(cmdArgs, "-a")
 	}
@@ -113,34 +114,27 @@ func (t *GitBranchTool) listBranches(ctx context.Context, args map[string]any) (
 		return NewErrorResult(fmt.Sprintf("git branch list failed: %s\n%s", err, string(output))), nil
 	}
 
-	// Get current branch
-	currentCmd := newProcessGroupCommand(ctx, "git", "branch", "--show-current")
-	currentCmd.Dir = t.workDir
-	currentOutput, _ := currentCmd.Output()
-	current := strings.TrimSpace(string(currentOutput))
-
-	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
-	var result strings.Builder
-	fmt.Fprintf(&result, "Branches (%d), current: %s\n\n", len(lines), current)
-
-	for _, line := range lines {
-		parts := strings.SplitN(strings.TrimSpace(line), " ", 3)
-		if len(parts) >= 2 {
-			name := parts[0]
-			hash := parts[1]
-			subject := ""
-			if len(parts) >= 3 {
-				subject = parts[2]
-			}
-			marker := "  "
-			if name == current {
-				marker = "* "
-			}
-			fmt.Fprintf(&result, "%s%s %s %s\n", marker, name, hash, subject)
+	var rows []string
+	for _, line := range strings.Split(string(output), "\n") {
+		parts := strings.SplitN(line, "\x00", 3)
+		if len(parts) == 3 && strings.HasPrefix(parts[0], "refs/") {
+			rows = append(rows, parts[1]+" "+strings.TrimRight(parts[2], " "))
 		}
 	}
 
-	return NewSuccessResult(result.String()), nil
+	current, detached, err := t.checkoutHead(ctx)
+	if err != nil {
+		return NewErrorResult(fmt.Sprintf("could not resolve Git HEAD: %v", err)), nil
+	}
+	if detached != "" {
+		current = "HEAD detached at " + detached
+	}
+
+	result := fmt.Sprintf("Branches (%d), current: %s\n\n", len(rows), current)
+	if len(rows) > 0 {
+		result += strings.Join(rows, "\n") + "\n"
+	}
+	return NewSuccessResult(result), nil
 }
 
 func (t *GitBranchTool) createBranch(ctx context.Context, args map[string]any) (ToolResult, error) {
@@ -204,10 +198,12 @@ func (t *GitBranchTool) switchBranch(ctx context.Context, args map[string]any) (
 		return NewErrorResult("invalid branch name: must not start with '-'"), nil
 	}
 
-	cmdArgs := []string{"checkout", name}
+	cmdArgs := []string{"checkout"}
 	if force {
-		cmdArgs = []string{"checkout", "-f", name}
+		cmdArgs = append(cmdArgs, "-f")
 	}
+	// Keep a missing ref from being interpreted as a path to restore.
+	cmdArgs = append(cmdArgs, name, "--")
 
 	cmd := newProcessGroupCommand(ctx, "git", cmdArgs...)
 	cmd.Dir = t.workDir
@@ -220,7 +216,14 @@ func (t *GitBranchTool) switchBranch(ctx context.Context, args map[string]any) (
 		return NewErrorResult(fmt.Sprintf("failed to switch branch: %s\n%s", err, outStr)), nil
 	}
 
-	return NewSuccessResult(fmt.Sprintf("Switched to branch '%s'", name)), nil
+	branch, detached, err := t.checkoutHead(ctx)
+	if err != nil {
+		return NewSuccessResult(fmt.Sprintf("Checked out '%s'", name)), nil
+	}
+	if detached != "" {
+		return NewSuccessResult(fmt.Sprintf("HEAD detached at %s", detached)), nil
+	}
+	return NewSuccessResult(fmt.Sprintf("Switched to branch '%s'", branch)), nil
 }
 
 func (t *GitBranchTool) mergeBranch(ctx context.Context, args map[string]any) (ToolResult, error) {
@@ -251,22 +254,37 @@ func (t *GitBranchTool) mergeBranch(ctx context.Context, args map[string]any) (T
 	return NewSuccessResult(fmt.Sprintf("Merged '%s' into current branch.\n%s", name, outStr)), nil
 }
 
-func (t *GitBranchTool) currentBranch(ctx context.Context) (ToolResult, error) {
+func (t *GitBranchTool) checkoutHead(ctx context.Context) (branch, detached string, err error) {
+	var stderr bytes.Buffer
 	cmd := newProcessGroupCommand(ctx, "git", "branch", "--show-current")
 	cmd.Dir = t.workDir
+	cmd.Stderr = &stderr
 	output, err := cmd.Output()
 	if err != nil {
-		// Might be in detached HEAD
-		hashCmd := newProcessGroupCommand(ctx, "git", "rev-parse", "--short", "HEAD")
-		hashCmd.Dir = t.workDir
-		hashOutput, hashErr := hashCmd.Output()
-		if hashErr != nil {
-			return NewErrorResult("not in a git repository"), nil
-		}
-		return NewSuccessResult(fmt.Sprintf("HEAD detached at %s", strings.TrimSpace(string(hashOutput)))), nil
+		return "", "", fmt.Errorf("git branch --show-current: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
+	if branch = strings.TrimSpace(string(output)); branch != "" {
+		return branch, "", nil
+	}
+	stderr.Reset()
+	cmd = newProcessGroupCommand(ctx, "git", "rev-parse", "--verify", "--short", "HEAD")
+	cmd.Dir = t.workDir
+	cmd.Stderr = &stderr
+	output, err = cmd.Output()
+	if err != nil {
+		return "", "", fmt.Errorf("git rev-parse HEAD: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return "", strings.TrimSpace(string(output)), nil
+}
 
-	branch := strings.TrimSpace(string(output))
+func (t *GitBranchTool) currentBranch(ctx context.Context) (ToolResult, error) {
+	branch, detached, err := t.checkoutHead(ctx)
+	if err != nil {
+		return NewErrorResult(fmt.Sprintf("could not resolve Git HEAD: %v", err)), nil
+	}
+	if detached != "" {
+		return NewSuccessResult(fmt.Sprintf("HEAD detached at %s", detached)), nil
+	}
 
 	// Also get upstream info
 	upstreamCmd := newProcessGroupCommand(ctx, "git", "rev-parse", "--abbrev-ref", branch+"@{upstream}")

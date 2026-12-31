@@ -151,7 +151,7 @@ func TestConvertHistoryWithResults_OrdersToolResultBeforeNotificationText(t *tes
 		Response: map[string]any{"content": "package main"},
 	}}
 
-	messages, _ := c.convertHistoryWithResultsAndSystem(history, results)
+	messages, _ := c.convertHistoryWithResultsAndSystem(history, results, true)
 	if len(messages) != 2 {
 		t.Fatalf("messages len = %d, want 2: %+v", len(messages), messages)
 	}
@@ -168,5 +168,23 @@ func TestConvertHistoryWithResults_OrdersToolResultBeforeNotificationText(t *tes
 	}
 	if got := stringFromMap(content[1], "type"); got != "text" {
 		t.Fatalf("content[1].type = %q, want text; content=%+v", got, content)
+	}
+}
+
+func TestExplicitSystemInstructionOnlyDropsDelegatedAgentPreamble(t *testing.T) {
+	c := &AnthropicClient{}
+	instructions := "You are a coding agent with these available tools."
+	for reply, want := range map[string]string{
+		AgentSystemPromptAck:              "the task", // the pair a delegated agent stores
+		"I'll help with that right away.": instructions,
+	} {
+		history := []*genai.Content{
+			genai.NewContentFromText(instructions, genai.RoleUser),
+			genai.NewContentFromText(reply, genai.RoleModel),
+		}
+		first := extractContentArray(c.convertHistoryToMessages(history, "the task")[0]["content"])
+		if got := stringFromMap(first[0], "text"); got != want {
+			t.Errorf("after %q the first message is %q, want %q", reply, got, want)
+		}
 	}
 }

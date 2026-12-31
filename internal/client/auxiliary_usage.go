@@ -41,14 +41,14 @@ func SendAuxiliaryMessage(ctx context.Context, base Client, prompt string) (*Str
 	if err := AuxiliaryModelError(base); err != nil {
 		return nil, err
 	}
-	return auxiliaryRequestClient(ctx, base).SendMessage(ctx, prompt)
+	return auxiliaryRequestClient(ctx, base).SendMessage(withoutSubagentRetries(ctx), prompt)
 }
 
 func SendAuxiliaryMessageWithHistory(ctx context.Context, base Client, history []*genai.Content, prompt string) (*StreamingResponse, error) {
 	if err := AuxiliaryModelError(base); err != nil {
 		return nil, err
 	}
-	return auxiliaryRequestClient(ctx, base).SendMessageWithHistory(ctx, history, prompt)
+	return auxiliaryRequestClient(ctx, base).SendMessageWithHistory(withoutSubagentRetries(ctx), history, prompt)
 }
 
 func CollectAuxiliaryResponse(ctx context.Context, base Client, stream *StreamingResponse) (*Response, error) {
@@ -59,7 +59,7 @@ func SendAuxiliaryFunctionResponse(ctx context.Context, base Client, history []*
 	if err := AuxiliaryModelError(base); err != nil {
 		return nil, err
 	}
-	return auxiliaryRequestClient(ctx, base).SendFunctionResponse(ctx, history, results)
+	return auxiliaryRequestClient(ctx, base).SendFunctionResponse(withoutSubagentRetries(ctx), history, results)
 }
 
 func ProcessAuxiliaryStream(ctx context.Context, base Client, stream *StreamingResponse, handler *StreamHandler) (*Response, error) {
@@ -68,7 +68,7 @@ func ProcessAuxiliaryStream(ctx context.Context, base Client, stream *StreamingR
 	}
 	response, err := ProcessStream(ctx, stream, handler)
 	if response != nil {
-		observeAuxiliaryUsage(ctx, base, response)
+		ObserveAuxiliaryUsage(ctx, base, response)
 		RecordContextTokenUsage(ctx, response.TotalInputTokens(), response.OutputTokens)
 		if policy, ok := ctx.Value(auxiliaryRequestKey{}).(AuxiliaryRequestPolicy); ok && policy.Record != nil {
 			provider := ""

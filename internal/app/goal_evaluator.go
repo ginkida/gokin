@@ -41,26 +41,33 @@ func (a *App) evaluateGoal(ctx context.Context, goal *goals.Goal, history []chat
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	prompt, err := goals.EvaluatorPrompt(goal, history, a.snapshotResponseEvidence().FormatForCompletionReview())
+	evidence := a.snapshotResponseEvidence(tools.TurnVerification(ctx))
+	prompt, err := goals.EvaluatorPrompt(goal, history, evidence.FormatForCompletionReview())
 	if err != nil {
 		return verdict, 0, 0, err
 	}
 	model := isolated.GetModel()
-	tracked := provider == "ollama" || appcontext.HasKnownPricing(model)
+	priced := func(provider, model string) bool {
+		_, tracked := appcontext.UsageCost(provider, model, 0, 0, 0)
+		return tracked
+	}
 	ledger, budgeted := tools.InvocationBudgetLedgerFromContext(ctx)
 	if budgeted {
-		if !tracked {
+		if !client.HasPricedCandidate(isolated, priced) {
 			return verdict, 0, 0, ledger.MarkCostUnavailable(provider, model)
 		}
 		if err := ledger.BeginRound(ctx); err != nil {
 			return verdict, 0, 0, err
 		}
 		defer ledger.EndRound()
+		// The client picks the provider after this check, from priced ones only.
+		ctx = client.ContextWithPricedFallbacks(ctx, priced)
 	}
 	if !tools.ClaimInvocationModelTurn(ctx) {
 		return verdict, 0, 0, tools.ErrMaxTurnsExceeded
 	}
 	ctx = tools.ContextWithClaimedModelTurn(ctx)
+	lineage := a.captureConversationLineage()
 	stream, err := isolated.SendMessage(ctx, prompt)
 	if err != nil {
 		return verdict, 0, 0, err
@@ -78,7 +85,6 @@ func (a *App) evaluateGoal(ctx context.Context, goal *goals.Goal, history []chat
 		provider = identified.GetProvider()
 	}
 	model = isolated.GetModel()
-	tracked = provider == "ollama" || appcontext.HasKnownPricing(model)
 	input, output := response.TotalInputTokens(), max(response.OutputTokens, 0)
 	if input == 0 {
 		input = max(1, utf8.RuneCountInString(prompt)/4)
@@ -86,14 +92,18 @@ func (a *App) evaluateGoal(ctx context.Context, goal *goals.Goal, history []chat
 	if output == 0 && response.Text != "" {
 		output = max(1, utf8.RuneCountInString(response.Text)/4)
 	}
-	cost := 0.0
-	if tracked && provider != "ollama" {
-		cost = appcontext.NewTokenCounter(nil, model, nil).CalculateCostWithCache(input, output, response.CacheReadInputTokens)
-	}
+	cost, tracked := appcontext.UsageCost(provider, model, input, output, response.CacheReadInputTokens)
 	usage := turnUsageAccumulator{}
 	usage.add(response.TotalInputTokens(), response.OutputTokens, response.CacheCreationInputTokens, response.CacheReadInputTokens, input, response.Text, cost, tracked)
+	usage.costUnavailable = !tracked
 	usage.modelRounds = 1
 	usage.commit(a)
+	// The verdict is not a conversation message, but it is billed model work.
+	// An evaluation resumed on its own has no turn observer to report to.
+	usageCtx, _ := client.ContextWithUsageObserver(ctx, func(event client.MessageEvent) {
+		a.observeSDKSessionUsage(lineage, event)
+	})
+	client.ObserveAuxiliaryUsage(usageCtx, isolated, response)
 	if budgeted {
 		if !tracked {
 			return verdict, input, output, ledger.MarkCostUnavailable(provider, model)

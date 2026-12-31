@@ -537,16 +537,41 @@ type fileMatch struct {
 	matches []grepMatch
 }
 
+// credentialSkips counts files that a search found but did not open.
 type credentialSkips struct {
 	count   int
 	example string
+	links   int
+	link    string
+}
+
+func (s *credentialSkips) add(path string) {
+	s.count++
+	if s.example == "" {
+		s.example = filepath.Base(path)
+	}
+}
+
+func (s *credentialSkips) addLink(path string) {
+	s.links++
+	if s.link == "" {
+		s.link = filepath.Base(path)
+	}
 }
 
 func (s credentialSkips) footer() string {
-	if s.count == 0 {
+	var note string
+	if s.count > 0 {
+		note = fmt.Sprintf("\n%d credential-like file(s) skipped (e.g. %s); search one explicitly with path=<file> (requires approval)", s.count, s.example)
+	}
+	return note + s.linkNote()
+}
+
+func (s credentialSkips) linkNote() string {
+	if s.links == 0 {
 		return ""
 	}
-	return fmt.Sprintf("\n%d credential-like file(s) skipped (e.g. %s); search one explicitly with path=<file> (requires approval)", s.count, s.example)
+	return fmt.Sprintf("\n%d linked file(s) or directories skipped (e.g. %s): the link leaves the workspace or opens a credential-like file; the user can add its directory with /add-dir", s.links, s.link)
 }
 
 // A cache entry must not reintroduce a file removed by the current deny set.
@@ -594,10 +619,7 @@ func (t *GrepTool) getFilesWithSkipped(searchPath, globPattern string) ([]string
 	var files []string
 	err = walkScopedFiles(searchPath, globPattern, t.pathValidator, func(path string, entry fs.DirEntry) error {
 		if sensitive, _ := security.ClassifySensitivePath(path); sensitive {
-			skipped.count++
-			if skipped.example == "" {
-				skipped.example = filepath.Base(path)
-			}
+			skipped.add(path)
 			return nil
 		}
 		if t.pathValidator.IsSecretPath(path) {
@@ -611,6 +633,10 @@ func (t *GrepTool) getFilesWithSkipped(searchPath, globPattern string) ([]string
 			files = append(files, path)
 		}
 		return nil
+	}, func(path string) {
+		if t.gitIgnore == nil || !t.gitIgnore.IsIgnored(path) {
+			skipped.addLink(path)
+		}
 	})
 	return files, skipped, err
 }

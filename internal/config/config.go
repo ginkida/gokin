@@ -70,6 +70,9 @@ type Config struct {
 	snapshotMCPSet   bool
 
 	removedProviderWarned bool
+	runPreferences        *runtimePreferences
+	projectOverlay        *projectOverlay
+	saved                 *savedSettings
 }
 
 // EngineConfig selects the orchestration data plane. "auto" is deliberately
@@ -147,6 +150,7 @@ func (c *Config) Clone() *Config {
 	clone.API.environmentCredentials = maps.Clone(c.API.environmentCredentials)
 	clone.API.Retry.Providers = maps.Clone(c.API.Retry.Providers)
 	clone.Model.FallbackProviders = slices.Clone(c.Model.FallbackProviders)
+	clone.Context.ModelWindows = maps.Clone(c.Context.ModelWindows)
 	clone.Tools.AllowedDirs = slices.Clone(c.Tools.AllowedDirs)
 	clone.Tools.AllowSecretPaths = slices.Clone(c.Tools.AllowSecretPaths)
 	clone.Tools.Formatters = maps.Clone(c.Tools.Formatters)
@@ -197,12 +201,17 @@ type APIConfig struct {
 	// Environment credentials are runtime overlays. Retain the underlying
 	// saved value so unrelated settings saves never copy the overlay to disk.
 	environmentCredentials map[string]environmentCredential
+	// keyEdits counts explicit /login and /logout changes by provider. A save
+	// must carry them out even when the value here did not change.
+	keyEdits map[string]int
 	// Legacy field - for backwards compatibility
-	APIKey string `yaml:"api_key,omitempty"`
+	APIKey            string `yaml:"api_key,omitempty"`
+	LegacyKeyProvider string `yaml:"legacy_key_provider,omitempty"` // origin of api_key after switching providers
 
 	// Separate keys for each provider
 	GLMKey      string `yaml:"glm_key,omitempty"`
 	DeepSeekKey string `yaml:"deepseek_key,omitempty"`
+	KimiKey     string `yaml:"kimi_key,omitempty"`
 	OllamaKey   string `yaml:"ollama_key,omitempty"` // Optional, for remote Ollama servers with auth
 
 	RemovedProviderKeys `yaml:",inline"`
@@ -210,7 +219,7 @@ type APIConfig struct {
 	// Ollama server URL (default: http://localhost:11434)
 	OllamaBaseURL string `yaml:"ollama_base_url,omitempty"`
 
-	// Active provider: glm, deepseek, ollama (default: glm)
+	// Active provider: glm, deepseek, kimi, ollama (default: glm)
 	ActiveProvider string `yaml:"active_provider"`
 
 	// Backend: legacy alias for ActiveProvider
@@ -234,13 +243,9 @@ func (c *APIConfig) GetActiveKey() string {
 		if key := p.GetKey(c); key != "" {
 			return key
 		}
-		if p.UsesLegacyKey {
-			return c.APIKey
-		}
-		return ""
+		return c.LegacyKeyFor(provider)
 	}
-	// Fallback to legacy APIKey field
-	return c.APIKey
+	return ""
 }
 
 // GetActiveProvider returns the active provider name.
@@ -273,10 +278,7 @@ func (c *APIConfig) HasProvider(provider string) bool {
 	if p.HasOAuth && c.HasOAuthToken(provider) {
 		return true
 	}
-	if p.UsesLegacyKey && c.APIKey != "" && c.GetActiveProvider() == provider {
-		return true
-	}
-	return false
+	return c.LegacyKeyFor(provider) != ""
 }
 
 // SetProviderKey sets the API key for a specific provider.
@@ -285,6 +287,7 @@ func (c *APIConfig) SetProviderKey(provider, key string) {
 		p.SetKey(c, key)
 		c.environmentCredentials = maps.Clone(c.environmentCredentials)
 		delete(c.environmentCredentials, provider)
+		c.markKeyEdit(provider)
 	}
 }
 
@@ -307,10 +310,13 @@ type ProviderRetryConfig struct {
 type ModelConfig struct {
 	// New fields for simplified configuration
 	Preset   string `yaml:"preset"`   // Model preset: coding, fast, balanced, creative
-	Provider string `yaml:"provider"` // Model provider: gemini, glm, auto (default: auto)
+	Provider string `yaml:"provider"` // Model provider or auto
 
 	// Existing fields (manual configuration)
-	Name                 string  `yaml:"name"`
+	Name string `yaml:"name"`
+	// Distinguish a literal ID (including an Ollama tag named like GLM Flash)
+	// from the inherited value filled in by DefaultConfig.
+	nameExplicit         bool
 	Temperature          float32 `yaml:"temperature"`
 	MaxOutputTokens      int32   `yaml:"max_output_tokens"`
 	MaxToolArgumentBytes int     `yaml:"max_tool_argument_bytes,omitempty"` // 0 = 1 MiB per tool call; increase for large file writes
@@ -439,12 +445,14 @@ type UIConfig struct {
 
 // ContextConfig holds context management settings.
 type ContextConfig struct {
-	MaxInputTokens       int     `yaml:"max_input_tokens"`       // 0 = use model default
-	WarningThreshold     float64 `yaml:"warning_threshold"`      // 0.8 = warn at 80%
-	SummarizationRatio   float64 `yaml:"summarization_ratio"`    // 0.5 = summarize to 50%
-	ToolResultMaxChars   int     `yaml:"tool_result_max_chars"`  // Max chars for tool results
-	AutoCompactThreshold float64 `yaml:"auto_compact_threshold"` // 0.75 = compact at 75% usage
-	EnableAutoSummary    bool    `yaml:"enable_auto_summary"`    // Enable auto-summarization
+	MaxInputTokens       int            `yaml:"max_input_tokens"`        // 0 = use model default
+	ModelWindows         map[string]int `yaml:"model_windows,omitempty"` // provider/model, in tokens
+	RuntimeWindow        int            `yaml:"-"`                       // one process only, never written by settings or login
+	WarningThreshold     float64        `yaml:"warning_threshold"`       // 0.8 = warn at 80%
+	SummarizationRatio   float64        `yaml:"summarization_ratio"`     // 0.5 = summarize to 50%
+	ToolResultMaxChars   int            `yaml:"tool_result_max_chars"`   // Max chars for tool results
+	AutoCompactThreshold float64        `yaml:"auto_compact_threshold"`  // 0.75 = compact at 75% usage
+	EnableAutoSummary    bool           `yaml:"enable_auto_summary"`     // Enable auto-summarization
 }
 
 // PermissionConfig holds permission system settings.
@@ -692,8 +700,7 @@ func ResolveThinkingMode(mode string) string {
 // provider — glm-5.3-flash has a 1M context window and always-on reasoning with
 // low/high/max effort. The client preserves unsigned thinking and stable
 // request prefixes for provider-managed caching. The BaseURL is derived from the provider
-// at client construction (DefaultGLMBaseURL). Users with DeepSeek/GLM/
-// Ollama credentials can switch via /model or /provider at any time.
+// at client construction (DefaultGLMBaseURL). Switch via /model or /provider.
 func DefaultConfig() *Config {
 	return &Config{
 		API: APIConfig{

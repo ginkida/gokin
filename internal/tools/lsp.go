@@ -198,6 +198,12 @@ func ContextWithLSPReadPolicy(ctx context.Context, manager *permission.Manager, 
 		response, err := manager.CheckWithTemporaryToolRules(checkCtx, "lsp", args, grants, denies)
 		return err == nil && response != nil && response.Allowed
 	}
+	// Both dispatchers build their permission context here, so tools that report
+	// several files get the same deny rules through permission.ReadDenied.
+	ctx = permission.ContextWithReadRules(ctx, manager, func() []string {
+		_, denies := SkillPermissionRules(ctx, registry)
+		return denies
+	}, workDir)
 	return context.WithValue(ctx, lspReadPolicyKey{}, lspPermissionPolicy{read: policy, tool: toolPolicy})
 }
 func lspReadAllowed(ctx context.Context, path string) bool {

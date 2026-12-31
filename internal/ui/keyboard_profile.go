@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -137,7 +138,7 @@ func (m *Model) handleClaudeKeys(msg tea.KeyMsg) tea.Cmd {
 			return m.handleLegacyGlobalKeys(tea.KeyMsg{Type: tea.KeyCtrlE})
 		case "ctrl+s":
 			if m.toastManager != nil {
-				m.toastManager.ShowInfo(m.input.toggleStashedDraft())
+				m.toastManager.ShowTagged("draft", ToastInfo, m.input.toggleStashedDraft(), 2*time.Second)
 			} else {
 				m.input.toggleStashedDraft()
 			}

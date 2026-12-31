@@ -13,7 +13,7 @@ func terminalInternalExchangeError(err error) bool {
 	if failure, ok := client.OutputRecoveryError(err); ok && failure.Exhausted {
 		return true
 	}
-	return errors.Is(err, tools.ErrStrictPermissionDenied) || tools.IsHookStopError(err) || errors.Is(err, tools.ErrMaxTurnsExceeded) ||
+	return tools.IsPermissionStopError(err) || tools.IsHookStopError(err) || errors.Is(err, tools.ErrMaxTurnsExceeded) ||
 		errors.Is(err, tools.ErrBudgetExceeded) || errors.Is(err, tools.ErrCostUnavailable)
 }
 

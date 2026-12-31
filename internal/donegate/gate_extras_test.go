@@ -391,8 +391,8 @@ func TestTruncateDoneGateText_Long(t *testing.T) {
 	if len(got) > doneGateOutputLimit+10 {
 		t.Errorf("long text not truncated: len=%d", len(got))
 	}
-	if !strings.HasSuffix(got, "...") {
-		t.Errorf("truncated text should end with '...'")
+	if !strings.Contains(got, "... output omitted ...") {
+		t.Errorf("truncated text should mark omitted output")
 	}
 }
 
@@ -1034,7 +1034,7 @@ func TestNormalizeTouchedPaths_Deduplicates(t *testing.T) {
 
 func TestCompactDoneGateFailureDetail_WithError(t *testing.T) {
 	r := Result{Error: "some error message"}
-	got := compactDoneGateFailureDetail(r)
+	got := r.FailureDetail()
 	if !strings.Contains(got, "some error message") {
 		t.Errorf("should contain error, got %q", got)
 	}
@@ -1042,7 +1042,7 @@ func TestCompactDoneGateFailureDetail_WithError(t *testing.T) {
 
 func TestCompactDoneGateFailureDetail_WithContent(t *testing.T) {
 	r := Result{Content: "some content"}
-	got := compactDoneGateFailureDetail(r)
+	got := r.FailureDetail()
 	if !strings.Contains(got, "some content") {
 		t.Errorf("should contain content, got %q", got)
 	}
@@ -1050,7 +1050,7 @@ func TestCompactDoneGateFailureDetail_WithContent(t *testing.T) {
 
 func TestCompactDoneGateFailureDetail_Empty(t *testing.T) {
 	r := Result{}
-	got := compactDoneGateFailureDetail(r)
+	got := r.FailureDetail()
 	if got != "" {
 		t.Errorf("empty result should return empty, got %q", got)
 	}
@@ -1076,10 +1076,12 @@ func TestShouldRunDoneGateToolTests_NoTestsKeyword(t *testing.T) {
 }
 
 func TestShouldRunDoneGateToolTests_RunTestsToolUsed(t *testing.T) {
+	root := t.TempDir()
+	writeGoFiles(t, root, "main.go")
 	profile := Profile{
-		WorkDir:      "/tmp",
-		GoModules:    []string{"/tmp"},
-		TouchedPaths: []string{"/tmp/main.go"},
+		WorkDir:      root,
+		GoModules:    []string{root},
+		TouchedPaths: []string{"main.go"},
 	}
 	if !shouldRunDoneGateToolTests("fix bug", []string{"run_tests"}, profile) {
 		t.Error("should run tests when run_tests tool was used")

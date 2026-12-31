@@ -142,8 +142,11 @@ func chooseFixedRowViewportWindow(total, selected, rowBudget, itemRows int) view
 
 	bestStart, bestEnd := selected, selected+1
 	bestRows, bestDistance := 0, int(^uint(0)>>1)
-	for start := 0; start <= selected; start++ {
-		for end := selected + 1; end <= total; end++ {
+	// Only windows fitting on screen can win. Large Ollama installations
+	// should cost no more to scroll than a small local catalog.
+	maxItems := min(total, rowBudget/itemRows)
+	for start := max(0, selected-maxItems+1); start <= selected; start++ {
+		for end := selected + 1; end <= min(total, start+maxItems); end++ {
 			cost := (end - start) * itemRows
 			if start > 0 {
 				cost++
@@ -191,7 +194,7 @@ func (m Model) buildModelSelectorLayout(bordered bool) modelSelectorLayout {
 		compact:          m.height > 0 && m.height < 18,
 		showDescriptions: m.height <= 0 || m.height >= 12,
 	}
-	total := len(m.availableModels)
+	total := len(m.selectorModels())
 	if total == 0 {
 		return layout
 	}
@@ -206,12 +209,12 @@ func (m Model) buildModelSelectorLayout(bordered bool) modelSelectorLayout {
 	} else {
 		fixedRows += 5 // spaced header/current rows + pre-footer breathing row
 	}
-	if safeKeyEntryText(m.modelSelectorNotice) != "" {
+	if m.modelPickerNotice() != "" {
 		fixedRows++
 	}
-	fixedRows += 2 // footer + trailing breathing row
+	fixedRows += 2 // footer and persistent status bar
 	if bordered {
-		fixedRows += 2
+		fixedRows += 3 // two borders and trailing breathing row
 	}
 	itemRows := 1
 	if layout.showDescriptions {
@@ -229,7 +232,10 @@ func (m Model) modelSelectorPageSize() int {
 
 func (m Model) modelSelectorPrimaryActionReadable() bool {
 	minHeight := 3 // selected model + local footer + global status
-	if safeKeyEntryText(m.modelSelectorNotice) != "" {
+	if m.modelFilter.active {
+		minHeight++
+	}
+	if m.modelPickerNotice() != "" {
 		minHeight++
 	}
 	_, bordered := promptPaletteWidth(m.width)
@@ -540,30 +546,31 @@ func (m Model) renderPermissionPrompt() string {
 		return wrapPromptContainer(builder.String(), paletteWidth, bordered, borderColor)
 	}
 
-	// Command/Details — show the key argument value
-	if len(m.permRequest.Args) > 0 {
-		detail := ""
-		detailBudget := max(paletteWidth-10, 1)
-		for _, key := range []string{"command", "file_path", "path", "pattern", "url"} {
-			if val, ok := m.permRequest.Args[key].(string); ok && normalizeTimelineText(val) != "" {
-				detail = truncateForWidth(normalizeTimelineText(val), detailBudget)
-				break
-			}
+	// Show the target once. Preserve both ends of a long file path.
+	var detail string
+	for _, key := range []string{"command", "file_path", "path", "pattern", "url"} {
+		value, _ := m.permRequest.Args[key].(string)
+		if normalizeTimelineText(value) == "" {
+			continue
 		}
-		if detail != "" {
-			builder.WriteString(fitPanelContent(markerStyle.Render("    ")+valueStyle.Render(detail), paletteWidth))
-			builder.WriteString("\n")
-		}
+		detail = value
+		display := strings.ReplaceAll(visibleTerminalControlText(value), "\n", "↵")
+		display = strings.ReplaceAll(display, "\t", "␉")
+		display = truncateMiddleForWidth(display, max(paletteWidth-6, 1))
+		builder.WriteString(fitPanelContent(valueStyle.Render("    "+display), paletteWidth))
+		builder.WriteString("\n")
+		break
 	}
-
-	// Reason (compact)
-	if reasonText := normalizeTimelineText(m.permRequest.Reason); reasonText != "" {
-		reasonBudget := max(paletteWidth-10, 1)
-		reason := truncateForWidth(reasonText, reasonBudget)
-		builder.WriteString(fitPanelContent(markerStyle.Render("    ")+labelStyle.Render(reason), paletteWidth))
+	if reason := permissionSummaryReason(m.permRequest, detail); reason != "" {
+		reason = truncateForWidth(reason, max(paletteWidth-6, 1))
+		builder.WriteString(fitPanelContent(labelStyle.Render("    "+reason), paletteWidth))
 		builder.WriteString("\n")
 	}
 
+	// Measure the actual title, notice and decision rows before allocating
+	// space to a preview. A small pane must never lose the risk or choices.
+	summary := builder.String()
+	builder.Reset()
 	if !compact {
 		builder.WriteString("\n")
 	}
@@ -601,21 +608,20 @@ func (m Model) renderPermissionPrompt() string {
 	} else if compact {
 		builder.WriteString(renderPromptFooterLine(footerStyle, max(paletteWidth-4, 1), "  Esc Deny · ? Details · 1-3 · Enter · ↑/↓"))
 	} else {
-		builder.WriteString(footerStyle.Render("  ↑/↓ Navigate  ·  1-3 Select  ·  Enter Confirm"))
-		builder.WriteString("\n")
-		builder.WriteString(renderPromptFooterLine(footerStyle, max(paletteWidth-4, 1), "  Esc Deny  ·  ? Details"))
+		footer := completionFooter(max(paletteWidth-4, 1),
+			"  ↑/↓ Navigate · 1-3 Select · Enter Confirm · Esc Deny · ? Details",
+			"  Esc Deny · ? Details · 1-3 Select · ↑/↓ · Enter",
+			"  Esc Deny · ? Details · 1-3", "Esc Deny · ? Details", "Esc · ?")
+		builder.WriteString(footerStyle.Render(footer))
 	}
-	builder.WriteString("\n")
-
-	if !bordered {
-		return builder.String()
+	choices := builder.String()
+	// Keep the status bar and the separator below the prompt.
+	available := m.height - 2 - lipgloss.Height(summary+choices)
+	if bordered {
+		available -= 2
 	}
-	containerStyle := lipgloss.NewStyle().
-		Width(paletteWidth).
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(borderColor).
-		Padding(0, 1)
-	return containerStyle.Render(builder.String())
+	preview := permissionChangePreview(m.permRequest, paletteWidth-2, available)
+	return wrapPromptContainer(summary+preview+choices, paletteWidth, bordered, borderColor)
 }
 
 func (m Model) renderTinyPermissionPrompt() string {
@@ -829,7 +835,7 @@ func formatPermissionOperation(toolName string, args map[string]any) string {
 		}
 		return "write → Create file"
 	case "edit":
-		return "edit → Modify file"
+		return permissionEditOperation(args)
 	case "delete":
 		return "delete → Remove file"
 	case "ssh":
@@ -1443,6 +1449,10 @@ func (m Model) renderPlanApproval() string {
 
 // renderModelSelector renders the model selector UI.
 func (m Model) renderModelSelector() string {
+	if m.preview.confirming {
+		return m.renderProviderConfirmation()
+	}
+	models := m.selectorModels()
 	var builder strings.Builder
 
 	paletteWidth, bordered := promptPaletteWidth(m.width)
@@ -1450,16 +1460,7 @@ func (m Model) renderModelSelector() string {
 	layout := m.buildModelSelectorLayout(bordered)
 	compact := layout.compact
 
-	titleStyle := lipgloss.NewStyle().
-		Bold(true).
-		Foreground(ColorPrimary)
-
-	subtitleStyle := lipgloss.NewStyle().
-		Foreground(ColorDim).
-		Italic(true)
-
-	// Header
-	header := titleStyle.Render("Select Model") + "  " + subtitleStyle.Render(m.keyLabel("Ctrl+K"))
+	header := m.providerTabHeader(contentWidth)
 	builder.WriteString(fitPanelContent(header, contentWidth))
 	if compact {
 		builder.WriteString("\n")
@@ -1480,6 +1481,9 @@ func (m Model) renderModelSelector() string {
 		currentLabel = "not set"
 	}
 	currentLine := "Current: " + currentLabel
+	if m.modelFilter.active {
+		currentLine = truncateMiddleForWidth("Filter: "+m.modelFilter.query+"▏", max(contentWidth-2, 1))
+	}
 	fmt.Fprintf(&builder, "  %s\n", m.styles.Spinner.Render(truncateForWidth(currentLine, max(contentWidth-2, 1))))
 	if !compact {
 		builder.WriteString("\n")
@@ -1490,7 +1494,37 @@ func (m Model) renderModelSelector() string {
 		escapeAction = "Back to settings"
 	}
 
-	if len(m.availableModels) == 0 {
+	if m.modelFilter.active {
+		escapeAction = "Clear filter"
+	}
+	if m.awaitingOllamaCatalog() {
+		hint := "Enter  Load installed models"
+		info := "Query your Ollama server without switching."
+		if msg := m.modelPickerNotice(); msg != "" {
+			info = msg
+		}
+		switch {
+		case m.onOllamaList == nil:
+			hint, info = "Ollama discovery unavailable", "Use /provider ollama to switch."
+		case !m.modelSelectorPrimaryActionReadable():
+			hint = resizeRecoveryLabel(contentWidth-2, "Esc Back")
+		case m.modelListRequestID != "":
+			hint, info = info, "You can keep browsing while this loads."
+		}
+		builder.WriteString(m.styles.ModalSelected.Render(truncateForWidth("  "+hint, contentWidth)))
+		builder.WriteString("\n" + m.styles.ModalMuted.Render(truncateForWidth("  "+info, contentWidth)))
+		builder.WriteString("\n" + truncateForWidth("  Esc "+escapeAction+" · Tab Providers", contentWidth))
+		return wrapPromptContainer(builder.String(), paletteWidth, bordered, ColorPrimary)
+	}
+	if m.modelFilter.active {
+		if len(models) == 0 {
+			builder.WriteString(m.styles.ModalMuted.Render(truncateForWidth("  No matching models", contentWidth)))
+			builder.WriteString("\n" + truncateForWidth("  Esc Clear filter · Tab Providers", contentWidth))
+			return wrapPromptContainer(builder.String(), paletteWidth, bordered, ColorPrimary)
+		}
+	}
+
+	if len(models) == 0 {
 		emptyStyle := lipgloss.NewStyle().
 			Foreground(ColorMuted).
 			Italic(true).
@@ -1506,7 +1540,7 @@ func (m Model) renderModelSelector() string {
 	}
 
 	selectedIndex := m.modelSelectedIndex
-	if selectedIndex < 0 || selectedIndex >= len(m.availableModels) {
+	if selectedIndex < 0 || selectedIndex >= len(models) {
 		selectedIndex = 0
 	}
 	start, end := layout.window.start, layout.window.end
@@ -1520,7 +1554,7 @@ func (m Model) renderModelSelector() string {
 	// Model options — height-aware so the selected row remains visible instead
 	// of relying on the outer frame to clip an arbitrarily long modal.
 	for i := start; i < end; i++ {
-		model := m.availableModels[i]
+		model := models[i]
 		prefix := "  "
 		style := m.styles.ModalNormal
 		if i == selectedIndex {
@@ -1540,10 +1574,19 @@ func (m Model) renderModelSelector() string {
 		label := fmt.Sprintf("%d. %s", i+1, name)
 		if modelID == "" {
 			label += " (unavailable)"
-		} else if modelID == m.currentModel {
+		} else if m.isCurrentModel(modelID) {
 			label += " (current)"
 		}
-		fmt.Fprintf(&builder, "%s%s\n", prefix, style.Render(truncateForWidth(label, max(contentWidth-2, 1))))
+		row := prefix + style.Render(truncateForWidth(label, max(contentWidth-2, 1)))
+		// Keep the exact CLI ID copyable. If it would wrap or get cut
+		// off, leave the row to the friendly name and current marker.
+		if modelID != "" && modelID != name {
+			gap := contentWidth - lipgloss.Width(row) - lipgloss.Width(modelID)
+			if gap >= 2 {
+				row += strings.Repeat(" ", gap) + m.styles.ModalMuted.Render(modelID)
+			}
+		}
+		builder.WriteString(row + "\n")
 
 		if layout.showDescriptions {
 			// Muted description
@@ -1555,16 +1598,17 @@ func (m Model) renderModelSelector() string {
 		}
 	}
 	if layout.window.showBelow {
-		marker := truncateForWidth(fmt.Sprintf("↓ %d more", len(m.availableModels)-end), max(contentWidth-2, 1))
+		marker := truncateForWidth(fmt.Sprintf("↓ %d more", len(models)-end), max(contentWidth-2, 1))
 		fmt.Fprintf(&builder, "  %s\n", moreStyle.Render(marker))
 	}
 
-	if notice := safeKeyEntryText(m.modelSelectorNotice); notice != "" {
+	if notice := m.modelPickerNotice(); notice != "" {
 		noticeColor := ColorWarning
 		lowerNotice := strings.ToLower(notice)
 		if strings.Contains(lowerNotice, "switched to") {
 			noticeColor = ColorSuccess
-		} else if strings.Contains(lowerNotice, "switching") || strings.Contains(lowerNotice, "wait") || strings.Contains(lowerNotice, "applying") {
+		} else if m.modelListRequestID != "" || strings.Contains(lowerNotice, "switching") ||
+			strings.Contains(lowerNotice, "wait") || strings.Contains(lowerNotice, "applying") {
 			noticeColor = ColorInfo
 		}
 		noticeLine := lipgloss.NewStyle().Foreground(noticeColor).Bold(true).Render(notice)
@@ -1585,28 +1629,32 @@ func (m Model) renderModelSelector() string {
 		footer += " · Applying…"
 	case selected.ID == "":
 		footer += " · Selected unavailable"
-	case selected.ID == safeKeyEntryText(m.currentModel):
+	case m.isCurrentModel(selected.ID):
 		footer += " · Enter Keep current"
 	case !m.modelSelectAvailable():
 		footer += " · Read-only"
+	case m.preview.provider != "":
+		footer += " · Enter Review"
 	default:
 		footer += " · Enter Confirm"
 	}
-	quickMax := min(9, len(m.availableModels))
-	quickSelectable := quickMax > 1 && m.modelSwitchPending == "" && m.modelSelectAvailable()
+	quickMax := min(9, len(models))
+	quickSelectable := !m.modelFilter.active && quickMax > 1 && m.modelSwitchPending == "" && m.modelSelectAvailable()
 	for i := 0; i < quickMax && quickSelectable; i++ {
-		quickSelectable = safeKeyEntryText(m.availableModels[i].ID) != ""
+		quickSelectable = safeKeyEntryText(models[i].ID) != ""
 	}
 	if quickSelectable && m.modelSelectorPrimaryActionReadable() {
 		footer += fmt.Sprintf(" · 1-%d Select", quickMax)
 	}
-	if len(m.availableModels) > 1 && m.modelSelectorPrimaryActionReadable() {
+	if len(models) > 1 && m.modelSelectorPrimaryActionReadable() {
 		footer += " · ↑/↓ Navigate"
 	}
 	if m.modelSelectorPrimaryActionReadable() && m.modelSwitchPending == "" && selected.ID != "" &&
-		(selected.ID == safeKeyEntryText(m.currentModel) || m.modelSelectAvailable()) {
+		(m.isCurrentModel(selected.ID) || m.modelSelectAvailable()) {
 		recovery := "Esc Close"
-		if m.modelSelectorReturnState == StateSettings {
+		if m.modelFilter.active {
+			recovery = "Esc Clear"
+		} else if m.modelSelectorReturnState == StateSettings {
 			recovery = "Esc Back"
 		}
 		footer = primaryActionFooterLabel(contentWidth, footer, recovery, "Enter")

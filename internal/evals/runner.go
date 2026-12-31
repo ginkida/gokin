@@ -377,7 +377,15 @@ func runScenario(ctx context.Context, manifest *Manifest, scenario Scenario, opt
 		result.Error = err.Error()
 		return result
 	}
-	result.ScenarioSpecHash = scenarioSpecHash(scenario, before)
+	// Copying replaces symlinks with their files, so the contract is bound to
+	// the fixture itself, as resume and comparison read it.
+	fixture, err := snapshotFiles(fixturePath)
+	if err != nil {
+		result.Status = "setup_failed"
+		result.Error = err.Error()
+		return result
+	}
+	result.ScenarioSpecHash = scenarioSpecHash(scenario, fixture)
 
 	if opts.DryRun {
 		result.Status = "dry_run"
@@ -403,16 +411,20 @@ func runScenario(ctx context.Context, manifest *Manifest, scenario Scenario, opt
 	result.Metadata["deferred_schemas"] = strconv.FormatBool(opts.DeferredSchemas)
 	result.Agent = runShellCommand(ctx, workspace, agentCommand, opts.Timeout, agentEnv, true)
 
-	afterAgent, _ := snapshotFiles(workspace)
+	afterAgent, err := snapshotFiles(workspace)
+	if err != nil {
+		result.Status = "failed"
+		result.Error = fmt.Sprintf("capture agent changes: %v", err)
+		return result
+	}
 	result.ChangedFiles = diffSnapshots(before, afterAgent)
+	result.Metadata["change_snapshot"] = "post_agent"
 
 	for _, command := range scenario.VerificationCommands {
 		verification := runShellCommand(ctx, workspace, command, opts.Timeout, evalEnv(manifest, scenario, workspace, variant), false)
 		result.Verification = append(result.Verification, verification)
 	}
 
-	afterVerify, _ := snapshotFiles(workspace)
-	result.ChangedFiles = diffSnapshots(before, afterVerify)
 	result.Journal = summarizeTrustedExecutionJournal(runtimeDir, workspace, result.Agent.OutputPreview, result.ChangedFiles)
 	result.Metrics = scoreScenario(scenario, result)
 	result.Score = summarizeScore(result.Metrics)
@@ -430,7 +442,7 @@ func runScenario(ctx context.Context, manifest *Manifest, scenario Scenario, opt
 // real workspace/shell (runScenario is the only caller that has to shell
 // out; the decision itself doesn't).
 func scenarioPassed(result Result) bool {
-	return agentDeliveredAnswer(result) && allCommandsSuccessful(result.Verification) &&
+	return result.Error == "" && agentDeliveredAnswer(result) && allCommandsSuccessful(result.Verification) &&
 		behavioralAssertionsSatisfied(result.Metrics) && reliabilityAssertionsSatisfied(result.Metrics)
 }
 
@@ -994,7 +1006,27 @@ func snapshotFiles(root string) (map[string]string, error) {
 		if err != nil {
 			return err
 		}
-		hash, err := fileHash(path)
+		var hash string
+		switch {
+		case d.Type()&os.ModeSymlink != 0:
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			hash = "symlink:" + target
+			// Copying delivers the linked content, which may lie in a skipped directory.
+			if info, statErr := os.Stat(path); statErr == nil && info.Mode().IsRegular() {
+				content, hashErr := fileHash(path)
+				if hashErr != nil {
+					return hashErr
+				}
+				hash += ":" + content
+			}
+		case d.Type().IsRegular():
+			hash, err = fileHash(path)
+		default:
+			return fmt.Errorf("cannot snapshot %s: unsupported file type %s", rel, d.Type())
+		}
 		if err != nil {
 			return err
 		}
@@ -1617,12 +1649,21 @@ func scoreScenario(scenario Scenario, result Result) map[string]bool {
 		"files_edited_recorded":              len(result.ChangedFiles) == 0 || (result.Journal != nil && len(result.Journal.FilesEdited) > 0),
 		"verification_recorded":              result.Journal != nil && len(result.Journal.VerificationCommands) > 0,
 	}
-	// Behavioral assertions are scored ONLY when the scenario declares them, so
-	// scenarios that omit them keep their exact metric set (and committed
-	// baselines). These are the positive signals that a no-op on a green/trap
-	// scenario can't fake — see Scenario field docs.
+	scoreOutcomeAssertions(metrics, scenario, result)
+	if scenario.HybridCandidate != nil {
+		metrics["hybrid_policy_expected"] = hybridPolicyMatchesScenario(scenario, result)
+	}
+	if scenario.HasHybridEfficiencyAssertion() &&
+		!strings.EqualFold(strings.TrimSpace(result.EngineMode), "tools") {
+		metrics["hybrid_efficient_path"] = hybridEfficientPathMatchesScenario(scenario, result)
+	}
+	return metrics
+}
+
+// scoreOutcomeAssertions applies scenario contracts shared across agents.
+func scoreOutcomeAssertions(metrics map[string]bool, scenario Scenario, result Result) {
 	if len(scenario.AnswerMustContain) > 0 {
-		metrics["answer_contains_required"] = answerContainsAll(agentOutput, scenario.AnswerMustContain)
+		metrics["answer_contains_required"] = answerContainsAll(result.Agent.OutputPreview, scenario.AnswerMustContain)
 	}
 	if len(scenario.FileMustChange) > 0 {
 		metrics["required_files_changed"] = allPathsPresent(result.ChangedFiles, scenario.FileMustChange)
@@ -1633,14 +1674,6 @@ func scoreScenario(scenario Scenario, result Result) map[string]bool {
 	if scenario.WorkspaceMustRemainUnchanged {
 		metrics["workspace_unchanged"] = len(result.ChangedFiles) == 0
 	}
-	if scenario.HybridCandidate != nil {
-		metrics["hybrid_policy_expected"] = hybridPolicyMatchesScenario(scenario, result)
-	}
-	if scenario.HasHybridEfficiencyAssertion() &&
-		!strings.EqualFold(strings.TrimSpace(result.EngineMode), "tools") {
-		metrics["hybrid_efficient_path"] = hybridEfficientPathMatchesScenario(scenario, result)
-	}
-	return metrics
 }
 
 func hybridPolicyMatchesScenario(scenario Scenario, result Result) bool {

@@ -9,16 +9,16 @@ import (
 )
 
 func TestRemovedProviderCLIOverrideRejected(t *testing.T) {
-	for _, provider := range []string{"kimi", "minimax"} {
+	for _, provider := range []string{"minimax"} {
 		err := applyRuntimeOverrides(config.DefaultConfig(), provider, "")
-		if err == nil || !strings.Contains(err.Error(), "supported: glm, deepseek, ollama") {
+		if err == nil || !strings.Contains(err.Error(), "supported: glm, deepseek, kimi, ollama") {
 			t.Fatalf("provider %q: error=%v", provider, err)
 		}
 	}
 }
 
 func TestRemovedModelCLIOverrideMigratesConsistently(t *testing.T) {
-	for _, model := range []string{"k3", "kimi-k2.6", "MiniMax-M2.7"} {
+	for _, model := range []string{"MiniMax-M2.7"} {
 		t.Run(model, func(t *testing.T) {
 			cfg := config.DefaultConfig()
 			cfg.API.GLMKey = "test-glm-key-for-removed-provider-migration"

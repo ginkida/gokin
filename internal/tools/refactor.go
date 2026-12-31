@@ -6,15 +6,16 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
-
-	"github.com/bmatcuk/doublestar/v4"
 	"regexp"
+	"slices"
 	"strings"
 
 	"google.golang.org/genai"
 
+	"gokin/internal/git"
 	"gokin/internal/security"
 	"gokin/internal/undo"
 )
@@ -165,6 +166,57 @@ func (t *RefactorTool) Execute(ctx context.Context, args map[string]any) (ToolRe
 	}
 }
 
+// patternFiles expands a workspace glob the way grep does. The pattern comes
+// from the model, so it may not name a place outside the workspace, and
+// credential-like files are left out with a note saying so.
+func (t *RefactorTool) patternFiles(pattern string) ([]string, string, error) {
+	if t.pathValidator == nil {
+		return nil, "", fmt.Errorf("security error: path validator not initialized")
+	}
+	slashPattern := filepath.ToSlash(pattern)
+	if filepath.IsAbs(pattern) || strings.HasPrefix(slashPattern, "/") || filepath.VolumeName(pattern) != "" ||
+		slices.Contains(strings.Split(slashPattern, "/"), "..") {
+		return nil, "", fmt.Errorf("pattern %q must stay inside the workspace: use a relative glob without '..'", pattern)
+	}
+	root, err := t.pathValidator.ValidateDir(t.workDir)
+	if err != nil {
+		return nil, "", fmt.Errorf("path validation failed: %w", err)
+	}
+	var files []string
+	var skipped credentialSkips
+	var ignored *git.GitIgnore
+	err = walkScopedFiles(root, pattern, t.pathValidator, func(path string, entry fs.DirEntry) error {
+		if credentialContent(path, t.pathValidator) {
+			skipped.add(path)
+			return nil
+		}
+		// A FIFO or device would block the read; a link was resolved by the walk.
+		if entry.Type().IsRegular() || entry.Type()&os.ModeSymlink != 0 {
+			files = append(files, path)
+		}
+		return nil
+	}, func(path string) {
+		if ignored == nil {
+			ignored = git.NewGitIgnore(root)
+			_ = ignored.Load() // without rules every link is reported
+		}
+		if !ignored.IsIgnored(path) {
+			skipped.addLink(path)
+		}
+	})
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid pattern: %w", err)
+	}
+	note := skipped.linkNote()
+	if skipped.count > 0 {
+		note = fmt.Sprintf("\n%d credential-like file(s) skipped (e.g. %s); search one with grep path=<file> (requires approval)", skipped.count, skipped.example) + note
+	}
+	if note != "" {
+		note = "\n" + note
+	}
+	return files, note, nil
+}
+
 // executeRename performs safe renaming using AST analysis.
 func (t *RefactorTool) executeRename(ctx context.Context, args map[string]any) (ToolResult, error) {
 	filePath, _ := GetString(args, "file_path")
@@ -178,19 +230,17 @@ func (t *RefactorTool) executeRename(ctx context.Context, args map[string]any) (
 
 	// Determine files to process
 	var files []string
+	var skippedNote string
 	if pattern != "" {
 		// Multi-file rename
-		// doublestar, not filepath.Glob: the latter cannot expand `**`, so the
-		// tool's own default pattern (`**/*.go`) matched NOTHING and a rename
-		// reported "no occurrences found" over a repo full of them.
-		matches, err := doublestar.FilepathGlob(filepath.Join(t.workDir, pattern))
+		matches, note, err := t.patternFiles(pattern)
 		if err != nil {
-			return NewErrorResult(fmt.Sprintf("invalid pattern: %s", err)), nil
+			return NewErrorResult(err.Error()), nil
 		}
 		if len(matches) == 0 {
-			return NewErrorResult(fmt.Sprintf("pattern %q matched no files under %s — nothing was renamed", pattern, t.searchRoot())), nil
+			return NewErrorResult(fmt.Sprintf("pattern %q matched no files under %s — nothing was renamed", pattern, t.searchRoot()) + note), nil
 		}
-		files = matches
+		files, skippedNote = matches, note
 	} else {
 		files = []string{filePath}
 	}
@@ -223,9 +273,9 @@ func (t *RefactorTool) executeRename(ctx context.Context, args map[string]any) (
 		// Nothing changed. If every target ERRORED (path rejected, missing file,
 		// unwritable), that is a failure — surface the reason, don't claim success.
 		if len(errored) > 0 {
-			return NewErrorResult(fmt.Sprintf("rename failed (no files changed):\n%s", strings.Join(errored, "\n"))), nil
+			return NewErrorResult(fmt.Sprintf("rename failed (no files changed):\n%s", strings.Join(errored, "\n")) + skippedNote), nil
 		}
-		return NewSuccessResult(fmt.Sprintf("No occurrences of '%s' found", oldName)), nil
+		return NewSuccessResult(fmt.Sprintf("No occurrences of '%s' found", oldName) + skippedNote), nil
 	}
 
 	// Some files changed: report the REAL changed-file count (not len(results)
@@ -235,6 +285,7 @@ func (t *RefactorTool) executeRename(ctx context.Context, args map[string]any) (
 	if len(errored) > 0 {
 		msg += fmt.Sprintf("\n\n⚠ %d file(s) failed:\n%s", len(errored), strings.Join(errored, "\n"))
 	}
+	msg += skippedNote
 	// Declare the actually-rewritten files (pattern mode has no path args) so
 	// the done-gate records them as touched and the executor invalidates
 	// read-dedup/caches. See "Adding a New Tool" step 14.
@@ -257,6 +308,9 @@ func (t *RefactorTool) validateWritePath(filePath string) (string, error) {
 	}
 	if err := security.IsBlockedWritePath(validPath); err != nil {
 		return "", err
+	}
+	if security.IsExecutableConfigPath(pathBelow(t.workDir, validPath)) {
+		return "", fmt.Errorf("%s holds commands or permissions gokin acts on; change it with the edit tool", validPath)
 	}
 	return validPath, nil
 }
@@ -456,15 +510,15 @@ func (t *RefactorTool) executeFindRefs(_ context.Context, args map[string]any) (
 	}
 
 	// Find matching files
-	matches, err := doublestar.FilepathGlob(filepath.Join(t.workDir, pattern))
+	matches, skippedNote, err := t.patternFiles(pattern)
 	if err != nil {
-		return NewErrorResult(fmt.Sprintf("invalid pattern: %s", err)), nil
+		return NewErrorResult(err.Error()), nil
 	}
 	if len(matches) == 0 {
 		// A zero-FILE pattern is not the same answer as "zero references in the
 		// files I searched". Reporting the former as a confident "no references
 		// found" is the false-unused hazard check_impact was hardened against.
-		return NewErrorResult(fmt.Sprintf("pattern %q matched no files under %s — no files were searched", pattern, t.searchRoot())), nil
+		return NewErrorResult(fmt.Sprintf("pattern %q matched no files under %s — no files were searched", pattern, t.searchRoot()) + skippedNote), nil
 	}
 
 	// Search for references
@@ -497,11 +551,11 @@ func (t *RefactorTool) executeFindRefs(_ context.Context, args map[string]any) (
 	}
 
 	if len(refs) == 0 {
-		return NewSuccessResult(fmt.Sprintf("No references found for '%s'", targetName)), nil
+		return NewSuccessResult(fmt.Sprintf("No references found for '%s'", targetName) + skippedNote), nil
 	}
 
 	return NewSuccessResult(fmt.Sprintf("Found references to '%s' in %d file(s):\n%s",
-		targetName, len(refs), strings.Join(refs, "\n\n"))), nil
+		targetName, len(refs), strings.Join(refs, "\n\n")) + skippedNote), nil
 }
 
 // executeInline inlines a function by replacing call sites with the function body.

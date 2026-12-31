@@ -125,3 +125,116 @@ func TestSensitiveReadBoundaries(t *testing.T) {
 		t.Errorf("dontAsk floor: %+v", r)
 	}
 }
+
+func TestCredentialUploadFloor(t *testing.T) {
+	work := testkit.ResolvedTempDir(t)
+	for _, name := range []string{".env", "app.txt"} {
+		if err := os.WriteFile(filepath.Join(work, name), []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := ContextWithWorkDir(context.Background(), work)
+	upload := func(path, host string) map[string]any {
+		return map[string]any{"action": "upload", "host": host, "local_path": path, "remote_path": "/tmp/x"}
+	}
+
+	bypass := NewManager(nil, false)
+	if r, _ := bypass.Check(ctx, "ssh", upload(".env", "a")); r.Allowed {
+		t.Fatal("bypass mode uploaded a credential file without approval")
+	}
+	if r, _ := bypass.Check(ctx, "ssh", upload("app.txt", "a")); !r.Allowed {
+		t.Fatalf("ordinary upload was gated in bypass mode: %+v", r)
+	}
+	download := upload(".env", "a")
+	download["action"] = "download"
+	if r, _ := bypass.Check(ctx, "ssh", download); !r.Allowed {
+		t.Fatalf("download was gated as an upload: %+v", r)
+	}
+
+	// A Read rule releases the file only where the upload is itself permitted.
+	allows, err := ParseTemporaryToolGrantList("Read(./.env)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bypass.SetRunToolRules(allows, nil)
+	if r, _ := bypass.Check(ctx, "ssh", upload(".env", "a")); !r.Allowed {
+		t.Fatalf("explicit Read rule did not release the upload: %+v", r)
+	}
+	asking := NewManager(nil, true)
+	asking.SetRunToolRules(allows, nil)
+	if r, _ := asking.Check(ctx, "ssh", upload(".env", "a")); r.Allowed {
+		t.Fatal("a Read rule authorized an ssh upload")
+	}
+
+	// A session approval covers one destination.
+	prompts := 0
+	asking = NewManager(nil, true)
+	asking.SetPromptHandler(func(context.Context, *Request) (Decision, error) { prompts++; return DecisionAllowSession, nil })
+	for _, host := range []string{"a", "a", "b"} {
+		if r, _ := asking.Check(ctx, "ssh", upload(".env", host)); !r.Allowed {
+			t.Fatalf("approved upload refused: %+v", r)
+		}
+	}
+	if prompts != 2 {
+		t.Fatalf("prompts = %d, want one per destination", prompts)
+	}
+}
+
+func TestCredentialCopyFloor(t *testing.T) {
+	work := testkit.ResolvedTempDir(t)
+	if err := os.WriteFile(filepath.Join(work, ".env"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(work, "config"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx := ContextWithWorkDir(context.Background(), work)
+	calls := map[string]map[string]any{
+		"copy":  {"source": ".env", "destination": "notes.txt"},
+		"move":  {"source": ".env", "destination": "notes.txt"},
+		"batch": {"operation": "rename", "files": []any{".env"}, "rename_from": ".env", "rename_to": "notes.txt"},
+	}
+	for tool, args := range calls {
+		for _, enabled := range []bool{true, false} {
+			rules := DefaultRules()
+			rules.SetPolicy(tool, LevelAllow)
+			m := NewManager(rules, enabled)
+			response, _ := m.Check(ctx, tool, args)
+			if response.Allowed || !strings.Contains(response.Reason, "--allowed-tools 'Read(./.env)'") {
+				t.Errorf("%s enabled=%v: %+v", tool, enabled, response)
+			}
+			m.SetRunToolRules([]string{"read(./.env)"}, nil)
+			if response, _ = m.Check(ctx, tool, args); !response.Allowed {
+				t.Errorf("%s enabled=%v: the suggested rule does not help: %+v", tool, enabled, response)
+			}
+		}
+		// The Read rule releases the file, not the tool.
+		rules := DefaultRules()
+		rules.SetPolicy(tool, LevelAsk)
+		m := NewManager(rules, true)
+		m.SetRunToolRules([]string{"read(./.env)"}, nil)
+		if response, _ := m.Check(ctx, tool, args); response.Allowed {
+			t.Errorf("%s ran without its own approval", tool)
+		}
+	}
+	// One approval names one destination.
+	m := NewManager(nil, true)
+	prompts := 0
+	m.SetPromptHandler(func(context.Context, *Request) (Decision, error) { prompts++; return DecisionAllowSession, nil })
+	for _, destination := range []string{"a", "a", "b"} {
+		if response, err := m.Check(ctx, "copy", map[string]any{"source": ".env", "destination": destination}); err != nil || !response.Allowed {
+			t.Fatalf("%+v %v", response, err)
+		}
+	}
+	if prompts != 2 {
+		t.Errorf("prompts=%d want 2", prompts)
+	}
+	rules := DefaultRules()
+	rules.SetPolicy("copy", LevelAllow)
+	m = NewManager(rules, true)
+	for _, source := range []string{"main.go", "config", ".env.example"} {
+		if response, _ := m.Check(ctx, "copy", map[string]any{"source": source, "destination": "x"}); !response.Allowed {
+			t.Errorf("ordinary copy of %s: %+v", source, response)
+		}
+	}
+}

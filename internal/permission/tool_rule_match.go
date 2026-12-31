@@ -5,13 +5,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
 )
 
 var readRuleTools = map[string]bool{
-	"diff": true, "git_diff": true, "git_blame": true, "go_to_definition": true, "find_references": true, "go_search": true,
+	"diff": true, "git_diff": true, "git_log": true, "git_blame": true, "review_changes": true, "go_to_definition": true, "find_references": true, "go_search": true,
 	"read": true, "grep": true, "glob": true, "list_dir": true, "tree": true, "lsp": true,
 }
 
@@ -377,7 +378,7 @@ func permissionOperationMayReachPattern(pattern, target, workDir, patternDir, ru
 	}
 	for _, targetCandidate := range targetCandidates {
 		for _, prefixCandidate := range prefixCandidates {
-			if permissionPathWithin(prefixCandidate, targetCandidate) {
+			if permissionPathWithin(foldPermissionPath(prefixCandidate), foldPermissionPath(targetCandidate)) {
 				return true
 			}
 		}
@@ -425,7 +426,7 @@ func permissionPathTargets(runtimeName string, args map[string]any, workDir stri
 			return []string{first, second}, firstOK, padded
 		}
 		return []string{first}, firstOK, padded
-	case "git_diff", "git_blame", "go_to_definition", "find_references", "go_search":
+	case "git_diff", "git_log", "git_blame", "review_changes", "go_to_definition", "find_references", "go_search":
 		value, ok := stringArg(args["file"])
 		return []string{value}, ok, padded
 	case "lsp":
@@ -499,6 +500,14 @@ func permissionPathPatternMatchesAt(pattern, target, workDir, patternDir string,
 		resolved != absoluteTarget {
 		candidates = append(candidates, resolved)
 	}
+	if deny {
+		for i := range patterns {
+			patterns[i] = foldPermissionPath(patterns[i])
+		}
+		for i := range candidates {
+			candidates[i] = foldPermissionPath(candidates[i])
+		}
+	}
 	for _, candidate := range candidates {
 		candidateMatched := false
 		for _, candidatePattern := range patterns {
@@ -522,6 +531,20 @@ func permissionPathPatternMatchesAt(pattern, target, workDir, patternDir string,
 		}
 	}
 	return !deny
+}
+
+// foldPermissionPaths is set where the disk opens a file under any letter case.
+var foldPermissionPaths = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+
+// foldPermissionPath puts a path or path pattern into one letter case, so that
+// a deny or ask rule covers every spelling the disk accepts. Allow rules stay
+// exact: a missed allow only asks. Going through upper case also folds letters
+// such as the long s, which has no lower-case form of its own.
+func foldPermissionPath(path string) string {
+	if !foldPermissionPaths {
+		return path
+	}
+	return strings.ToLower(strings.ToUpper(path))
 }
 
 func permissionSlashPath(value string) string {

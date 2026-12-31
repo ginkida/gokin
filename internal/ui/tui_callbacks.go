@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"gokin/internal/client"
+
 	tea "github.com/charmbracelet/bubbletea"
 )
 
@@ -275,6 +277,11 @@ func (m *Model) SetApplyCodeBlockCallback(onApply func(filename, content string)
 	_ = onApply
 }
 
+// SetReferenceAccessCheck uses the same workspace and directory grants as @file expansion.
+func (m *Model) SetReferenceAccessCheck(allowed func(string) bool) {
+	m.input.referenceAllowed = allowed
+}
+
 // SetWorkDir sets the working directory for display.
 func (m *Model) SetWorkDir(dir string) {
 	m.workDir = dir
@@ -308,12 +315,6 @@ func (m *Model) AddCommands(infos []CommandInfo) {
 	}
 }
 
-// RecordRecentCommand marks the given command as most-recently-used in the
-// input model. Called after successful command dispatch.
-func (m *Model) RecordRecentCommand(name string) {
-	m.input.RecordRecentCommand(name)
-}
-
 // SetShowTokens enables or disables token usage display.
 func (m *Model) SetShowTokens(show bool) {
 	m.showTokens = show
@@ -323,6 +324,28 @@ func (m *Model) SetShowTokens(show bool) {
 func (m *Model) SetProjectInfo(projectType, projectName string) {
 	m.projectType = projectType
 	m.projectName = projectName
+}
+
+// SetProviderModels keeps the picker in sync with /provider, /login and
+// /model. Ollama tags depend on the local installation.
+func (m *Model) SetProviderModels(provider, current string) {
+	m.preview = providerPreview{}
+	m.modelFilter = modelFilter{}
+	m.modelProvider = provider
+	m.modelListRequestID = ""
+	if provider == "ollama" {
+		m.SetAvailableModels([]ModelInfo{{ID: current, Name: current, Description: "Use /model <tag> to select another installed model."}})
+		return
+	}
+	m.SetAvailableModels(hostedModelChoices(provider))
+}
+
+func hostedModelChoices(provider string) []ModelInfo {
+	var models []ModelInfo
+	for _, info := range client.GetModelsForProvider(provider) {
+		models = append(models, ModelInfo{ID: info.ID, Name: info.Name, Description: info.Description})
+	}
+	return models
 }
 
 // SetAvailableModels sets the list of available models for the selector.
@@ -349,12 +372,27 @@ func (m *Model) SetModelSelectCallback(callback func(modelID string)) {
 // rebuild attempt. The same model can be retried, so model ID alone is not an
 // operation identity.
 func (m *Model) SetModelSelectCallbackWithID(callback func(requestID, modelID string)) {
-	m.onModelSelectWithID = callback
+	if callback == nil {
+		m.onModelSelectWithID = nil
+		return
+	}
+	m.onModelSelectWithID = func(id, _, model string) { callback(id, model) }
+}
+
+// SetModelPickerCallbacks connects the live picker to asynchronous catalog
+// discovery and selection. A local tag may match a hosted ID exactly.
+func (m *Model) SetModelPickerCallbacks(list func(string), selectModel func(string, string, string)) {
+	m.onOllamaList, m.onModelSelectWithID = list, selectModel
 }
 
 // SetGitBranch sets the current git branch for display.
 func (m *Model) SetGitBranch(branch string) {
-	m.gitBranch = branch
+	m.gitBranch = safeKeyEntryText(branch)
+}
+
+// SetGitWorkspaceReader installs the optional post-turn status probe.
+func (m *Model) SetGitWorkspaceReader(read func() (dir, branch string)) {
+	m.readGitWorkspace = read
 }
 
 // SetVersion sets the application version for display.
@@ -455,7 +493,7 @@ func (m *Model) RegisterPaletteActions() {
 		},
 		{
 			Name:        "Open Model Selector",
-			Description: "Switch the active AI model",
+			Description: "Select a model · Tab browses providers",
 			Shortcut:    m.keyLabel("Ctrl+K"),
 			Category:    PaletteCategoryInfo{Name: "Session", Icon: "chat", Priority: 1},
 			Enabled:     true,

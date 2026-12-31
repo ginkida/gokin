@@ -9,6 +9,55 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestCredentialsStayWithTheirProvider(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, p := range Providers {
+		for _, env := range p.EnvVars {
+			t.Setenv(env, "")
+		}
+	}
+	for _, key := range []string{"GOKIN_API_KEY", "GOKIN_MODEL", "GOKIN_BACKEND"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("GOKIN_GLM_KEY", "test-glm-environment")
+	cfg := DefaultConfig()
+	loadFromEnv(cfg)
+	cfg.SelectProvider(GetProvider("deepseek"))
+	if cfg.API.HasProvider("deepseek") || cfg.API.GetActiveKey() != "" || cfg.API.LegacyKeyFor("deepseek") != "" {
+		t.Fatal("a GLM environment alias became a DeepSeek credential")
+	}
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(file, []byte("api: {active_provider: deepseek, api_key: saved-ds-key}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFrom(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.API.GetActiveKey() != "saved-ds-key" || cfg.API.GLMKey != "test-glm-environment" {
+		t.Fatal("a provider-specific key displaced another provider's legacy credential")
+	}
+	cfg.SelectProvider(GetProvider("kimi"))
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOKIN_GLM_KEY", "")
+	for _, tc := range []struct{ provider, want string }{
+		{"kimi", ""}, {"glm", ""}, {"deepseek", "saved-ds-key"}, {"ollama", ""}, {"glm", ""},
+	} {
+		if _, err := SaveModelSelection(file, tc.provider, GetProvider(tc.provider).DefaultModel, nil); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := LoadFrom(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if loaded.API.GetActiveKey() != tc.want || loaded.API.LegacyKeyFor("glm") != "" || loaded.API.LegacyKeyFor("deepseek") != "saved-ds-key" {
+			t.Fatalf("wrong legacy credential ownership on %s", tc.provider)
+		}
+	}
+}
+
 func TestEnvironmentCredentialsRemainRuntimeOnlyAcrossSaveAndClone(t *testing.T) {
 	for _, provider := range Providers {
 		for _, env := range provider.EnvVars {

@@ -11,9 +11,29 @@ import (
 	"time"
 
 	"gokin/internal/config"
+	"gokin/internal/hooks"
 
 	"google.golang.org/genai"
 )
+
+type sdkTaskInvocationKey struct{}
+
+type sdkTaskInvocation struct {
+	runtimeID, parentID, prompt string
+	batchMessages               bool
+}
+
+// SDKTaskInvocation returns the public launch call, submitted prompt and whether
+// a user-invoked skill wants its messages delivered together after completion.
+// The runtime ID keeps an inherited invocation from being used by other tools.
+func SDKTaskInvocation(ctx context.Context) (toolUseID, prompt string, batchMessages bool) {
+	runtimeID := hooks.RuntimeInfoFromContext(ctx).ToolUseID
+	invocation, ok := ctx.Value(sdkTaskInvocationKey{}).(sdkTaskInvocation)
+	if ok && invocation.runtimeID == runtimeID {
+		return invocation.parentID, invocation.prompt, invocation.batchMessages
+	}
+	return runtimeID, "", false
+}
 
 // AgentProgress represents progress information from an agent.
 type AgentProgress struct {
@@ -410,6 +430,18 @@ func (t *TaskTool) Execute(ctx context.Context, args map[string]any) (ToolResult
 	ctx = context.WithValue(ctx, taskWorktreeKey{}, GetStringDefault(args, "isolation", "") == "worktree")
 
 	prompt, _ := GetString(args, "prompt")
+	runtimeID := hooks.RuntimeInfoFromContext(ctx).ToolUseID
+	invocation := sdkTaskInvocation{runtimeID: runtimeID, parentID: runtimeID, prompt: prompt}
+	if seed, ok := ctx.Value(forkedSkillKey{}).(forkedSkill); ok {
+		invocation.batchMessages = seed.forUser
+		if seed.toolUseID != "" {
+			invocation.parentID = seed.toolUseID
+		}
+		if prompt == seed.rendered {
+			invocation.prompt = seed.prompt
+		}
+	}
+	ctx = context.WithValue(ctx, sdkTaskInvocationKey{}, invocation)
 	agentType, _ := GetString(args, "subagent_type")
 	description := GetStringDefault(args, "description", "")
 	runInBackground := GetBoolDefault(args, "run_in_background", false)

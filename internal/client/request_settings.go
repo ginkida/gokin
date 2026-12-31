@@ -167,6 +167,13 @@ func (c *requestSettingsClient) GetProvider() string {
 	return ""
 }
 
+func (c *requestSettingsClient) HasPricedCandidate(priced func(provider, model string) bool) bool {
+	if selected := c.selected(c.settings()); selected != nil {
+		return HasPricedCandidate(selected, priced)
+	}
+	return HasPricedCandidate(c.Client, priced) // the request itself reports the bad selection
+}
+
 func (c *requestSettingsClient) EffectiveReasoningEffort(ctx context.Context) string {
 	ctx, selected, err := c.request(ctx)
 	if err != nil {

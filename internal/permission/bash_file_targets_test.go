@@ -2,8 +2,37 @@ package permission
 
 import (
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
+
+func TestLiteralBashChainPreservesArgumentsAndReportsOutput(t *testing.T) {
+	var segments []string
+	var got []string
+	var writes []bool
+	cmd := "cd 'каталог 1' && go test -run '^Test(A|B)$' ./... > 'test results'"
+	ok := IsLiteralBashChain(cmd, func(segment string, _, args []string, redirected bool) bool {
+		segments = append(segments, segment)
+		got = append(got, args...)
+		writes = append(writes, redirected)
+		return true
+	})
+	if !ok || !slices.Equal(segments, []string{"cd 'каталог 1'", "go test -run '^Test(A|B)$' ./..."}) ||
+		!slices.Equal(got, []string{"cd", "каталог 1", "go", "test", "-run", "^Test(A|B)$", "./..."}) ||
+		!slices.Equal(writes, []bool{false, true}) {
+		t.Fatalf("ok=%v, segments=%q, words=%q, output=%v", ok, segments, got, writes)
+	}
+	for _, cmd := range []string{
+		"", "go test &&", "(go test)", "! go test", "go test &", "go test ;", "go test || true",
+		"env=$local go test", "env+=local go test", "env=(a b) go test", "env=local", "go test >&file", "go test 2>&-", "go test $pkg", "go test > $file", "go test < file", "go test | cat",
+		"go test\ntrue", "go test\x00", "go test\xff", strings.Repeat("x", 65537),
+	} {
+		if IsLiteralBashChain(cmd, func(string, []string, []string, bool) bool { return true }) {
+			t.Errorf("incorrectly recognized %q", cmd[:min(len(cmd), 50)])
+		}
+	}
+}
 
 func TestBashFileRulesUseShellScopeAndKeepBashApprovalSeparate(t *testing.T) {
 	root := t.TempDir()

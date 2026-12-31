@@ -73,6 +73,20 @@ check_path() {
     return 1
 }
 
+# verify_checksum DIR FILE compares FILE with its entry in DIR/checksums.txt.
+verify_checksum() {
+    expected="$(awk -v name="$2" '$2 == name || $2 == "*" name { print $1; exit }' "$1/checksums.txt")"
+    [ -n "$expected" ] || error "checksums.txt has no entry for $2"
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$1/$2")"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 "$1/$2")"
+    else
+        error "sha256sum or shasum is required to verify the download."
+    fi
+    [ "${actual%% *}" = "$expected" ] || error "Checksum mismatch for $2. The download is damaged or was altered."
+}
+
 main() {
     log "Installing gokin..."
     log ""
@@ -94,6 +108,10 @@ main() {
 
     log "Downloading ${asset}..."
     curl -fsSL -o "${tmpdir}/${asset}" "$download_url" || error "Failed to download ${download_url}"
+
+    curl -fsSL -o "${tmpdir}/checksums.txt" "https://github.com/${REPO}/releases/download/${version}/checksums.txt" ||
+        error "Failed to download checksums.txt"
+    verify_checksum "$tmpdir" "$asset"
 
     log "Extracting..."
     tar xzf "${tmpdir}/${asset}" -C "$tmpdir" || error "Failed to extract ${asset}"

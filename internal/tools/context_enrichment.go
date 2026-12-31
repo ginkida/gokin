@@ -4,11 +4,62 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"gokin/internal/fileutil"
+	"gokin/internal/security"
 )
+
+// AutomaticReader reads files that go into the conversation without a call
+// naming them: previews of neighbours, tested sources, predicted files. The
+// repository chooses those names, so a link or a credential-like file is
+// skipped here and stays available to an explicit read.
+type AutomaticReader struct {
+	workDir string
+	grants  func() []string        // directories added to the workspace, if any
+	allows  func(path string) bool // the user's Read policy, if any
+}
+
+func NewAutomaticReader(workDir string, grants func() []string, allows func(path string) bool) *AutomaticReader {
+	return &AutomaticReader{workDir: workDir, grants: grants, allows: allows}
+}
+
+// AllowedDirs returns the directories the user has granted so far.
+func (t *ReadTool) AllowedDirs() []string {
+	if t.pathValidator == nil {
+		return nil
+	}
+	return t.pathValidator.AllowedDirs()
+}
+
+// Read returns at most maxBytes from the start of a permitted regular file.
+func (r *AutomaticReader) Read(path string, maxBytes int64) ([]byte, bool) {
+	// The workspace itself may be reached through a link (/var on macOS); only
+	// what lies below it has to be link-free.
+	if rel, err := filepath.Rel(r.workDir, path); err == nil && filepath.IsLocal(rel) {
+		path = rel
+	}
+	dirs := []string{r.workDir}
+	if r.grants != nil {
+		dirs = append(dirs, r.grants()...)
+	}
+	validator := security.NewWorkspacePathValidator(r.workDir, dirs, false)
+	resolved, err := validator.ValidateFile(path)
+	if err != nil || credentialContent(resolved, validator) || r.allows != nil && !r.allows(resolved) {
+		return nil, false
+	}
+	file, err := fileutil.OpenRegularRead(resolved)
+	if err != nil {
+		return nil, false
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxBytes))
+	return data, err == nil
+}
 
 // FilePredictor predicts related files based on access patterns and import graphs.
 // Implemented by ContextPredictor via an adapter to avoid import cycles.
@@ -27,12 +78,21 @@ type PredictedFile struct {
 // after a write/edit, so the model can spot inconsistencies immediately.
 type ContextEnricher struct {
 	workDir   string
+	reader    *AutomaticReader
 	predictor FilePredictor
 }
 
+// Source files longer than this are only looked at up to the limit.
+const enrichmentReadBytes = 1 << 20
+
 // NewContextEnricher creates a new enricher for the given project root.
 func NewContextEnricher(workDir string) *ContextEnricher {
-	return &ContextEnricher{workDir: workDir}
+	return &ContextEnricher{workDir: workDir, reader: NewAutomaticReader(workDir, nil, nil)}
+}
+
+// SetReader installs the reader that knows the user's grants and Read policy.
+func (e *ContextEnricher) SetReader(r *AutomaticReader) {
+	e.reader = r
 }
 
 // SetPredictor sets the file predictor for prediction-based enrichment.
@@ -77,7 +137,7 @@ func (e *ContextEnricher) enrichFromPredictions(filePath string) string {
 		if p.Confidence < 0.3 {
 			continue
 		}
-		summary := readFileSummary(p.Path, 3)
+		summary := e.readFileSummary(p.Path, 3)
 		if summary != "" {
 			hints = append(hints, fmt.Sprintf("%s (%s): %s",
 				filepath.Base(p.Path), p.Reason, summary))
@@ -90,15 +150,14 @@ func (e *ContextEnricher) enrichFromPredictions(filePath string) string {
 }
 
 // readFileSummary reads the first N non-empty, non-comment lines from a file.
-func readFileSummary(path string, lines int) string {
-	f, err := os.Open(path)
-	if err != nil {
+func (e *ContextEnricher) readFileSummary(path string, lines int) string {
+	data, ok := e.reader.Read(path, enrichmentReadBytes)
+	if !ok {
 		return ""
 	}
-	defer f.Close()
 
 	var result []string
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for len(result) < lines && scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line != "" && !strings.HasPrefix(line, "//") && !strings.HasPrefix(line, "#") {
@@ -112,8 +171,10 @@ func readFileSummary(path string, lines int) string {
 func (e *ContextEnricher) enrichWorkflow(filePath string) string {
 	var hints []string
 
-	if ver := readGoModVersion(e.workDir); ver != "" {
-		hints = append(hints, fmt.Sprintf("go.mod specifies go %s", ver))
+	if _, ok := e.reader.Read(filepath.Join(e.workDir, "go.mod"), enrichmentReadBytes); ok {
+		if ver := readGoModVersion(e.workDir); ver != "" {
+			hints = append(hints, fmt.Sprintf("go.mod specifies go %s", ver))
+		}
 	}
 
 	baseName := filepath.Base(filePath)
@@ -131,8 +192,8 @@ func (e *ContextEnricher) enrichWorkflow(filePath string) string {
 		if !strings.HasSuffix(name, ".yml") && !strings.HasSuffix(name, ".yaml") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(workflowDir, name))
-		if err != nil {
+		data, ok := e.reader.Read(filepath.Join(workflowDir, name), enrichmentReadBytes)
+		if !ok {
 			continue
 		}
 		if m := goVersionInWorkflowRe.FindStringSubmatch(string(data)); m != nil {
@@ -148,8 +209,8 @@ var exportedFuncRe = regexp.MustCompile(`^func\s+([A-Z]\w*)\s*\(([^)]*)\)`)
 // enrichTestFile adds exported function signatures from the source file being tested.
 func (e *ContextEnricher) enrichTestFile(testPath string) string {
 	srcPath := strings.TrimSuffix(testPath, "_test.go") + ".go"
-	data, err := os.ReadFile(srcPath)
-	if err != nil {
+	data, ok := e.reader.Read(srcPath, enrichmentReadBytes)
+	if !ok {
 		return ""
 	}
 

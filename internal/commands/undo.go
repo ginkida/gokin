@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 
-	appcontext "gokin/internal/context"
 	"gokin/internal/undo"
 )
 
@@ -297,16 +296,7 @@ func (c *CostCommand) GetMetadata() CommandMetadata {
 func (c *CostCommand) Execute(ctx context.Context, args []string, app AppInterface) (string, error) {
 	stats := app.GetTokenStats()
 
-	var costStr string
-	if stats.CostTracked {
-		costStr = fmt.Sprintf("\n  Cost:   %s", appcontext.FormatCost(stats.EstimatedCost))
-	} else if cm := app.GetContextManager(); cm != nil {
-		tc := cm.GetTokenCounter()
-		if tc != nil {
-			cost := tc.CalculateCostWithCache(stats.InputTokens, stats.OutputTokens, stats.CacheReadInputTokens)
-			costStr = fmt.Sprintf("\n  Cost:   %s", appcontext.FormatCost(cost))
-		}
-	}
+	costStr := fmt.Sprintf("\n  Cost:   %s", sessionCostLabel(stats, app))
 
 	modelStr := ""
 	if ms := app.GetModelSetter(); ms != nil {

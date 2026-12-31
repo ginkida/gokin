@@ -1643,3 +1643,66 @@ func TestHeadlessAgentFlagsAreBoundAndDocumented(t *testing.T) {
 		})
 	}
 }
+
+func TestProviderOverrideKeepsLegacyKeyOwner(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.API.ActiveProvider, cfg.API.APIKey, cfg.Model.Provider = "glm", "glm-owned", "deepseek"
+	if err := applyRuntimeOverrides(cfg, "deepseek", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.NormalizeConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.API.LegacyKeyFor("deepseek") != "" || cfg.API.LegacyKeyFor("glm") != "glm-owned" {
+		t.Fatal("--provider handed the saved key to another provider")
+	}
+}
+
+func TestProviderFlagKeepsSavedModelOfSameProvider(t *testing.T) {
+	for _, tc := range []struct{ name, raw, provider, want string }{
+		{"custom local tag", "api: {active_provider: ollama}\nmodel: {name: 'my-local-model:latest'}", "ollama", "my-local-model:latest"},
+		{"backend alias", "api: {backend: ollama}\nmodel: {name: my-local-model}", "ollama", "my-local-model"},
+		{"tag named like a hosted model", "api: {active_provider: ollama}\nmodel: {name: 'kimi-k2:latest'}", "ollama", "kimi-k2:latest"},
+		{"tag equal to the hosted default", "api: {active_provider: ollama}\nmodel: {name: glm-5.3-flash}", "ollama", "glm-5.3-flash"},
+		{"no saved name", "api: {active_provider: ollama}", "ollama", "llama3.2"},
+		{"gateway model", "api: {active_provider: glm}\nmodel: {name: team-model, custom_base_url: 'https://gateway.invalid'}", "glm", "team-model"},
+		{"other provider", "api: {active_provider: glm}\nmodel: {name: glm-5.4}", "ollama", "llama3.2"},
+		{"other provider without a choice", "model: {name: custom}", "ollama", "llama3.2"},
+		{"from ollama to hosted", "api: {active_provider: ollama}\nmodel: {name: 'glm-5.4:latest'}", "glm", config.DefaultGLMModel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			t.Setenv("GOKIN_MODEL", "")
+			t.Setenv("GOKIN_BACKEND", "")
+			if err := os.WriteFile(path, []byte(tc.raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := loadConfiguredConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := applyRuntimeOverrides(cfg, tc.provider, ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := config.NormalizeConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Model.Provider != tc.provider || cfg.API.ActiveProvider != tc.provider || cfg.Model.Name != tc.want {
+				t.Fatalf("got %s/%s, want %s/%s", cfg.Model.Provider, cfg.Model.Name, tc.provider, tc.want)
+			}
+		})
+	}
+}
+
+func TestProviderFlagKeepsGatewayModelOfBackendAlias(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.API.ActiveProvider, cfg.API.Backend = "", "deepseek"
+	cfg.Model.Provider, cfg.Model.CustomBaseURL = "", "https://gateway.invalid"
+	cfg.Model.SelectName("team-model")
+	if err := applyRuntimeOverrides(cfg, "deepseek", ""); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Model.Name != "team-model" || cfg.Model.CustomBaseURL == "" {
+		t.Fatalf("saved gateway model replaced by %s", cfg.Model.Name)
+	}
+}

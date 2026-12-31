@@ -194,6 +194,17 @@ func TestOllamaClient_CountTokens(t *testing.T) {
 	}
 }
 
+func TestOllamaClient_CountTokensMatchesVisibleHistory(t *testing.T) {
+	c := &OllamaClient{}
+	contents := []*genai.Content{
+		nil, {Role: genai.RoleModel, Parts: []*genai.Part{nil, {Thought: true, Text: "hidden text"}, {Text: "abcd"}}},
+	}
+	resp, err := c.CountTokens(t.Context(), contents)
+	if err != nil || resp.TotalTokens != 5 {
+		t.Fatalf("estimate must ignore nil and hidden parts, got %+v, %v", resp, err)
+	}
+}
+
 func TestOllamaClient_CountTokens_WithFunctionCall(t *testing.T) {
 	c, _ := NewOllamaClient(OllamaConfig{Model: "llama3.2"})
 	contents := []*genai.Content{
@@ -476,7 +487,7 @@ func TestConvertOllamaToolCallToGenai_WithID(t *testing.T) {
 		ID:       "call_xyz",
 		Function: api.ToolCallFunction{Name: "bash", Arguments: args},
 	}
-	fc := c.convertOllamaToolCallToGenai(tc, 0)
+	fc := c.convertOllamaToolCallToGenai(tc)
 	if fc.ID != "call_xyz" {
 		t.Errorf("ID = %q, want \"call_xyz\"", fc.ID)
 	}
@@ -491,9 +502,9 @@ func TestConvertOllamaToolCallToGenai_WithoutID(t *testing.T) {
 	tc := api.ToolCall{
 		Function: api.ToolCallFunction{Name: "edit", Arguments: args},
 	}
-	fc := c.convertOllamaToolCallToGenai(tc, 5)
-	if fc.ID != "call_5" {
-		t.Errorf("ID = %q, want \"call_5\"", fc.ID)
+	fc := c.convertOllamaToolCallToGenai(tc)
+	if fc.ID == "" || fc.ID == c.convertOllamaToolCallToGenai(tc).ID {
+		t.Errorf("missing or reused ID %q", fc.ID)
 	}
 }
 
@@ -893,6 +904,72 @@ func TestConvertHistoryForFallback_ResultEmpty(t *testing.T) {
 	}
 	if !strings.Contains(msgs[0].Content, "Operation completed") {
 		t.Errorf("should contain default text, got %q", msgs[0].Content)
+	}
+}
+
+func TestOllamaReplayPreservesToolBatchAndSystem(t *testing.T) {
+	c, _ := NewOllamaClient(OllamaConfig{Model: "qwen3:8b"})
+	c.SetSystemInstruction("Project rules.")
+	c.SetTurnContext("Keep scope local.")
+	batch := []*genai.FunctionResponse{
+		{ID: "failed", Name: "bash",
+			Response: map[string]any{"success": false, "error": "exit 1", "content": "AssertionError: 5 != 0"}},
+		{ID: "source", Name: "read", Response: map[string]any{"success": true, "content": "return 5"}},
+	}
+	history := []*genai.Content{
+		genai.NewContentFromText("Fix the bug.", genai.RoleUser),
+		{Role: genai.RoleModel, Parts: []*genai.Part{
+			{Text: "private reasoning", Thought: true},
+			{FunctionCall: &genai.FunctionCall{ID: "failed", Name: "bash"}},
+			{FunctionCall: &genai.FunctionCall{ID: "source", Name: "read"}},
+		}},
+	}
+	replay := append(history, &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+		{FunctionResponse: batch[0]}, {FunctionResponse: batch[1]}, {Text: "Do not change tests."},
+	}})
+	for _, tc := range []struct {
+		name     string
+		messages []api.Message
+		fallback bool
+	}{
+		{"native", c.convertHistoryWithResults(history, batch), false},
+		{"native_replay", c.convertHistoryToMessages(replay, "Summarize."), false},
+		{"native_continuation", c.convertHistoryWithResults(replay, nil), false},
+		{"text", c.convertHistoryForFallback(history, batch), true},
+		{"text_replay", c.convertHistoryForFallback(replay, nil), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msgs := tc.messages
+			if len(msgs) < 5 || msgs[0].Role != "system" || msgs[0].Content != "Project rules." ||
+				msgs[2].Role != "assistant" || strings.Contains(msgs[2].Content, "private reasoning") {
+				t.Fatalf("lost system or assistant message: %+v", msgs)
+			}
+			for i, r := range batch {
+				got := msgs[3+i]
+				if tc.fallback {
+					if got.Role != "user" || !strings.Contains(got.Content, "Tool result for "+r.Name) {
+						t.Fatalf("text result: %+v", got)
+					}
+				} else if got.Role != "tool" || got.ToolCallID != r.ID || got.ToolName != r.Name {
+					t.Fatalf("tool result: %+v", got)
+				}
+				if !strings.Contains(got.Content, r.Response["content"].(string)) ||
+					i == 0 && !strings.Contains(got.Content, "exit 1") {
+					t.Fatalf("missing diagnostics: %+v", got)
+				}
+			}
+			var all string
+			for _, m := range msgs {
+				all += m.Content
+			}
+			if strings.Count(all, "Keep scope local.") != 1 || strings.Count(all, "AssertionError") != 1 {
+				t.Fatalf("missing or duplicate context: %s", all)
+			}
+			if tc.name != "text" && tc.name != "native" &&
+				(len(msgs) < 6 || !strings.Contains(msgs[5].Content, "Do not change tests.")) {
+				t.Fatal("lost text following results")
+			}
+		})
 	}
 }
 

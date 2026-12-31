@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"gokin/internal/client"
 	"gokin/internal/config"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -22,6 +23,14 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/rivo/uniseg"
 )
+
+func defaultModelNames() []string {
+	names := []string{"list"}
+	for _, model := range client.AvailableModels {
+		names = append(names, model.ID)
+	}
+	return names
+}
 
 // defaultProviderNames returns all provider names from the registry.
 func defaultProviderNames() []string { return config.ProviderNames() }
@@ -187,24 +196,30 @@ type InputModel struct {
 	styles         *Styles
 	viewportHeight int      // terminal rows available to the main composer; 0 = unconstrained
 	history        []string // Command history
-	historyIndex   int      // Current position in history (-1 = new input)
-	savedInput     string   // Saved current input when browsing history
-	workDir        string   // Working directory for file suggestions
+	historySession *inputHistorySession
+	historyIndex   int    // Current position in history (-1 = new input)
+	savedInput     string // Saved current input when browsing history
+	workDir        string // Working directory for file suggestions
 
 	// Autocomplete
-	commands        []CommandInfo
-	suggestions     []CommandInfo
-	suggestionType  SuggestionType
-	argSuggestions  []string
-	suggestionArg   string
-	fileSuggestions []string
-	suggestionIndex int
+	commands         []CommandInfo
+	suggestions      []CommandInfo
+	suggestionType   SuggestionType
+	argSuggestions   []string
+	suggestionArg    string
+	fileSuggestions  []string
+	files            workspaceFiles
+	referenceAllowed func(string) bool
+	suggestionIndex  int
 	// argNavigated is true once the user explicitly moved the highlight
 	// (↑/↓) inside an ARGUMENT dropdown. Only then does Enter accept the
 	// highlighted option — a bare Enter after typing must stay "run as
 	// typed" so a highlighted destructive flag (--force) is never inserted
 	// by an ordinary submit keystroke (v0.100.106).
-	argNavigated     bool
+	argNavigated bool
+	// lateFiles marks a path menu that a finished workspace scan opened under
+	// ordinary text. Enter still sends the draft until the user navigates.
+	lateFiles        bool
 	showSuggestions  bool
 	suggestionNotice string
 
@@ -214,20 +229,8 @@ type InputModel struct {
 	// treated as read-only afterward — no locking needed.
 	commandAliases map[string]string
 
-	// Recent command names in most-recently-used order (≤ 5 entries). Small
-	// additive score bump so frequently used commands rank first on ties.
-	//
-	// NOTE on synchronization: InputModel is embedded by value in ui.Model,
-	// which Bubble Tea passes by value through Init/Update/View. This
-	// prevents using sync.Mutex or atomic primitives (they carry noCopy and
-	// would trip vet across 20+ call sites). RecordRecentCommand writes
-	// from the app goroutine; updateSuggestions reads from the Bubble Tea
-	// event loop. In practice slice-header assignment is word-sized on all
-	// supported architectures, so the worst case of a race is one keystroke
-	// seeing a stale ranking — not corruption. This matches the existing
-	// pattern for Model setters (AddSystemMessage, SetPermissionsEnabled,
-	// etc.) which also mutate Model state from app goroutines without
-	// locks.
+	// Owned by the Bubble Tea event loop. Only successful command names are
+	// recorded, never their arguments or drafts.
 	recentCommands []string
 
 	// Ghost text (inline completion hint)
@@ -243,6 +246,7 @@ type InputModel struct {
 	historySearchQuery  string
 	historySearchResult string
 	historySearchIndex  int
+	historyMatches      []inputHistoryMatch
 
 	// Placeholder context
 	activeTask string
@@ -288,13 +292,20 @@ func NewInputModel(styles *Styles, workDir string) InputModel {
 	ta.ShowLineNumbers = false
 	ta.SetHeight(1)
 
-	// Violet ›-prompt prefix per the Gokin Classic mockup — pulls the
-	// eye to where typing happens and gives the input area a typographic
-	// anchor that survives across themes via ColorPrimary.
+	// Let the terminal background continue through the composer. The stock
+	// textarea paints a black rectangle under the cursor line, even on light
+	// backgrounds, and the default placeholder is nearly invisible on dark.
 	ta.Prompt = "› "
-	// Violet glyph as the typographic anchor, but un-bold — with the quiet input
-	// border the prompt no longer needs to shout to mark where typing happens.
-	ta.FocusedStyle.Prompt = lipgloss.NewStyle().Foreground(ColorPrimary)
+	ta.SetPromptFunc(2, func(row int) string {
+		if row == 0 {
+			return "› "
+		}
+		return "  "
+	})
+	ta.FocusedStyle.Prompt = lipgloss.NewStyle().Foreground(ColorHighlight).Bold(true)
+	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
+	ta.FocusedStyle.Placeholder = lipgloss.NewStyle().Foreground(ColorMuted)
+	ta.BlurredStyle.Placeholder = ta.FocusedStyle.Placeholder
 	ta.BlurredStyle.Prompt = lipgloss.NewStyle().Foreground(ColorMuted)
 
 	return InputModel{
@@ -333,11 +344,11 @@ func DefaultCommands() []CommandInfo {
 		// Session
 		{Name: "goal", Description: "Work across turns until a completion condition holds", Category: "Session", Usage: "/goal [condition|clear]", Args: []ArgInfo{{Name: "condition", Type: "string", Required: false}}},
 		{Name: "model", Description: "Switch AI model", Category: "Session",
-			// Tab-complete options reflect the v0.65+ supported set —
-			// gemini/claude/gpt entries pre-v0.78.30 were stale references
-			// to providers removed during the v0.65 trim.
-			Args:  []ArgInfo{{Name: "model", Required: false, Type: "option", Options: []string{"list", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.2", "glm-5.1", "deepseek-v4-pro", "deepseek-flash", "deepseek-v4-flash", "ollama"}}},
-			Usage: "/model [name]"},
+			Args: []ArgInfo{
+				{Name: "model", Type: "option", Options: defaultModelNames()},
+				{Name: "provider", Type: "option", OptionsByPrevious: map[string][]string{"list": defaultAllProviderNames()}},
+			},
+			Usage: "/model [name] or /model list [provider|all]"},
 		{Name: "clear", Description: "Clear conversation history", Category: "Session",
 			Args: []ArgInfo{{Name: "force", Required: false, Type: "option", Options: []string{"--force"}}}, Usage: "/clear [--force]"},
 		{Name: "exit", Description: "Exit the interactive session", Category: "Session", Usage: "/exit"},
@@ -383,11 +394,13 @@ func DefaultCommands() []CommandInfo {
 		{Name: "instructions", Description: "Show loaded project instructions (GOKIN.md/CLAUDE.md)", Category: "Session",
 			Args:  []ArgInfo{{Name: "source", Required: false, Type: "option", Options: []string{"--source"}}},
 			Usage: "/instructions [--source]"},
+		{Name: "context", Description: "Show estimated context usage", Category: "Session", Usage: "/context"},
+		{Name: "usage", Description: "Show session token usage and estimated cost", Category: "Session", Usage: "/usage"},
 
 		// Auth & Setup
 		{Name: "login", Description: "Set API key for a provider", Category: "Auth",
-			Args: []ArgInfo{{Name: "provider", Required: false, Type: "option", Options: defaultKeyProviderNames()},
-				{Name: "key", Required: false, Type: "string"}}, Usage: "/login [provider] [key]"},
+			Args:  []ArgInfo{{Name: "provider", Type: "option", Options: defaultKeyProviderNames()}},
+			Usage: "/login [provider] · enter key privately"},
 		{Name: "logout", Description: "Remove API key", Category: "Auth",
 			Args: []ArgInfo{
 				{Name: "provider", Required: false, Type: "option", Options: defaultAllProviderNames()},
@@ -395,7 +408,7 @@ func DefaultCommands() []CommandInfo {
 			}, Usage: "/logout [provider|all] [--force]"},
 		{Name: "provider", Description: "Switch AI provider", Category: "Auth",
 			Args:  []ArgInfo{{Name: "provider", Required: false, Type: "option", Options: defaultProviderNames()}},
-			Usage: "/provider [name]"},
+			Usage: "/provider [name] or /provider ollama <tag>"},
 		{Name: "status", Description: "Show configuration status", Category: "Auth"},
 		{Name: "doctor", Description: "Check environment and configuration", Category: "Auth"},
 		{Name: "config", Description: "Show current configuration", Category: "Auth"},
@@ -506,7 +519,7 @@ func DefaultCommands() []CommandInfo {
 		{Name: "sandbox", Description: "View or configure bash sandbox containment", Category: "Tools",
 			Args:  []ArgInfo{{Name: "mode", Required: false, Type: "option", Options: []string{"on", "off"}}},
 			Usage: "/sandbox [on|off]"},
-		{Name: "effort", Description: "Choose GLM reasoning effort", Category: "Tools",
+		{Name: "effort", Description: "Choose reasoning effort", Category: "Tools",
 			Args:  []ArgInfo{{Name: "level", Required: false, Type: "option", Options: []string{"auto", "low", "high", "max"}}},
 			Usage: "/effort [auto|low|high|max]"},
 		{Name: "thinking", Description: "Configure adaptive/forced reasoning and its token budget", Category: "Tools",
@@ -745,10 +758,20 @@ func (m *InputModel) refreshCompletionStateForValue() {
 
 // Update handles input events.
 func (m InputModel) Update(msg tea.Msg) (InputModel, tea.Cmd) {
-	if m.readline {
-		return m.updateReadline(msg)
+	if result, ok := msg.(fileScanResult); ok {
+		m.receiveFileScan(result)
+		return m, nil
 	}
-	return m.updateInput(msg)
+	var cmd tea.Cmd
+	if m.readline {
+		m, cmd = m.updateReadline(msg)
+	} else {
+		m, cmd = m.updateInput(msg)
+	}
+	if scan := m.startFileScan(); scan != nil {
+		cmd = tea.Batch(cmd, scan)
+	}
+	return m, cmd
 }
 
 func (m InputModel) updateInput(msg tea.Msg) (InputModel, tea.Cmd) {
@@ -899,10 +922,14 @@ func (m InputModel) updateInput(msg tea.Msg) (InputModel, tea.Cmd) {
 				m.suggestionArg = ""
 				return m, nil
 			}
+			if m.showSuggestions && m.suggestionType == SuggestionFile && m.lateFiles {
+				m.clearCompletionState()
+				return m, nil
+			}
 			// Handle autocomplete on Enter
 			if m.showSuggestions {
 				if m.suggestionType == SuggestionCommand && len(m.suggestions) > 0 {
-					if m.exactArgumentlessCommand() {
+					if m.exactRunnableCommand() {
 						m.clearCompletionState()
 						return m, nil
 					}
@@ -948,6 +975,7 @@ func (m InputModel) updateInput(msg tea.Msg) (InputModel, tea.Cmd) {
 				if m.suggestionType == SuggestionArgument {
 					m.argNavigated = true
 				}
+				m.lateFiles = false
 				return m, nil
 			}
 			if !m.onFirstComposerVisualLine() {
@@ -993,6 +1021,7 @@ func (m InputModel) updateInput(msg tea.Msg) (InputModel, tea.Cmd) {
 				if m.suggestionType == SuggestionArgument {
 					m.argNavigated = true
 				}
+				m.lateFiles = false
 				return m, nil
 			}
 			if !m.onLastComposerVisualLine() {
@@ -1081,52 +1110,40 @@ func (m InputModel) handleHistorySearch(msg tea.KeyMsg) (InputModel, tea.Cmd) {
 		// alias retain identical semantics when InputModel is used directly.
 		if len(m.historySearchQuery) > 0 {
 			m.historySearchQuery = removeLastGrapheme(m.historySearchQuery)
-			m.historySearchIndex = len(m.history)
 			m.searchHistory(false)
 		}
 		return m, nil
 	}
 	switch msg.Type {
 	case tea.KeyEnter:
-		// Accept search result
 		if m.historySearchResult != "" {
 			m.setRecalledValue(m.historySearchResult)
 			m.historyIndex = m.historySearchIndex
 		}
-		m.historySearchMode = false
-		m.historySearchQuery = ""
-		m.historySearchResult = ""
-		m.historySearchIndex = -1
+		m.leaveHistorySearch()
 		m.syncTextareaHeight()
 		return m, nil
 
 	case tea.KeyEscape, tea.KeyCtrlC:
-		// Cancel search
-		m.historySearchMode = false
-		m.historySearchQuery = ""
-		m.historySearchResult = ""
-		m.historySearchIndex = -1
+		m.leaveHistorySearch()
 		m.syncTextareaHeight()
 		return m, nil
 
-	case tea.KeyCtrlR:
-		// Search for next match (older)
-		if m.historySearchIndex > 0 {
-			previousResult := m.historySearchResult
-			previousIndex := m.historySearchIndex
+	case tea.KeyCtrlR, tea.KeyUp, tea.KeyCtrlP:
+		if m.historySearchResult == "" && m.historySearchQuery == "" {
 			m.searchHistory(true)
-			if m.historySearchResult == "" && previousResult != "" {
-				m.historySearchResult = previousResult
-				m.historySearchIndex = previousIndex
-			}
+		} else {
+			m.selectHistoryMatch(m.historyMatchPosition() - 1)
 		}
+		return m, nil
+	case tea.KeyDown, tea.KeyCtrlN:
+		m.selectHistoryMatch(m.historyMatchPosition() + 1)
 		return m, nil
 
 	case tea.KeySpace:
 		// Bubble Tea reports a physical space as KeySpace, not KeyRunes. Keep
 		// multi-word reverse search usable with real terminal key events.
 		m.historySearchQuery += " "
-		m.historySearchIndex = len(m.history)
 		m.searchHistory(false)
 		return m, nil
 
@@ -1134,7 +1151,6 @@ func (m InputModel) handleHistorySearch(msg tea.KeyMsg) (InputModel, tea.Cmd) {
 		// Add character to search query
 		if msg.Type == tea.KeyRunes {
 			m.historySearchQuery += sanitizeHistorySearchText(string(msg.Runes))
-			m.historySearchIndex = len(m.history)
 			m.searchHistory(false)
 		}
 		return m, nil
@@ -1146,6 +1162,7 @@ func (m *InputModel) leaveHistorySearch() {
 	m.historySearchQuery = ""
 	m.historySearchResult = ""
 	m.historySearchIndex = -1
+	m.historyMatches = nil
 }
 
 func sanitizeHistorySearchText(value string) string {
@@ -1170,39 +1187,58 @@ func removeLastGrapheme(value string) string {
 	return value[:lastStart]
 }
 
-// searchHistory searches history for the current query. allowEmpty is used by
-// an explicit repeated Ctrl+R, where an empty query means "older entry" just
-// like conventional reverse-search; editing the query back to empty restores
-// the neutral placeholder instead.
-func (m *InputModel) searchHistory(allowEmpty bool) {
-	if m.historySearchQuery == "" && !allowEmpty {
-		m.historySearchResult = ""
-		return
-	}
-
-	query := strings.ToLower(m.historySearchQuery)
-	for i := m.historySearchIndex - 1; i >= 0; i-- {
-		if query == "" || strings.Contains(strings.ToLower(m.history[i]), query) {
-			m.historySearchResult = m.history[i]
-			m.historySearchIndex = i
-			return
-		}
-	}
-	// No match found
-	m.historySearchResult = ""
+type inputHistoryMatch struct {
+	index  int
+	offset int // Byte offset in the original entry, before case folding.
 }
 
-func (m InputModel) historySearchCanSearchOlder() bool {
-	if m.historySearchIndex <= 0 {
-		return false
-	}
+// Rebuild the match list only when the query changes. Keep indices into
+// sanitized history, never clipped previews, so accepting a multiline paste
+// restores the full text and Down can return to the original draft.
+func (m *InputModel) searchHistory(allowEmpty bool) {
+	m.historyMatches = nil
+	m.historySearchIndex = len(m.history)
+	m.historySearchResult = ""
 	query := strings.ToLower(m.historySearchQuery)
-	for i := m.historySearchIndex - 1; i >= 0; i-- {
-		if query == "" || strings.Contains(strings.ToLower(m.history[i]), query) {
-			return true
-		}
+	if query == "" && !allowEmpty {
+		return
 	}
-	return false
+	for i, entry := range m.history {
+		offset := 0
+		if query != "" {
+			lower := strings.ToLower(strings.ReplaceAll(entry, "\n", " "))
+			at := strings.Index(lower, query)
+			if at < 0 {
+				continue
+			}
+			// A case conversion can change byte counts (for example K → k).
+			// Map the offset once, never on every frame while browsing.
+			if len(lower) == len(entry) {
+				offset = at
+			} else {
+				for range lower[:at] {
+					_, size := utf8.DecodeRuneInString(entry[offset:])
+					offset += size
+				}
+			}
+		}
+		m.historyMatches = append(m.historyMatches, inputHistoryMatch{index: i, offset: offset})
+	}
+	m.selectHistoryMatch(len(m.historyMatches) - 1)
+}
+
+func (m InputModel) historyMatchPosition() int {
+	return sort.Search(len(m.historyMatches), func(i int) bool {
+		return m.historyMatches[i].index >= m.historySearchIndex
+	})
+}
+
+func (m *InputModel) selectHistoryMatch(pos int) {
+	if pos < 0 || pos >= len(m.historyMatches) {
+		return
+	}
+	idx := m.historyMatches[pos].index
+	m.historySearchIndex, m.historySearchResult = idx, m.history[idx]
 }
 
 func (m *InputModel) setRecalledValue(value string) {
@@ -1345,12 +1381,23 @@ func (m *InputModel) updateSuggestions(input string) {
 		}
 	}
 
-	// Recent-usage bonus — small additive so frequently used commands win
-	// ties but don't override semantic matches. Most-recent = highest bonus.
-	for i, name := range m.recentCommands {
-		for j := range scored {
-			if scored[j].cmd.Name == name {
-				scored[j].score += 30 - i*3
+	// An empty query is a launcher. Show recent successes first and fill
+	// the remaining slots with common actions from the installed commands.
+	// Once typing starts, an exact match must beat a recent longer name.
+	for j, match := range scored {
+		if prefix == "" {
+			scored[j].score = launcherPriority(match.cmd.Name)
+		} else if strings.EqualFold(match.cmd.Name, prefix) {
+			scored[j].score = 2100
+		}
+		for i, name := range m.recentCommands {
+			if match.cmd.Name == name {
+				if prefix == "" {
+					scored[j].score = 100 - i
+				} else {
+					scored[j].score += 30 - i*3
+				}
+				break
 			}
 		}
 	}
@@ -1603,23 +1650,29 @@ func (m *InputModel) updateGhostText(prefix string) {
 	}
 }
 
+func (m InputModel) isPathArgument(input string) bool {
+	command, argIndex, prefix, ok := m.commandArgumentContext(input)
+	if !ok || argIndex < 0 || argIndex >= len(command.Args) {
+		return false
+	}
+	arg := command.Args[argIndex]
+	if arg.Type == "path" {
+		return true
+	}
+	// Optional flags do not consume a positional slot when omitted. If the
+	// typed value is not a flag and the following argument is a path, treat
+	// it as that path (e.g. /add-dir <path> without --persist).
+	return arg.Type == "option" && !strings.HasPrefix(prefix, "-") && argIndex+1 < len(command.Args) && command.Args[argIndex+1].Type == "path"
+}
+
 // shouldSuggestFiles returns true if the input looks like a path or command argument.
 func (m InputModel) shouldSuggestFiles(input string) bool {
 	if input == "" {
 		return false
 	}
 
-	if command, argIndex, prefix, ok := m.commandArgumentContext(input); ok && argIndex >= 0 && argIndex < len(command.Args) {
-		arg := command.Args[argIndex]
-		if arg.Type == "path" {
-			return true
-		}
-		// Optional flags do not consume a positional slot when omitted. If the
-		// typed value is not a flag and the following argument is a path, treat
-		// it as that path (e.g. /add-dir <path> without --persist).
-		if arg.Type == "option" && !strings.HasPrefix(prefix, "-") && argIndex+1 < len(command.Args) && command.Args[argIndex+1].Type == "path" {
-			return true
-		}
+	if m.isPathArgument(input) {
+		return true
 	}
 
 	// Suggest if current word looks like a path (contains /, ., or is part of a known path).
@@ -1639,8 +1692,7 @@ func (m InputModel) shouldSuggestFiles(input string) bool {
 	return len(lastWord) >= 2 && (strings.Contains(lastWord, "/") || strings.Contains(lastWord, "."))
 }
 
-// updateFileSuggestions finds file matches for the current input.
-// updateAtFileSuggestions globs file matches for an @-reference word (e.g.
+// updateAtFileSuggestions finds matches for an @-reference word (e.g.
 // "@src/ma"), mirroring updateFileSuggestions but on the @-stripped prefix. The
 // matches are stored as absolute paths; acceptFileSuggestion re-adds the @.
 func (m *InputModel) updateAtFileSuggestions(word string) {
@@ -1657,7 +1709,7 @@ func (m *InputModel) updateAtFileSuggestions(word string) {
 	}
 	prefix := strings.TrimPrefix(word, "@")
 
-	matches, _ := filepath.Glob(filepath.Join(m.workDir, prefix+"*"))
+	matches := m.referencePrefixMatches(prefix)
 	if len(matches) == 0 && !filepath.IsAbs(prefix) {
 		matches = m.searchFilesFuzzy(prefix)
 	}
@@ -1687,6 +1739,7 @@ func (m *InputModel) updateFileSuggestions(input string) {
 	m.suggestionArg = ""
 	m.suggestionType = SuggestionFile
 	m.suggestionNotice = ""
+	m.lateFiles = false
 	if !m.fileSuggestionsReady() {
 		m.showSuggestions = false
 		m.fileSuggestions = nil
@@ -1757,30 +1810,6 @@ func (m *InputModel) fileSuggestionsReady() bool {
 	return true
 }
 
-// searchFilesFuzzy performs a shallow search for files matching a query.
-func (m InputModel) searchFilesFuzzy(query string) []string {
-	var results []string
-	maxResults := 10
-
-	filepath.Walk(m.workDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || len(results) >= maxResults {
-			return filepath.SkipDir
-		}
-		// Skip hidden dirs
-		if info.IsDir() && strings.HasPrefix(info.Name(), ".") && info.Name() != "." {
-			return filepath.SkipDir
-		}
-
-		rel, _ := filepath.Rel(m.workDir, path)
-		if fuzzyScore(rel, query) > 0 {
-			results = append(results, path)
-		}
-		return nil
-	})
-
-	return results
-}
-
 // View renders the input component.
 func (m InputModel) View() string {
 	var result strings.Builder
@@ -1817,7 +1846,18 @@ func (m InputModel) View() string {
 		result.WriteString("\n")
 	}
 
-	// Input field with ghost text
+	// Use a complete, readable placeholder even when a rotating tip would
+	// wrap below the only visible row. The underlying hint survives a resize.
+	if m.textarea.Value() == "" && lipgloss.Width(m.textarea.Placeholder) > m.textarea.Width() {
+		switch {
+		case m.readline && m.stashedDraft != nil:
+			m.textarea.Placeholder = completionFooter(m.textarea.Width(), "Ctrl+S restore", "Ctrl+S")
+		case m.activeTask != "":
+			m.textarea.Placeholder = truncateForWidth(safeKeyEntryText(m.activeTask), m.textarea.Width())
+		case strings.HasPrefix(m.textarea.Placeholder, "Message"):
+			m.textarea.Placeholder = completionFooter(m.textarea.Width(), "Message or /command", "Message", "Ask")
+		}
+	}
 	inputView := m.textarea.View()
 	if m.ghostText != "" && m.ghostEnabled && !m.showSuggestions {
 		// Render ghost text inline (after input)
@@ -1840,13 +1880,18 @@ func (m InputModel) renderHistorySearch(maxRows int) string {
 
 	query := m.historySearchQuery
 	if query == "" {
-		query = "Type to search previous messages"
+		query = "Recent"
 	}
-	header := searchStyle.Render(truncateForWidth("History search · "+query, width))
-	main := "Start typing to filter"
+	header := searchStyle.Render(truncateMiddleForWidth("History search · "+query, width))
+	main := "No history yet"
 	mainStyle := queryStyle
 	if m.historySearchResult != "" {
-		main = "Match · " + safeKeyEntryText(m.historySearchResult)
+		pos := m.historyMatchPosition()
+		if pos < len(m.historyMatches) {
+			main = "Match · " + m.historyMatchExcerpt(m.historyMatches[pos], max(1, width-8))
+		} else {
+			main = "Match · " + safeKeyEntryText(m.historySearchResult)
+		}
 		mainStyle = resultStyle
 	} else if m.historySearchQuery != "" {
 		main = "No matching history"
@@ -1858,11 +1903,16 @@ func (m InputModel) renderHistorySearch(maxRows int) string {
 	switch {
 	case m.historySearchResult != "":
 		footer := "Esc cancel · Enter use"
-		if m.historySearchCanSearchOlder() {
+		pos := m.historyMatchPosition()
+		if pos > 0 {
 			footer += " · Ctrl+R older"
-			footerVariants = append(footerVariants, footer, "Esc · Enter · Ctrl+R")
-		} else {
-			footerVariants = append(footerVariants, footer)
+		}
+		if len(m.historyMatches) > 1 {
+			footerVariants = append(footerVariants, footer+" · ↑↓ browse")
+		}
+		footerVariants = append(footerVariants, footer)
+		if pos > 0 {
+			footerVariants = append(footerVariants, "Esc · Enter · Ctrl+R")
 		}
 		footerVariants = append(footerVariants, "Esc · Enter")
 	case m.historySearchQuery != "":
@@ -1870,21 +1920,64 @@ func (m InputModel) renderHistorySearch(maxRows int) string {
 	default:
 		footer := "Esc cancel"
 		if len(m.history) > 0 {
-			footer += " · Ctrl+R newest"
+			footer += " · Ctrl+R newest · Type to filter"
 		}
-		footer += " · Type to filter"
 		footerVariants = []string{footer, "Esc · Type"}
 	}
 	footerVariants = append(footerVariants, "Esc", "⎋")
 	footer := completionFooter(width, footerVariants...)
 
+	// Show a few recent entries before a query, with no implicit selection.
+	// A stray Enter must never replace the draft with a previous command.
+	if m.historySearchQuery == "" && m.historySearchResult == "" && len(m.history) > 0 {
+		var lines []string
+		count := min(5, len(m.history))
+		if maxRows < 0 || maxRows > 2 {
+			lines = append(lines, header)
+		}
+		if maxRows >= 0 {
+			count = min(count, maxRows-1-len(lines))
+		}
+		for i := len(m.history) - count; i < len(m.history); i++ {
+			entry := m.historyMatchExcerpt(inputHistoryMatch{index: i}, width)
+			lines = append(lines, resultStyle.Render(entry))
+		}
+		return strings.Join(append(lines, resultStyle.Render(footer)), "\n")
+	}
 	if maxRows == 1 {
 		return resultStyle.Render(truncateMiddleForWidth(ansi.Strip(mainStyle.Render(main))+" · "+footer, width))
 	}
 	if maxRows == 2 {
 		return mainStyle.Render(main) + "\n" + resultStyle.Render(footer)
 	}
-	return strings.Join([]string{header, mainStyle.Render(main), resultStyle.Render(footer)}, "\n")
+	if len(m.historyMatches) < 2 || width < 22 {
+		return strings.Join([]string{header, mainStyle.Render(main), resultStyle.Render(footer)}, "\n")
+	}
+	count := len(m.historyMatches)
+	capacity := min(5, count)
+	if maxRows > 0 {
+		capacity = min(capacity, maxRows-2)
+	}
+	pos := m.historyMatchPosition()
+	start := min(max(pos-capacity/2, 0), count-capacity)
+	position := fmt.Sprintf("  %d/%d", pos+1, count)
+	header = searchStyle.Render(truncateMiddleForWidth("History search · "+query, width-lipgloss.Width(position)))
+	lines := []string{header + resultStyle.Render(position)}
+	for i, match := range m.historyMatches[start : start+capacity] {
+		prefix := "  "
+		style := resultStyle
+		if i+start == pos {
+			prefix = searchStyle.Render("> ")
+			style = queryStyle
+		}
+		entry := m.historyMatchExcerpt(match, width-2)
+		lines = append(lines, prefix+style.Render(entry))
+	}
+	return strings.Join(append(lines, resultStyle.Render(footer)), "\n")
+}
+
+func (m InputModel) historyMatchExcerpt(match inputHistoryMatch, width int) string {
+	return safeKeyEntryText(focusedExcerpt(m.history[match.index], match.offset, width))
 }
 
 // historySearchSurfaceReadable keeps reverse-search from becoming an invisible
@@ -2075,20 +2168,15 @@ func (m InputModel) renderPausedSuggestions(maxRows int) string {
 }
 
 func (m InputModel) renderSuggestionBox() string {
+	// One left rail connects the list to the composer without stacking two
+	// framed boxes. Navigation and usage stay next to the selected item.
 	boxStyle := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(ColorBorder).
-		Padding(0, 1)
-
-	selectedStyle := lipgloss.NewStyle().
-		Bold(true).
-		Foreground(ColorSecondary)
-
-	normalStyle := lipgloss.NewStyle().
-		Foreground(ColorText)
-
-	descStyle := lipgloss.NewStyle().
-		Foreground(ColorDim)
+		Border(lipgloss.NormalBorder(), false, false, false, true).
+		BorderForeground(ColorPrimary).
+		PaddingLeft(1)
+	selectedStyle := lipgloss.NewStyle().Bold(true).Foreground(ColorHighlight)
+	normalStyle := lipgloss.NewStyle().Foreground(ColorText)
+	descStyle := lipgloss.NewStyle().Foreground(ColorMuted)
 
 	var lines []string
 	maxShow := 6
@@ -2114,32 +2202,25 @@ func (m InputModel) renderSuggestionBox() string {
 			lines = append(lines, descStyle.Render(indicator))
 		}
 
+		// Avoid a moving description column when filtering or scrolling.
+		// Unusually long command names can use a row to themselves.
+		columnWidth := min(19, max(lineBudget/3, 10))
 		for i := start; i < end; i++ {
 			cmd := m.suggestions[i]
-			style := normalStyle
-			prefix := "  "
-			if i == m.suggestionIndex {
-				style = selectedStyle
-				prefix = "> "
+			label := "/" + safeKeyEntryText(cmd.Name)
+			if lineBudget > 0 {
+				label = truncateMiddleForWidth(label, max(lineBudget-2, 1))
 			}
-
-			line := prefix + style.Render("/"+cmd.Name)
-			// Category badge intentionally omitted — the description
-			// already conveys the command's intent, and a vertical
-			// column of `[Category]` brackets running down 6 lines of
-			// suggestions made the eye jump between the brackets and
-			// the prose. One signal per line.
-			if cmd.Description != "" {
-				desc := cmd.Description
-				if lineBudget > 0 {
-					if b := lineBudget - lipgloss.Width(prefix+"/"+cmd.Name) - 1; b > 0 {
-						desc = truncateForWidth(desc, b)
-					} else {
-						desc = "" // no room for a description on this width
-					}
-				}
-				if desc != "" {
-					line += " " + descStyle.Render(desc)
+			line := "  " + normalStyle.Render(label)
+			description := descStyle
+			if i == m.suggestionIndex {
+				line = selectedStyle.Render("> " + label)
+				description = normalStyle
+			}
+			if desc := safeKeyEntryText(cmd.Description); desc != "" {
+				offset := max(columnWidth, lipgloss.Width(line)+2)
+				if room := lineBudget - offset; room >= 6 {
+					line = padRight(line, offset) + description.Render(truncateForWidth(desc, room))
 				}
 			}
 			lines = append(lines, line)
@@ -2151,18 +2232,10 @@ func (m InputModel) renderSuggestionBox() string {
 
 		if m.suggestionIndex >= 0 && m.suggestionIndex < len(m.suggestions) {
 			selected := m.suggestions[m.suggestionIndex]
-			footer := completionFooter(lineBudget,
-				"Enter/Tab complete · Esc close",
-				"Enter/Tab · Esc",
-			)
-			lines = append(lines, descStyle.Render(footer))
-			if selected.Usage != "" {
-				usage := "Usage: " + strings.Join(strings.Fields(selected.Usage), " ")
-				if lineBudget > 0 {
-					usage = truncateForWidth(usage, lineBudget)
-				}
-				lines = append(lines, descStyle.Render(usage))
+			if usage := safeKeyEntryText(selected.Usage); usage != "" && usage != "/"+selected.Name {
+				lines = append(lines, descStyle.Render(truncateForWidth("Usage: "+usage, lineBudget)))
 			}
+			lines = append(lines, descStyle.Render(m.commandCompletionFooter(lineBudget)))
 		}
 	} else if m.suggestionType == SuggestionArgument {
 		if len(m.argSuggestions) < maxShow {
@@ -2214,8 +2287,7 @@ func (m InputModel) renderSuggestionBox() string {
 		}
 
 		for i := start; i < end; i++ {
-			path := m.fileSuggestions[i]
-			rel, _ := filepath.Rel(m.workDir, path)
+			rel := m.completionPathLabel(m.fileSuggestions[i])
 			style := normalStyle
 			prefix := "  "
 			if i == m.suggestionIndex {
@@ -2237,19 +2309,32 @@ func (m InputModel) renderSuggestionBox() string {
 		if indicator := suggestionOverflowIndicator("↓", len(m.fileSuggestions)-end, lineBudget); indicator != "" {
 			lines = append(lines, descStyle.Render(indicator))
 		}
-		lines = append(lines, descStyle.Render(completionFooter(lineBudget,
-			"Enter/Tab insert path · Esc close",
-			"Enter/Tab add · Esc",
-			"Enter/Tab · Esc",
-		)))
+		action := "Enter/Tab insert path · Esc close"
+		if m.suggestionIndex >= 0 && m.suggestionIndex < len(m.fileSuggestions) &&
+			strings.HasSuffix(m.fileSuggestions[m.suggestionIndex], string(filepath.Separator)) {
+			action = "Enter/Tab open folder · Esc close"
+		}
+		variants := []string{action, "Enter/Tab add · Esc", "Enter/Tab · Esc"}
+		if m.suggestionType == SuggestionFile && m.lateFiles {
+			variants = []string{"Tab insert path · Enter send · Esc close", "Tab add · Enter send · Esc", "Tab · Enter · Esc"}
+		}
+		lines = append(lines, descStyle.Render(completionFooter(lineBudget, variants...)))
 	}
 
 	return boxStyle.Render(strings.Join(lines, "\n"))
 }
 
+func (m InputModel) commandCompletionFooter(width int) string {
+	if m.exactRunnableCommand() {
+		return completionFooter(width, "Enter run · Tab complete · Esc close", "Enter run · Tab · Esc", "Enter/Tab · Esc")
+	}
+	return completionFooter(width,
+		"Navigate (↑/↓) · Enter/Tab complete · Esc close",
+		"Enter/Tab complete · Esc close", "Enter/Tab · Esc")
+}
+
 // renderCompactSuggestions keeps the selected completion and its real actions
-// visible when a bordered dropdown would be cropped by a short terminal. The
-// current row is always included; neighboring rows use only leftover space.
+// visible when the list would be cropped by a short terminal.
 func (m InputModel) renderCompactSuggestions(maxRows int) string {
 	if maxRows <= 0 {
 		return ""
@@ -2261,7 +2346,7 @@ func (m InputModel) renderCompactSuggestions(maxRows int) string {
 
 	var labels []string
 	selected := m.suggestionIndex
-	footer := "Enter/Tab complete · Esc close"
+	footer := m.commandCompletionFooter(width)
 	switch m.suggestionType {
 	case SuggestionCommand:
 		for _, command := range m.suggestions {
@@ -2274,13 +2359,12 @@ func (m InputModel) renderCompactSuggestions(maxRows int) string {
 		footer = "Tab complete · Enter run · Esc close"
 	default:
 		for _, path := range m.fileSuggestions {
-			rel, err := filepath.Rel(m.workDir, path)
-			if err != nil {
-				rel = path
-			}
-			labels = append(labels, safeKeyEntryText(rel))
+			labels = append(labels, m.completionPathLabel(path))
 		}
 		footer = "Enter/Tab insert · Esc close"
+		if m.suggestionType == SuggestionFile && m.lateFiles {
+			footer = "Tab insert · Enter send · Esc close"
+		}
 	}
 	if len(labels) == 0 {
 		return ""
@@ -2294,6 +2378,8 @@ func (m InputModel) renderCompactSuggestions(maxRows int) string {
 		actions := "Enter/Tab · Esc"
 		if m.suggestionType == SuggestionArgument {
 			actions = "Tab · Enter run · Esc"
+		} else if m.suggestionType == SuggestionFile && m.lateFiles {
+			actions = "Tab · Enter send · Esc"
 		}
 		prefix := "> "
 		suffix := " · " + actions
@@ -2528,10 +2614,7 @@ func (m *InputModel) Reset() {
 	m.suggestionNotice = ""
 	m.showArgHints = false
 	m.currentCommand = nil
-	m.historySearchMode = false
-	m.historySearchQuery = ""
-	m.historySearchResult = ""
-	m.historySearchIndex = -1
+	m.leaveHistorySearch()
 
 	// Fresh compose → next discovery tip. Cheap: one modulo + a string-header
 	// copy, and the textarea only renders the placeholder while empty anyway.
@@ -2642,10 +2725,31 @@ func (m InputModel) Height() int {
 	return m.textarea.Height()
 }
 
+// Use the textarea's actual wrap points (including wide characters and
+// whole-word wrapping). Inspect a cursor copy so moving the caret cannot
+// change how many rows are visible. Stop as soon as the composer is full.
+func composerVisualRows(ta textarea.Model) int {
+	if ta.LineCount() >= maxComposerLines {
+		return maxComposerLines
+	}
+	rows := max(ta.LineInfo().Height, 1)
+	for up := ta; rows < maxComposerLines && up.Line() > 0; {
+		up.CursorStart()
+		up.CursorUp()
+		rows += max(up.LineInfo().Height, 1)
+	}
+	for down := ta; rows < maxComposerLines && down.Line()+1 < down.LineCount(); {
+		down.CursorEnd()
+		down.CursorDown()
+		rows += max(down.LineInfo().Height, 1)
+	}
+	return min(rows, maxComposerLines)
+}
+
 func (m *InputModel) syncTextareaHeight() {
-	desired := min(strings.Count(m.textarea.Value(), "\n")+1, maxComposerLines)
-	if m.historySearchMode {
-		desired = 1
+	desired := 1
+	if !m.historySearchMode {
+		desired = composerVisualRows(m.textarea)
 	}
 	if m.viewportHeight > 0 {
 		// Input border consumes two rows and the status bar owns the final row.
@@ -2656,6 +2760,24 @@ func (m *InputModel) syncTextareaHeight() {
 	desired = max(desired, 1)
 	if m.textarea.Height() != desired {
 		m.textarea.SetHeight(desired)
+		if !m.historySearchMode && m.textarea.LineCount() <= desired {
+			// Bubbles scrolls using the previous height before we can grow.
+			// Re-anchor the viewport at the first line on a height change,
+			// then restore the cursor without modifying the draft or pastes.
+			row, info := m.textarea.Line(), m.textarea.LineInfo()
+			for range row {
+				m.textarea.CursorStart()
+				m.textarea.CursorUp()
+			}
+			m.textarea.CursorStart()
+			m.textarea, _ = m.textarea.Update(nil)
+			for range row {
+				m.textarea.CursorEnd()
+				m.textarea.CursorDown()
+			}
+			m.textarea.SetCursor(info.StartColumn + info.ColumnOffset)
+			m.textarea, _ = m.textarea.Update(nil)
+		}
 	}
 }
 
@@ -2670,10 +2792,14 @@ func (m InputModel) auxiliaryRowBudget() int {
 // AddToHistory adds a command to the history.
 func (m *InputModel) AddToHistory(cmd string) {
 	cmd = sanitizeHistoryEntry(cmd)
-	if cmd == "" || len(cmd) > maxInputHistoryEntryBytes {
+	if cmd == "" || len(cmd) > maxInputHistoryEntryBytes || m.loginWithCredentials(cmd) {
 		return
 	}
 
+	m.addHistoryEntry(cmd)
+}
+
+func (m *InputModel) addHistoryEntry(cmd string) {
 	// Don't add duplicates of the last entry
 	if len(m.history) > 0 && m.history[len(m.history)-1] == cmd {
 		return
@@ -2682,6 +2808,9 @@ func (m *InputModel) AddToHistory(cmd string) {
 	m.history = append(m.history, cmd)
 
 	m.history = boundInputHistory(m.history)
+	if m.historySearchMode {
+		m.searchHistory(m.historySearchResult != "")
+	}
 }
 
 func sanitizeHistoryEntry(entry string) string {
@@ -2705,6 +2834,7 @@ func sanitizeHistoryEntry(entry string) string {
 // SetWidth sets the input width.
 func (m *InputModel) SetWidth(width int) {
 	m.textarea.SetWidth(max(width-4, 1)) // Account for border padding, minimum 1
+	m.syncTextareaHeight()
 	if m.historySearchMode && !m.historySearchSurfaceReadable() {
 		m.leaveHistorySearch()
 		m.syncTextareaHeight()
@@ -2720,6 +2850,7 @@ func (m *InputModel) SetWorkDir(workDir string) {
 		return
 	}
 	m.workDir = workDir
+	m.files = workspaceFiles{}
 	// Any open filesystem suggestions belong to the previous workspace.
 	if m.suggestionType == SuggestionFile || m.suggestionType == SuggestionAtFile {
 		m.showSuggestions = false
@@ -2765,7 +2896,8 @@ func (m *InputModel) GetHistory() []string {
 func (m *InputModel) SetHistory(history []string) {
 	m.history = make([]string, 0, min(len(history), maxHistorySize))
 	for _, entry := range history {
-		if entry = sanitizeHistoryEntry(entry); entry != "" && len(entry) <= maxInputHistoryEntryBytes {
+		entry = sanitizeHistoryEntry(entry)
+		if entry != "" && len(entry) <= maxInputHistoryEntryBytes && !m.loginWithCredentials(entry) {
 			m.history = append(m.history, entry)
 		}
 	}
@@ -2773,6 +2905,14 @@ func (m *InputModel) SetHistory(history []string) {
 	m.historyIndex = -1
 	m.savedInput = ""
 	m.savedPasteSpans = nil
+	if m.historySearchMode {
+		m.leaveHistorySearch()
+		m.syncTextareaHeight()
+	}
+}
+
+func inputHistoryRecordSize(entry string) int {
+	return len("q:") + len(strconv.Quote(entry)) + 1
 }
 
 // boundInputHistory retains the newest contiguous suffix that can always be
@@ -2781,7 +2921,7 @@ func boundInputHistory(history []string) []string {
 	start := len(history)
 	totalBytes := 0
 	for start > 0 && len(history)-start < maxHistorySize {
-		recordBytes := len("q:") + len(strconv.Quote(history[start-1])) + 1
+		recordBytes := inputHistoryRecordSize(history[start-1])
 		if recordBytes > maxInputHistoryRecordBytes || totalBytes > maxInputHistoryFileBytes-recordBytes {
 			break
 		}
@@ -2853,6 +2993,9 @@ func (m *InputModel) SaveHistory() error {
 	var data strings.Builder
 	for _, cmd := range m.history {
 		entry := sanitizeHistoryEntry(cmd)
+		if m.loginWithCredentials(entry) {
+			continue
+		}
 		if len(entry) > maxInputHistoryEntryBytes {
 			return fmt.Errorf("input history entry exceeds %d-byte limit", maxInputHistoryEntryBytes)
 		}
@@ -2904,14 +3047,8 @@ func (m *InputModel) SetCommandAliases(aliases map[string]string) {
 	m.commandAliases = out
 }
 
-// RecordRecentCommand pushes `name` to the front of the recent-commands list
-// (dedup, cap at 5). Called from the App after each successful command
-// dispatch so autocomplete can favour commands the user actually runs.
-//
-// Builds the new slice in a fresh allocation rather than filtering in place —
-// this is the one place where a concurrent reader could otherwise observe a
-// mid-state corruption of the backing array. With a fresh slice the swap is a
-// single slice-header assignment: readers see either the old or the new list.
+// RecordRecentCommand keeps the last five distinct names. Allocate a fresh
+// slice so earlier value copies of the model keep their own ranking.
 func (m *InputModel) RecordRecentCommand(name string) {
 	if name == "" {
 		return
@@ -3012,6 +3149,10 @@ func (m *InputModel) IsHistorySearchMode() bool {
 	return m.historySearchMode
 }
 
+func (m InputModel) hasComposerGuidance() bool {
+	return m.showSuggestions || m.showArgHints || m.suggestionNotice != "" || m.historySearchMode
+}
+
 // ShowingSuggestions returns whether suggestions are being shown.
 func (m *InputModel) ShowingSuggestions() bool {
 	return m.showSuggestions
@@ -3030,15 +3171,36 @@ func (m *InputModel) SuggestionsBlockSubmit() bool {
 		// accepts the selected option (v0.100.106).
 		return m.argNavigated
 	}
-	return !m.exactArgumentlessCommand()
+	if m.suggestionType == SuggestionFile && m.lateFiles {
+		return false
+	}
+	return !m.exactRunnableCommand()
 }
 
-func (m *InputModel) exactArgumentlessCommand() bool {
-	if m.suggestionType != SuggestionCommand || len(m.suggestions) == 0 {
+// A fully typed, selected verb can run immediately if it takes no
+// arguments or opens a read-only view or picker by default. Other commands
+// still require completing the argument position first (e.g. /clear).
+func (m InputModel) exactRunnableCommand() bool {
+	if m.suggestionType != SuggestionCommand || m.suggestionIndex < 0 || m.suggestionIndex >= len(m.suggestions) {
 		return false
 	}
 	selected := m.suggestions[m.suggestionIndex]
-	return len(selected.Args) == 0 && m.textarea.Value() == "/"+selected.Name
+	if m.textarea.Value() != "/"+selected.Name {
+		return false
+	}
+	if len(selected.Args) == 0 {
+		return true
+	}
+	for _, arg := range selected.Args {
+		if arg.Required {
+			return false
+		}
+	}
+	switch selected.Name {
+	case "model", "provider", "resume", "sessions", "diff", "help", "tasks", "effort":
+		return true
+	}
+	return false
 }
 
 // acceptFileSuggestion replaces the last word with the selected file path.
@@ -3056,6 +3218,7 @@ func (m *InputModel) acceptFileSuggestion(path string) {
 	// Suggestions are stored as absolute paths. Keep them absolute when the
 	// user started an absolute path (important for /add-dir outside workDir),
 	// otherwise insert the concise workspace-relative form.
+	directory := strings.HasPrefix(token.text, "@") && strings.HasSuffix(path, string(filepath.Separator))
 	typedPath := strings.TrimPrefix(token.text, "@")
 	if !filepath.IsAbs(typedPath) && filepath.IsAbs(path) {
 		if rel, err := filepath.Rel(m.workDir, path); err == nil {
@@ -3063,6 +3226,10 @@ func (m *InputModel) acceptFileSuggestion(path string) {
 		}
 	}
 
+	if directory {
+		m.enterReferenceDirectory(value, path, token)
+		return
+	}
 	replacement := formatAcceptedFilePath(path, token)
 	m.textarea.SetValue(value[:token.start] + replacement + " ")
 	m.textarea.CursorEnd()

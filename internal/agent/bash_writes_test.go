@@ -57,7 +57,7 @@ func TestAgentPartialObservationRunsFullProjectChecks(t *testing.T) {
 			a.SetDoneGatePolicy(donegate.Policy{Enabled: true, Mode: "strict", CheckTimeout: 5 * time.Second})
 			a.recordToolExecution("bash", nil, tools.ToolResult{Success: true, Data: map[string]any{"workspace_observed": true, "files_changed_partial": true, "written_paths": paths}})
 			var output strings.Builder
-			fixes, checked := 0, -1
+			fixes, checked := donegate.RepairState{}, -1
 			outcome, err := a.runDoneGateAtBreak(t.Context(), "Do it", &output, &fixes, &checked)
 			if err != nil || outcome != agentGateExhausted || !strings.Contains(output.String(), "verification checks are still failing") {
 				t.Fatalf("partial observation skipped full checks: outcome=%v output=%s err=%v", outcome, output.String(), err)
@@ -102,7 +102,7 @@ func TestOverlappingAgentsBothRunDoneGate(t *testing.T) {
 	second.recordToolExecution("bash", nil, r)
 	for _, a := range []*Agent{first, second} {
 		var output strings.Builder
-		fixes, checked := 0, -1
+		fixes, checked := donegate.RepairState{}, -1
 		outcome, err := a.runDoneGateAtBreak(t.Context(), "Do it", &output, &fixes, &checked)
 		if err != nil || outcome != agentGateExhausted {
 			t.Fatalf("overlapping agent skipped verification: outcome=%v output=%s err=%v", outcome, output.String(), err)

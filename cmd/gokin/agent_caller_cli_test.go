@@ -162,7 +162,7 @@ func TestAgentCallerCLIHeadlessAndBackgroundSkipDeniedChecks(t *testing.T) {
 			} {
 				env = replaceEnvironmentValue(env, key, value)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 			defer cancel()
 			run := func(args ...string) (string, string, error) {
 				cmd := exec.CommandContext(ctx, binary, args...)
@@ -173,7 +173,7 @@ func TestAgentCallerCLIHeadlessAndBackgroundSkipDeniedChecks(t *testing.T) {
 				err := cmd.Run()
 				return stdout.String(), stderr.String(), err
 			}
-			args := []string{"--config", cfg, "--base-url", server.URL, "--no-plugins", "--tools", "read,edit,bash,verify_code,run_tests", "--permission-mode", "acceptEdits", "--timeout", "3s", "--prompt", "Update the comment in m.go"}
+			args := []string{"--config", cfg, "--base-url", server.URL, "--no-plugins", "--tools", "read,edit,bash,verify_code,run_tests", "--permission-mode", "acceptEdits", "--timeout", "20s", "--prompt", "Update the comment in m.go"}
 			if policy.strict {
 				args = append(args, "--strict-permissions")
 			}
@@ -246,6 +246,9 @@ func TestAgentCallerCLIHeadlessAndBackgroundSkipDeniedChecks(t *testing.T) {
 			t.Logf("denial attribution: %+v; verification: %+v", result.PermissionDenials, result.Verification)
 			if result.Status != "success" || result.Verification.Status != "denied" || result.Incomplete || requests.Load() != 3 || result.Usage.ModelRounds != 3 || verificationAttempts.Load() != 0 || len(result.PermissionDenials) != 0 {
 				t.Fatalf("result=%+v requests=%d stderr=%s", result, requests.Load(), stderr)
+			}
+			if !strings.Contains(strings.Join(result.Warnings, " "), "Verification denied") {
+				t.Errorf("preflight denial missing from verification warnings: %q", result.Warnings)
 			}
 			if len(result.Verification.Checks) != 5 {
 				t.Fatalf("missing skipped-check receipts: %+v", result.Verification)

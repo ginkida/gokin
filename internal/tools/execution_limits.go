@@ -252,6 +252,19 @@ func InvocationModelTurnsClaimed(ctx context.Context) (int, bool) {
 	return ledger.used, true
 }
 
+type uncountedModelTurnContextKey struct{}
+
+// ContextWithUncountedModelTurn marks a cosmetic request that must not use the
+// caller's turn allowance. Its cost still belongs to the invocation budget.
+func ContextWithUncountedModelTurn(ctx context.Context) context.Context {
+	return context.WithValue(ctx, uncountedModelTurnContextKey{}, true)
+}
+
+func InvocationModelTurnUncounted(ctx context.Context) bool {
+	uncounted, _ := ctx.Value(uncountedModelTurnContextKey{}).(bool)
+	return uncounted
+}
+
 type claimedModelTurnContextKey struct{}
 
 // ContextWithClaimedModelTurn marks one provider request whose caller already

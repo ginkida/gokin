@@ -23,9 +23,9 @@ type HeadlessPermissions struct {
 	strict  bool
 	mode    string
 	denials []PermissionDenial
-	stopped bool
+	stopErr error
 
-	verification        map[string]VerificationCheck
+	verification        verificationTracker
 	childStatuses       map[string]string
 	deniedMutationPaths []string
 }
@@ -38,7 +38,16 @@ func IsHeadlessInvocation(ctx context.Context) bool {
 	return ok
 }
 
-var ErrStrictPermissionDenied = errors.New("strict permissions: tool call denied")
+var (
+	ErrStrictPermissionDenied = errors.New("strict permissions: tool call denied")
+	errToolCeiling            = errors.New("tool is unavailable in this invocation")
+)
+
+// IsPermissionStopError distinguishes a local policy stop from a provider
+// failure. The policy callback owns the detailed (tool-specific) diagnostic.
+func IsPermissionStopError(err error) bool {
+	return errors.Is(err, ErrStrictPermissionDenied) || errors.Is(err, errToolCeiling)
+}
 
 func ContextWithHeadlessPermissions(ctx context.Context, strict bool, mode string) (context.Context, *HeadlessPermissions) {
 	switch mode {
@@ -140,6 +149,7 @@ func deniedMutationTargets(name string, args map[string]any) []string {
 	}
 	return paths
 }
+
 func PermissionStopError(ctx context.Context) error {
 	state, _ := ctx.Value(headlessPermissionsKey{}).(*HeadlessPermissions)
 	if state == nil {
@@ -147,26 +157,40 @@ func PermissionStopError(ctx context.Context) error {
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.stopped {
-		return ErrStrictPermissionDenied
-	}
-	return nil
+	return state.stopErr
 }
 
 // ApplyHeadlessPermissionResult is shared by foreground and delegated tools.
-// Capability/schema ceilings and successful plan protocol refusals stay terminal.
+// Explicit capability ceilings and successful plan protocol refusals stay terminal.
 func ApplyHeadlessPermissionResult(ctx context.Context, call *genai.FunctionCall, result ToolResult) ToolResult {
+	return applyHeadlessPermissionResult(ctx, call, result, false)
+}
+
+func applyHeadlessPermissionResult(
+	ctx context.Context, call *genai.FunctionCall, result ToolResult, internal bool,
+) ToolResult {
+	block := result.PolicyBlock
+	if block == nil || block.Recoverable || result.Success && block.Kind == PolicyBlockPlan {
+		return result
+	}
 	state, _ := ctx.Value(headlessPermissionsKey{}).(*HeadlessPermissions)
-	if state == nil || result.PolicyBlock == nil || result.PolicyBlock.Terminal || result.PolicyBlock.Recoverable || result.Success && result.PolicyBlock.Kind == PolicyBlockPlan {
+	if state == nil || block.Kind != PolicyBlockPermission && block.Kind != PolicyBlockPlan {
 		return result
 	}
-	kind := result.PolicyBlock.Kind
-	if kind != PolicyBlockPermission && kind != PolicyBlockPlan {
-		return result
-	}
+
 	state.mu.Lock()
-	if state.stopped {
-		state.mu.Unlock()
+	defer state.mu.Unlock()
+	if state.stopErr != nil {
+		return result
+	}
+	if block.Terminal {
+		// A model cannot recover a tool excluded from this invocation. Stop
+		// after pairing the whole batch, without buying another model turn.
+		// Internal skill/preflight callers propagate the structured refusal
+		// to the enclosing tool before we decide how to end that turn.
+		if !internal {
+			state.stopErr = errToolCeiling
+		}
 		return result
 	}
 	reason := fmt.Sprintf("Denied by permission mode %s or a permission rule. Do not retry this call; continue without it.", state.mode)
@@ -183,14 +207,12 @@ func ApplyHeadlessPermissionResult(ctx context.Context, call *genai.FunctionCall
 		args = result.HookUpdatedInput
 	}
 	state.deniedMutationPaths = append(state.deniedMutationPaths, deniedMutationTargets(call.Name, args)...)
-	strict := state.strict
-	if strict {
-		state.stopped = true
+	if state.strict {
+		state.stopErr = ErrStrictPermissionDenied
 	}
-	state.mu.Unlock()
 	result.Success = false
 	result.Error = modelReason
-	if !strict {
+	if !state.strict {
 		block := *result.PolicyBlock
 		block.Recoverable = true
 		result.PolicyBlock = &block

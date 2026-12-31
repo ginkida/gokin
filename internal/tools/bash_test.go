@@ -286,9 +286,8 @@ func TestBashTool_Execute_TimeoutExceeded(t *testing.T) {
 	if err != nil {
 		t.Errorf("Execute() unexpected error: %v", err)
 	}
-	// Command should timeout
-	if result.Success {
-		t.Error("Execute() should fail for timeout")
+	if result.Success || !result.TimedOut {
+		t.Errorf("Execute() should report the tool deadline: %+v", result)
 	}
 }
 

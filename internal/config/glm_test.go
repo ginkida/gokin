@@ -3,12 +3,12 @@ package config
 import "testing"
 
 func TestGLMAlwaysOnReasoningModelBoundary(t *testing.T) {
-	for _, model := range []string{"glm-5.3", " GLM-5.3 ", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.3[1m]", "glm-5.3:latest"} {
+	for _, model := range []string{"glm-5.4", "glm-5.4[1m]", "glm-5.3", " GLM-5.3 ", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.3[1m]", "glm-5.3:latest"} {
 		if !GLMAlwaysOnReasoning(model) {
 			t.Errorf("%q should require reasoning", model)
 		}
 	}
-	for _, model := range []string{"glm-5.2", "glm-5.30", "glm-5", "glm-4.7", "deepseek-v4-pro", ""} {
+	for _, model := range []string{"glm-5.2", "glm-5.30", "glm-5.40", "glm-5", "glm-4.7", "deepseek-v4-pro", ""} {
 		if GLMAlwaysOnReasoning(model) {
 			t.Errorf("%q must not inherit GLM-5.3 policy", model)
 		}

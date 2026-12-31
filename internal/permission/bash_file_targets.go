@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
@@ -129,6 +130,74 @@ func bashLiteralChangeDir(stmt *syntax.Stmt, cwd string) (string, bool) {
 		return "", false
 	}
 	return absolutePermissionTarget(dir, cwd)
+}
+
+// IsLiteralBashChain visits simple commands joined only with &&. Literal
+// NAME=value prefixes and output redirects to a file are reported separately
+// from raw; duplicating stdout/stderr (2>&1) keeps the exit status and writes
+// nothing. This interprets a completed command's outcome and grants no
+// execution permissions.
+func IsLiteralBashChain(command string, accept func(raw string, env, words []string, redirected bool) bool) bool {
+	if len(command) > 64<<10 || !utf8.ValidString(command) || strings.ContainsAny(command, "\x00\r\n") {
+		return false
+	}
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
+	if err != nil || len(file.Stmts) != 1 {
+		return false
+	}
+	var visit func(*syntax.Stmt) bool
+	visit = func(stmt *syntax.Stmt) bool {
+		if stmt.Negated || stmt.Background || stmt.Coprocess || stmt.Disown || stmt.Semicolon.IsValid() {
+			return false
+		}
+		switch cmd := stmt.Cmd.(type) {
+		case *syntax.BinaryCmd:
+			return len(stmt.Redirs) == 0 && cmd.Op == syntax.AndStmt && visit(cmd.X) && visit(cmd.Y)
+		case *syntax.CallExpr:
+			if len(cmd.Args) == 0 {
+				return false
+			}
+			var env []string
+			for _, assign := range cmd.Assigns {
+				value, ok := "", assign.Value == nil
+				if !ok {
+					value, ok = bashStaticWord(assign.Value)
+				}
+				if !ok || assign.Append || assign.Naked || assign.Index != nil || assign.Array != nil {
+					return false
+				}
+				env = append(env, assign.Name.Value+"="+value)
+			}
+			redirected := false
+			for _, redirect := range stmt.Redirs {
+				switch redirect.Op {
+				case syntax.RdrOut, syntax.AppOut, syntax.RdrClob, syntax.RdrAll, syntax.AppAll:
+					if _, ok := bashStaticWord(redirect.Word); !ok {
+						return false
+					}
+					redirected = true
+				case syntax.DplOut:
+					if target, _ := bashStaticWord(redirect.Word); target != "1" && target != "2" {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+			words := make([]string, len(cmd.Args))
+			for i, word := range cmd.Args {
+				value, ok := bashStaticWord(word)
+				if !ok {
+					return false
+				}
+				words[i] = value
+			}
+			return accept(command[cmd.Args[0].Pos().Offset():cmd.End().Offset()], env, words, redirected)
+		default:
+			return false
+		}
+	}
+	return visit(file.Stmts[0])
 }
 
 func bashStaticWord(word *syntax.Word) (string, bool) {

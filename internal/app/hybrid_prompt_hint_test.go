@@ -68,7 +68,7 @@ func TestHeadlessAutoSchemaBlocksREPLHallucinationAfterEligibleNonUse(t *testing
 	mock := testkit.NewMockClient().
 		EnqueueText("analytics complete").
 		EnqueueToolCall("repl_exec", map[string]any{"code": "1 + 1"}).
-		EnqueueText("I continued after the hidden tool was refused.").
+		EnqueueText("explained without the REPL").
 		EnqueueText("clean final turn")
 	application, _ := newHeadlessPolicyTestApp(t, mock, tools.NewReplExecTool(nil))
 	if err := application.registry.Register(tools.NewHarnessTool(nil)); err != nil {
@@ -110,9 +110,13 @@ func TestHeadlessAutoSchemaBlocksREPLHallucinationAfterEligibleNonUse(t *testing
 		context.Background(), "Explain this function",
 		HeadlessOptions{OutputFormat: HeadlessOutputText, Stdout: io.Discard, Stderr: io.Discard},
 	)
-	if err == nil || second.Status != "policy_blocked" || second.Error == nil ||
-		second.Error.Tool != "repl_exec" || second.Error.PolicyKind != "permission" {
+	// A tool missing only from this request's schema is an ordinary denial.
+	if err != nil || second.Status != "success" || !second.Incomplete ||
+		len(second.PermissionDenials) != 1 || second.PermissionDenials[0].Tool != "repl_exec" {
 		t.Fatalf("hallucinated hidden REPL result=%+v err=%v", second, err)
+	}
+	if calls := len(mock.Calls()); calls != 3 {
+		t.Fatalf("model requests=%d, want one continuation after the denial", calls)
 	}
 	if fake.executions.Load() != 0 {
 		t.Fatalf("hidden repl_exec reached runtime %d times", fake.executions.Load())

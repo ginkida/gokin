@@ -512,16 +512,7 @@ func (b *Builder) initTools() error {
 	if err := b.executor.BindWorkspace(tools.ExecutorWorkspace{Registry: b.registry, WorkDir: b.workDir, SandboxPolicy: b.bashSandbox}); err != nil {
 		return err
 	}
-	b.executor.SetCostCalculator(func(provider, model string, input, output, cacheRead int) (float64, bool) {
-		if strings.EqualFold(strings.TrimSpace(provider), "ollama") {
-			return 0, true
-		}
-		if !appcontext.HasKnownPricing(model) {
-			return 0, false
-		}
-		tc := appcontext.NewTokenCounter(nil, model, nil)
-		return tc.CalculateCostWithCache(input, output, cacheRead), true
-	})
+	b.executor.SetCostCalculator(appcontext.UsageCost)
 	// Give the executor the model's context window so it can pre-emptively prune
 	// old tool outputs mid-loop instead of overflowing and failing the turn.
 	b.executor.SetMaxInputTokens(effectiveMaxInputTokens(b.cfg))
@@ -786,10 +777,10 @@ func effectiveMaxInputTokens(cfg *config.Config) int {
 	if cfg == nil {
 		return 0
 	}
-	if cfg.Context.MaxInputTokens > 0 {
-		return cfg.Context.MaxInputTokens
+	if window := cfg.Context.InputWindow(cfg.ModelProvider(), cfg.Model.Name); window > 0 {
+		return window
 	}
-	return appcontext.GetModelLimits(cfg.Model.Name).MaxInputTokens
+	return appcontext.GetProviderModelLimits(cfg.ModelProvider(), cfg.Model.Name).MaxInputTokens
 }
 
 // selectToolSets determines which tool sets to include based on the current context.
@@ -1652,9 +1643,9 @@ func (b *Builder) initIntegrations() error {
 			// sibling + paired test auto-read). Disabled if user opted
 			// out in config.
 			if pc := b.cfg.Tools.ProactiveContext; pc.Enabled && !b.options.Bare {
-				rt.SetProactiveContext(appcontext.NewProactiveReader(
-					b.workDir, pc.MaxFiles, pc.MaxLinesPerFile,
-				))
+				proactive := appcontext.NewProactiveReader(b.workDir, pc.MaxFiles, pc.MaxLinesPerFile)
+				proactive.SetReader(b.automaticReader())
+				rt.SetProactiveContext(proactive)
 			}
 		}
 	}
@@ -1856,12 +1847,15 @@ func (b *Builder) initIntegrations() error {
 	}
 
 	// Wire context predictor to agent runner for enhanced error recovery
+	automaticReader := b.automaticReader()
 	if b.contextPredictor != nil {
+		b.contextPredictor.SetReader(automaticReader)
 		b.agentRunner.SetPredictor(&contextPredictorAdapter{predictor: b.contextPredictor})
 		logging.Debug("context predictor wired to agent runner")
 
 		// Also wire to context enricher for prediction-based enrichment
 		if enricher := b.executor.GetContextEnricher(); enricher != nil {
+			enricher.SetReader(automaticReader)
 			enricher.SetPredictor(&contextPredictorToolsAdapter{predictor: b.contextPredictor})
 			logging.Debug("context predictor wired to context enricher")
 		}
@@ -2047,11 +2041,7 @@ func resolveGLMKey(cfg *config.Config) *security.LoadedKey {
 	if p == nil {
 		return security.GetProviderKey(nil, "", "")
 	}
-	legacyKey := ""
-	if p.UsesLegacyKey {
-		legacyKey = cfg.API.APIKey
-	}
-	return security.GetProviderKey(p.EnvVars, p.GetKey(&cfg.API), legacyKey)
+	return security.GetProviderKey(p.EnvVars, p.GetKey(&cfg.API), cfg.API.LegacyKeyFor("glm"))
 }
 
 // initMCP wires up the Model Context Protocol manager when `mcp.enabled: true`.
@@ -2424,21 +2414,7 @@ func (b *Builder) initUI() error {
 	b.tuiModel.SetBellEnabled(b.cfg.UI.Bell)
 	b.tuiModel.SetMarkdownRendering(b.cfg.UI.MarkdownRendering)
 
-	// Filter models by the same provider that drives runtime behavior.
-	provider := runtimeProviderForConfig(b.cfg)
-	if provider == "" {
-		provider = "glm" // Default
-	}
-
-	var uiModels []ui.ModelInfo
-	for _, m := range client.GetModelsForProvider(provider) {
-		uiModels = append(uiModels, ui.ModelInfo{
-			ID:          m.ID,
-			Name:        m.Name,
-			Description: m.Description,
-		})
-	}
-	b.tuiModel.SetAvailableModels(uiModels)
+	b.tuiModel.SetProviderModels(runtimeProviderForConfig(b.cfg), b.cfg.Model.Name)
 	b.tuiModel.SetCurrentModel(b.cfg.Model.Name)
 
 	// Set version for display in status bar
@@ -2452,9 +2428,17 @@ func (b *Builder) initUI() error {
 
 	// Set git branch for status bar display
 	if !b.options.Bare {
-		if branch := b.gitProbes.GetCurrentBranch(b.workDir); branch != "" {
-			b.tuiModel.SetGitBranch(branch)
-		}
+		b.tuiModel.SetGitBranch(b.gitProbes.GetCurrentBranch(b.workDir))
+		executor, launchDir := b.executor, b.workDir
+		b.tuiModel.SetGitWorkspaceReader(func() (string, string) {
+			dir := launchDir
+			if executor != nil {
+				if active := executor.WorkspaceBinding().WorkDir; active != "" {
+					dir = active
+				}
+			}
+			return dir, git.GetCurrentBranch(dir)
+		})
 	}
 
 	return nil
@@ -2623,6 +2607,7 @@ func (b *Builder) wireDependencies() error {
 
 	// Set up TUI callbacks
 	b.tuiModel.SetCallbacks(app.handleSubmit, app.handleQuit)
+	b.tuiModel.SetReferenceAccessCheck(app.isDirAccessAllowed)
 	b.tuiModel.SetWorkDir(b.workDir)
 	if b.commandHandler != nil {
 		b.tuiModel.SetCommandAliases(b.commandHandler.Aliases())
@@ -2643,10 +2628,13 @@ func (b *Builder) wireDependencies() error {
 	b.tuiModel.SetPermissionCallback(app.handlePermissionDecision)
 	b.tuiModel.SetQuestionCallbackWithID(app.handleQuestionAnswer)
 	b.tuiModel.SetPlanApprovalCallbackWithID(app.handlePlanApproval)
-	b.tuiModel.SetModelSelectCallbackWithID(app.handleModelSelect)
+	b.tuiModel.SetModelPickerCallbacks(app.handleOllamaList, app.handleModelSelect)
 	b.tuiModel.SetSettingToggleCallbackWithID(app.handleSettingToggle)
 	b.tuiModel.SetOpenSettingsCallback(app.openSettingsModal)
-	b.tuiModel.SetKeyEntrySubmitCallbackWithID(app.handleKeyEntrySubmit)
+	b.tuiModel.SetProviderLoginCallbacks(func(provider string) bool {
+		cfg := app.snapshotConfig()
+		return cfg != nil && cfg.API.HasProvider(provider)
+	}, commands.ValidateLoginKey, app.handleKeyEntrySubmit)
 	b.tuiModel.SetDiffDecisionCallbackWithID(app.handleDiffDecision)
 	b.tuiModel.SetMultiDiffDecisionCallbackWithID(app.handleMultiDiffDecision)
 
@@ -3384,6 +3372,19 @@ func (a *sharedMemoryToolAdapter) GetForContext(agentID string, maxEntries int) 
 }
 
 // ========== Context Predictor Adapter ==========
+
+// automaticReader reads previews under the same grants and Read rules as a read
+// call, except that nothing is asked: a file that would need approval is skipped.
+func (b *Builder) automaticReader() *tools.AutomaticReader {
+	readTool, _ := b.registry.Get("read")
+	var grants func() []string
+	if rt, ok := readTool.(*tools.ReadTool); ok {
+		grants = rt.AllowedDirs
+	}
+	return tools.NewAutomaticReader(b.workDir, grants, func(path string) bool {
+		return b.permManager == nil || b.permManager.AllowsDirectHostRead(b.ctx, b.workDir, path)
+	})
+}
 
 // contextPredictorAdapter adapts appcontext.ContextPredictor to agent.PredictorInterface.
 type contextPredictorAdapter struct {

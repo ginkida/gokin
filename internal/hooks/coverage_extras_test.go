@@ -2,7 +2,6 @@ package hooks
 
 import (
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -40,56 +39,6 @@ func TestDisplayName_WithoutName_EmptyCommand(t *testing.T) {
 	h := &Hook{}
 	if got := h.DisplayName(); got != "" {
 		t.Fatalf("DisplayName = %q, want empty", got)
-	}
-}
-
-// --- canonicalWorkspace (60% → 100%) ---
-
-func TestCanonicalWorkspace_Empty(t *testing.T) {
-	got, err := canonicalWorkspace("")
-	if err != nil || got != "" {
-		t.Fatalf("canonicalWorkspace('') = (%q, %v), want ('', nil)", got, err)
-	}
-}
-
-func TestCanonicalWorkspace_Whitespace(t *testing.T) {
-	got, err := canonicalWorkspace("   ")
-	if err != nil || got != "" {
-		t.Fatalf("canonicalWorkspace('   ') = (%q, %v), want ('', nil)", got, err)
-	}
-}
-
-func TestCanonicalWorkspace_RelativePath(t *testing.T) {
-	got, err := canonicalWorkspace(".")
-	if err != nil {
-		t.Fatalf("canonicalWorkspace('.') error: %v", err)
-	}
-	if got == "" || !filepath.IsAbs(got) {
-		t.Fatalf("expected absolute path, got %q", got)
-	}
-}
-
-func TestCanonicalWorkspace_Tilde(t *testing.T) {
-	got, err := canonicalWorkspace("~/test")
-	if err != nil {
-		t.Fatalf("canonicalWorkspace('~/test') error: %v", err)
-	}
-	if got == "" {
-		t.Fatal("expected non-empty path for ~/test")
-	}
-	// Should not contain ~
-	if strings.Contains(got, "~") {
-		t.Fatalf("tilde should be expanded, got %q", got)
-	}
-}
-
-func TestCanonicalWorkspace_TildeOnly(t *testing.T) {
-	got, err := canonicalWorkspace("~")
-	if err != nil {
-		t.Fatalf("canonicalWorkspace('~') error: %v", err)
-	}
-	if got == "" {
-		t.Fatal("expected non-empty path for ~")
 	}
 }
 

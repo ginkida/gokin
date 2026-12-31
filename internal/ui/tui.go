@@ -94,8 +94,11 @@ type Model struct {
 	projectType string
 	projectName string
 
-	// Git info
-	gitBranch string
+	// Git status is read outside the event loop and applied in request order.
+	gitBranch            string
+	gitWorkspaceDir      string
+	gitWorkspaceRevision uint64
+	readGitWorkspace     func() (string, string)
 
 	// Version info
 	version string
@@ -136,9 +139,16 @@ type Model struct {
 	// Model selector state
 	modelSelectedIndex       int
 	availableModels          []ModelInfo
+	modelProvider            string
+	modelFilter              modelFilter
+	preview                  providerPreview
+	providerConfigured       func(string) bool
+	onOllamaList             func(requestID string)
+	modelListRequestID       string
+	modelListRequestSeq      uint64
 	currentModel             string
 	onModelSelect            func(modelID string)
-	onModelSelectWithID      func(requestID, modelID string)
+	onModelSelectWithID      func(requestID, provider, modelID string)
 	modelSwitchPending       string
 	modelSwitchPendingID     string
 	modelSwitchBaseRevision  uint64
@@ -177,17 +187,20 @@ type Model struct {
 	// Masked API-key entry modal (/login <provider> with no key)
 	keyEntryInput              textinput.Model
 	keyEntryProvider           string
+	keyEntryModelID            string
 	keyEntryDisplayName        string
 	keyEntrySetupURL           string
 	keyEntryError              string
+	validateLoginKey           func(string) error
 	keyEntryPendingProvider    string
 	keyEntryPendingID          string
+	keyEntryPendingModelID     string
 	keyEntryRequestSeq         uint64
 	keyEntryPendingDisplayName string
 	keyEntryPendingSetupURL    string
 	keyEntryReturnState        State // Processing/Streaming until that underlying turn settles.
 	onKeyEntrySubmit           func(provider, key string)
-	onKeyEntrySubmitWithID     func(requestID, provider, key string)
+	onKeyEntrySubmitWithID     func(requestID, provider, key, modelID string)
 
 	// Diff preview state
 	diffPreview               DiffPreviewModel
@@ -540,6 +553,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	// Also accept file results when a modal has temporarily covered the composer.
+	if result, ok := msg.(fileScanResult); ok {
+		m.input.receiveFileScan(result)
+		return m, nil
+	}
 	var cmds []tea.Cmd
 	if mouse, ok := msg.(tea.MouseMsg); ok && m.state == StateSessionPicker && m.sessionPicker != nil {
 		switch mouse.Button {
@@ -888,6 +906,12 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) tea.Cmd {
 		return cmd
 	}
 
+	// Reverse-search owns the composer until accepted or cancelled. In
+	// particular, Enter must not submit the draft behind the search results.
+	if m.typeAheadActive() && m.input.IsHistorySearchMode() {
+		return nil
+	}
+
 	// Handle global keys
 	return m.handleGlobalKeys(msg)
 }
@@ -1230,6 +1254,9 @@ func (m *Model) nextUIRequestID(prefix string, sequence *uint64) string {
 }
 
 func (m *Model) modelSelectAvailable() bool {
+	if m.preview.provider != "" {
+		return m.canSwitchProvider()
+	}
 	return m.onModelSelectWithID != nil || m.onModelSelect != nil
 }
 
@@ -1882,7 +1909,7 @@ func (m *Model) submitPaletteLine(line string) tea.Cmd {
 	}
 
 	now := time.Now()
-	m.input.AddToHistory(line)
+	echo := m.input.rememberSubmission(line, line)
 	m.lastSubmitTime = now
 	m.lastSubmitDigest = sha256.Sum256([]byte(line))
 	m.state = StateProcessing
@@ -1895,7 +1922,7 @@ func (m *Model) submitPaletteLine(line string) tea.Cmd {
 	m.responseToolFailures = 0
 	m.output.SetFrozen(false)
 	m.flushPendingToolLines()
-	m.output.AppendLine(m.styles.FormatUserMessage(line))
+	m.output.AppendLine(m.styles.FormatUserMessage(echo))
 	m.output.AppendLine("")
 	m.onSubmit(line)
 	return keyConsumed
@@ -2520,42 +2547,60 @@ func (m *Model) handleShortcutsOverlayKeys(msg tea.KeyMsg) tea.Cmd {
 
 // handleModelSelectorKeys handles keys in model selector state.
 func (m *Model) handleModelSelectorKeys(msg tea.KeyMsg) tea.Cmd {
-	if len(m.availableModels) > 0 {
-		m.modelSelectedIndex = min(max(m.modelSelectedIndex, 0), len(m.availableModels)-1)
+	if m.preview.confirming {
+		return m.handleProviderConfirmation(msg)
+	}
+	if m.handleModelFilterKeys(msg) || msg.Paste {
+		return nil
+	}
+	if len(m.selectorModels()) > 0 {
+		m.modelSelectedIndex = min(max(m.modelSelectedIndex, 0), len(m.selectorModels())-1)
 	} else {
 		m.modelSelectedIndex = 0
 	}
 	switch msg.String() {
+	case "tab", "right":
+		m.changeProviderTab(1)
+	case "shift+tab", "left":
+		m.changeProviderTab(-1)
+	case "r":
+		m.requestOllamaModels()
 	case "up", "k":
 		if m.modelSelectedIndex > 0 {
 			m.modelSelectedIndex--
 			m.modelSelectorNotice = ""
 		}
 	case "down", "j":
-		if m.modelSelectedIndex < len(m.availableModels)-1 {
+		if m.modelSelectedIndex < len(m.selectorModels())-1 {
 			m.modelSelectedIndex++
 			m.modelSelectorNotice = ""
 		}
 	case "home":
-		if len(m.availableModels) > 0 {
+		if len(m.selectorModels()) > 0 {
 			m.modelSelectedIndex = 0
 		}
 		m.modelSelectorNotice = ""
 	case "end":
-		if len(m.availableModels) > 0 {
-			m.modelSelectedIndex = len(m.availableModels) - 1
+		if len(m.selectorModels()) > 0 {
+			m.modelSelectedIndex = len(m.selectorModels()) - 1
 		}
 		m.modelSelectorNotice = ""
 	case "pgup":
 		m.modelSelectedIndex = max(0, m.modelSelectedIndex-m.modelSelectorPageSize())
 		m.modelSelectorNotice = ""
 	case "pgdown":
-		if len(m.availableModels) > 0 {
-			m.modelSelectedIndex = min(len(m.availableModels)-1, m.modelSelectedIndex+m.modelSelectorPageSize())
+		if len(m.selectorModels()) > 0 {
+			m.modelSelectedIndex = min(len(m.selectorModels())-1, m.modelSelectedIndex+m.modelSelectorPageSize())
 		}
 		m.modelSelectorNotice = ""
 	case "enter", " ":
 		if !m.modelSelectorPrimaryActionReadable() {
+			return nil
+		}
+		if m.awaitingOllamaCatalog() {
+			if msg.Type == tea.KeyEnter {
+				m.requestOllamaModels()
+			}
 			return nil
 		}
 		cmd := m.selectModelAt(m.modelSelectedIndex)
@@ -2577,11 +2622,11 @@ func (m *Model) handleModelSelectorKeys(msg tea.KeyMsg) tea.Cmd {
 }
 
 func (m *Model) selectModelAt(index int) tea.Cmd {
-	if index < 0 || index >= len(m.availableModels) {
+	if index < 0 || index >= len(m.selectorModels()) {
 		return nil
 	}
 
-	selected := m.availableModels[index]
+	selected := m.selectorModels()[index]
 	selected.ID = safeKeyEntryText(selected.ID)
 	selected.Name = safeKeyEntryText(selected.Name)
 	if selected.ID == "" {
@@ -2592,7 +2637,19 @@ func (m *Model) selectModelAt(index int) tea.Cmd {
 		m.modelSelectorNotice = "Wait for the current model switch to finish"
 		return nil
 	}
-	if selected.ID == safeKeyEntryText(m.currentModel) {
+	if m.preview.provider != "" {
+		if !m.canSwitchProvider() {
+			m.modelSelectorNotice = "Switch providers from chat when idle"
+			return nil
+		}
+		// Freeze the exact tag being confirmed, even during a manual refresh.
+		m.modelListRequestID = ""
+		m.modelSelectorNotice = ""
+		m.modelSelectedIndex = index
+		m.preview.confirming = true
+		return nil
+	}
+	if m.isCurrentModel(selected.ID) {
 		name := selected.Name
 		if name == "" {
 			name = selected.ID
@@ -2628,7 +2685,7 @@ func (m *Model) selectModelAt(index int) tea.Cmd {
 		m.settingsNotice = fmt.Sprintf("Switching model to %s…", name)
 	}
 	if m.onModelSelectWithID != nil {
-		m.onModelSelectWithID(requestID, selected.ID)
+		m.onModelSelectWithID(requestID, m.modelProvider, selected.ID)
 	} else {
 		m.onModelSelect(selected.ID)
 	}
@@ -2636,11 +2693,11 @@ func (m *Model) selectModelAt(index int) tea.Cmd {
 }
 
 func (m Model) selectedModelChoice() (ModelInfo, bool) {
-	if len(m.availableModels) == 0 {
+	if len(m.selectorModels()) == 0 {
 		return ModelInfo{}, false
 	}
-	index := min(max(m.modelSelectedIndex, 0), len(m.availableModels)-1)
-	selected := m.availableModels[index]
+	index := min(max(m.modelSelectedIndex, 0), len(m.selectorModels())-1)
+	selected := m.selectorModels()[index]
 	selected.ID = safeKeyEntryText(selected.ID)
 	selected.Name = safeKeyEntryText(selected.Name)
 	selected.Description = safeKeyEntryText(selected.Description)
@@ -2648,6 +2705,9 @@ func (m Model) selectedModelChoice() (ModelInfo, bool) {
 }
 
 func (m *Model) closeModelSelector() tea.Cmd {
+	m.preview = providerPreview{}
+	m.modelFilter = modelFilter{}
+	m.modelListRequestID = ""
 	returnState := m.modelSelectorReturnState
 	m.modelSelectorReturnState = StateInput
 	m.modelSelectorNotice = ""
@@ -3261,7 +3321,7 @@ func (m *Model) handleLegacyGlobalKeys(msg tea.KeyMsg) tea.Cmd {
 				// model BEFORE Reset (which clears the paste store). The echo
 				// stays collapsed (value); history keeps the expanded form so a
 				// recalled paste-message resubmits correctly.
-				m.input.AddToHistory(expanded)
+				value = m.input.rememberSubmission(expanded, value)
 				m.input.Reset()
 				m.advanceIdleHint() // queue the next discovery hint for the return to idle
 				m.state = StateProcessing
@@ -3309,7 +3369,7 @@ func (m *Model) handleLegacyGlobalKeys(msg tea.KeyMsg) tea.Cmd {
 
 				// Expand collapsed-paste chips before Reset (clears the store);
 				// echo stays collapsed (value), history + model get expanded.
-				m.input.AddToHistory(expanded)
+				value = m.input.rememberSubmission(expanded, value)
 				m.input.Reset()
 				m.flushPendingToolLines() // queued echo lands mid-turn — keep order
 				m.output.AppendLine(m.styles.FormatUserMessage(value))
@@ -3437,13 +3497,10 @@ func (m *Model) openModelSelector() {
 		m.transientOverlayReturnState = StateInput
 	}
 	m.state = StateModelSelector
-	m.modelSelectedIndex = 0
-	for i, model := range m.availableModels {
-		if model.ID == m.currentModel {
-			m.modelSelectedIndex = i
-			break
-		}
-	}
+	m.preview = providerPreview{}
+	m.modelFilter = modelFilter{}
+	m.selectCurrentModelRow()
+	m.requestOllamaModels()
 }
 
 // markResponseStarted marks the first content of a new response. It also clears
@@ -3647,7 +3704,7 @@ func (m *Model) handleMessageTypes(msg tea.Msg) tea.Cmd {
 		m.flushPendingToolLines()
 		m.output.AppendThinkingStream(string(msg))
 
-	case StreamTextMsg:
+	case StreamTextMsg, GitDiffMsg:
 		m.streamStartTime = time.Now() // Reset timeout on streaming activity
 		m.lastActivityTime = time.Now()
 		m.slowWarningShown = false
@@ -3667,8 +3724,15 @@ func (m *Model) handleMessageTypes(msg tea.Msg) tea.Cmd {
 		m.markResponseStarted()
 
 		m.flushPendingToolLines()
-		m.output.AppendTextStream(string(msg))
-		m.currentResponseBuf.WriteString(string(msg))
+		switch part := msg.(type) {
+		case StreamTextMsg:
+			m.output.AppendTextStream(string(part))
+			m.currentResponseBuf.WriteString(string(part))
+		case GitDiffMsg:
+			text := safeTerminalDisplayText(string(part))
+			m.output.AppendLine(renderGitDiff(text))
+			m.currentResponseBuf.WriteString(text)
+		}
 
 	case ToolCallMsg:
 		m.streamStartTime = time.Now() // Reset timeout on tool activity
@@ -3733,6 +3797,9 @@ func (m *Model) handleMessageTypes(msg tea.Msg) tea.Cmd {
 		// expand store, activity-feed summary) without touching the model's
 		// own tool-result stream.
 		msg.Content = stripModelFacingContext(msg.Content)
+		if msg.Failed {
+			prepareCommandFailure(&msg)
+		}
 
 		// Stash the edit display-diff for handleToolResultWithStatus (which
 		// keeps its signature — a dozen tests call it directly). Consumed and
@@ -3825,9 +3892,6 @@ func (m *Model) handleMessageTypes(msg tea.Msg) tea.Cmd {
 			}
 		}
 
-	case InlineDiffMsg:
-		m.renderInlineDiff(msg)
-
 	case ToolProgressMsg:
 		// Reset timeout on progress heartbeat (keeps UI alive during long operations)
 		m.streamStartTime = time.Now()
@@ -3848,7 +3912,14 @@ func (m *Model) handleMessageTypes(msg tea.Msg) tea.Cmd {
 		// Model is actively thinking — refresh the view so elapsed time updates
 		m.lastActivityTime = time.Now()
 
+	case gitWorkspaceMsg:
+		if msg.request == m.gitWorkspaceRevision {
+			m.gitWorkspaceDir = msg.dir
+			m.SetGitBranch(msg.branch)
+		}
+
 	case ResponseDoneMsg:
+		cmds = append(cmds, m.refreshGitWorkspace())
 		m.flushPendingToolLines() // end of turn — emit any buffered tool lines
 		m.output.EndThinking()
 		// Finalize the turn's bookkeeping unconditionally (the backend really
@@ -3891,6 +3962,13 @@ func (m *Model) handleMessageTypes(msg tea.Msg) tea.Cmd {
 		m.output.AppendLine("")
 		if !modalActive {
 			cmds = append(cmds, m.input.Focus())
+		}
+
+	case TurnEvidenceMsg:
+		m.flushPendingToolLines()
+		m.output.FlushStream()
+		if line := msg.render(m.width); line != "" {
+			m.output.AppendLine(line)
 		}
 
 	case ResponseMetadataMsg:
@@ -3976,6 +4054,7 @@ func (m *Model) handleMessageTypes(msg tea.Msg) tea.Cmd {
 			m.output.AppendLine(dimStyle.Render("  Partial response preserved — Alt+C copies it"))
 		}
 		m.appendRequestRecoveryHint()
+		cmds = append(cmds, m.refreshGitWorkspace())
 		if !modalActive {
 			cmds = append(cmds, m.input.Focus())
 		}
@@ -4616,6 +4695,14 @@ func (m *Model) handleMessageTypes(msg tea.Msg) tea.Cmd {
 				m.modelSwitchBaseModel = ""
 			}
 		}
+		if msg.ModelProvider != "" {
+			m.SetProviderModels(msg.ModelProvider, m.currentModel)
+			if m.state == StateModelSelector {
+				m.modelSelectorNotice = ""
+				m.selectCurrentModelRow()
+				m.requestOllamaModels()
+			}
+		}
 		if msg.Revision != 0 {
 			m.reconcileVersionedSettingSnapshot(msg, previousRevision)
 		}
@@ -4679,6 +4766,12 @@ func (m *Model) handleMessageTypes(msg tea.Msg) tea.Cmd {
 			m.toastManager.ShowTagged("model-switch", ToastError, detail, 15*time.Second)
 		}
 		m.output.AppendLine(lipgloss.NewStyle().Foreground(ColorWarning).Render("  ⚠ " + detail))
+
+	case CommandSucceededMsg:
+		m.input.RecordRecentCommand(msg.Name)
+
+	case OllamaModelsMsg:
+		m.receiveOllamaModels(msg)
 
 	// Open the interactive model selector (/model with no args)
 	case OpenModelSelectorMsg:
@@ -4788,15 +4881,26 @@ func (m *Model) handleMessageTypes(msg tea.Msg) tea.Cmd {
 		}
 		displayName := m.keyEntryPendingDisplayName
 		setupURL := m.keyEntryPendingSetupURL
+		modelID := m.keyEntryPendingModelID
+		m.keyEntryPendingModelID = ""
 		m.keyEntryPendingProvider = ""
 		m.keyEntryPendingID = ""
 		m.keyEntryPendingDisplayName = ""
 		m.keyEntryPendingSetupURL = ""
-		if output := strings.TrimSpace(msg.Output); output != "" {
+		output := strings.TrimSpace(safeTerminalDisplayText(msg.Output))
+		if output != "" {
 			m.output.AppendLine(output)
 		}
 		detail := safeKeyEntryText(msg.Message)
 		if msg.Success {
+			// An ordinary save is already visible in scrollback. Keep alerts for
+			// persistence warnings, background results and message-only callbacks.
+			if output != "" && !msg.Warning && m.state == StateInput {
+				if m.toastManager != nil {
+					m.toastManager.DismissTag("login-" + provider)
+				}
+				break
+			}
 			if detail == "" {
 				detail = displayName + " API key saved"
 			}
@@ -4817,12 +4921,14 @@ func (m *Model) handleMessageTypes(msg tea.Msg) tea.Cmd {
 		if m.toastManager != nil {
 			m.toastManager.ShowTagged("login-"+provider, ToastError, detail, 15*time.Second)
 		}
-		m.output.AppendLine(lipgloss.NewStyle().Foreground(ColorWarning).Render("  ⚠ " + detail))
+		if output == "" {
+			m.output.AppendLine(lipgloss.NewStyle().Foreground(ColorWarning).Render("  ⚠ " + detail))
+		}
 		// Reopen only when it cannot clobber work or another decision modal. The
 		// secret was already destroyed; the retry field is intentionally empty.
 		if m.state == StateInput {
 			cmds = append(cmds, m.openKeyEntry(OpenKeyEntryMsg{
-				Provider: provider, DisplayName: displayName, SetupURL: setupURL,
+				Provider: provider, DisplayName: displayName, SetupURL: setupURL, ModelID: modelID,
 			}))
 			m.keyEntryError = detail
 		}
@@ -5451,19 +5557,12 @@ func (m *Model) handleToolResultWithStatus(content, toolName, toolInfo string, s
 	}
 
 	if failed {
-		detail := strings.TrimSpace(errText)
-		if detail == "" {
-			detail = strings.TrimSpace(content)
-		}
-		if detail == "" {
-			detail = "tool failed"
-		}
 		// Flat failure line matching the success one-liner — `▪ ✗ Name(target)`
 		// with the error nested under the ⎿ corner — instead of a rounded red
 		// box. Pass and fail now share one calm shape.
 		m.flushPendingToolLines()
 		titleLine := m.styles.FormatToolFailureLine(name, conciseToolTarget(toolName, toolInfo), duration)
-		m.emitToolResultCard(titleLine, failureBody(detail, toolName))
+		m.emitToolResultCard(titleLine, m.failedToolBody(toolName, errText, content))
 		return
 	}
 
@@ -5575,7 +5674,7 @@ func (m *Model) buildToolResultBody(
 	return b.String()
 }
 
-// rememberToolOutput keeps a successful result available to Ctrl+E without
+// rememberToolOutput keeps the latest result available for expansion without
 // implying that it should be rendered in the transcript. Empty results match
 // buildToolResultBody's existing behavior and do not replace the last useful
 // entry.
@@ -5721,13 +5820,9 @@ func (m Model) View() string {
 	builder.WriteString(outputMarker)
 	builder.WriteString("\n")
 
-	// Welcome panel (mockup scene A) when output is empty and user is at
-	// input. Replaces the prior single-line dim hint with a structured
-	// idle screen: wordmark, version, tips, project info, mode hint.
-	if firstLaunchWelcomeVisible || (m.output.IsEmpty() && m.state == StateInput && !deferToasts) {
-		builder.WriteString(m.renderWelcomePanel())
-		builder.WriteString("\n")
-	}
+	// The welcome and the transcript share one viewport. Treating the welcome
+	// as a footer let it push the composer up on the very first keystroke.
+	showWelcome := firstLaunchWelcomeVisible || (m.output.IsEmpty() && m.state == StateInput && !deferToasts)
 
 	// Background panels (dimmed when modal is active)
 	var panelBuilder strings.Builder
@@ -6127,7 +6222,7 @@ func (m Model) View() string {
 	withoutOutput := strings.Replace(preStatus, outputMarker, "", 1)
 	statusBar := m.renderStatusBar()
 
-	// Reserve one separator row and the final status row. Dynamic panels,
+	// Reserve the final status row. Dynamic panels,
 	// multi-line input and toasts consume space from the viewport instead of
 	// growing the whole frame past the terminal height.
 	// Budget identity: the marker sits on its OWN row of preStatus, and the
@@ -6148,7 +6243,9 @@ func (m Model) View() string {
 	// (styled viewport padding used to add one extra row), blanking the output
 	// and floating the input box to the top of the screen.
 	outputView := ""
-	if !firstLaunchWelcomeVisible {
+	if showWelcome {
+		outputView = m.renderWelcomeViewport(outputBudget)
+	} else {
 		outputView = m.output.ViewWithHeight(outputHeight)
 		if isModal && outputView != "" {
 			outputView = lipgloss.NewStyle().Faint(true).Render(outputView)
@@ -6157,7 +6254,7 @@ func (m Model) View() string {
 	// Compact mode intentionally shows only the newest third of the transcript.
 	// Keep the unused rows ABOVE that viewport so the composer and status bar
 	// remain anchored at the bottom instead of leaving a dead gap below input.
-	if slack := outputBudget - outputHeight; slack > 0 && !firstLaunchWelcomeVisible {
+	if slack := outputBudget - outputHeight; slack > 0 && !showWelcome {
 		outputView = strings.Repeat("\n", slack) + outputView
 	}
 	// ViewWithHeight records the geometry/offset the user actually sees. Render
@@ -6519,33 +6616,6 @@ func (m *Model) latestRunningCoordinatedTask() string {
 		}
 	}
 	return ""
-}
-
-// renderInlineDiff renders an inline diff for small text changes.
-func (m *Model) renderInlineDiff(msg InlineDiffMsg) {
-	oldLines := strings.Split(msg.OldText, "\n")
-	newLines := strings.Split(msg.NewText, "\n")
-
-	// Skip large diffs — they'll use fullscreen preview
-	if len(oldLines)+len(newLines) > 20 {
-		return
-	}
-
-	connStyle := lipgloss.NewStyle().Foreground(ColorDim)
-	removedStyle := lipgloss.NewStyle().Foreground(ColorError)
-	addedStyle := lipgloss.NewStyle().Foreground(ColorSuccess)
-
-	m.output.AppendLine(connStyle.Render("  ⎿  diff:"))
-	for _, line := range oldLines {
-		if line != "" {
-			m.output.AppendLine("    " + removedStyle.Render("- "+line))
-		}
-	}
-	for _, line := range newLines {
-		if line != "" {
-			m.output.AppendLine("    " + addedStyle.Render("+ "+line))
-		}
-	}
 }
 
 // GetCoordinatedTasksSummary returns a summary of coordinated tasks for status display.

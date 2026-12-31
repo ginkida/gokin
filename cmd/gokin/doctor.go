@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"gokin/internal/commands"
+	"gokin/internal/config"
 	"gokin/internal/repl"
 	"gokin/internal/security"
 
@@ -43,6 +44,9 @@ func newDoctorCmd() *cobra.Command {
 			}
 			if err := applyRunConfigOverrides(cfg, version, provider, model, baseURL, false); err != nil {
 				return fmt.Errorf("doctor: apply runtime overrides: %w", err)
+			}
+			if err := config.NormalizeConfig(cfg); err != nil {
+				return fmt.Errorf("doctor: invalid configuration: %w", err)
 			}
 			resolvedDeniedRules, err := resolveCLIDeniedToolRules(append(
 				append([]string(nil), deniedTools...),

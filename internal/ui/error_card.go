@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"strings"
 
+	"gokin/internal/format"
+	"gokin/internal/security"
+
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -95,4 +98,89 @@ func toolIsUndoable(toolName string) bool {
 		return true
 	}
 	return false
+}
+
+var diagnosticRedactor = security.NewSecretRedactor()
+
+func commandWithDiagnostics(name string) bool {
+	switch name {
+	case "bash", "run_tests", "verify_code", "build", "test":
+		return true
+	}
+	return false
+}
+
+// Keep the process verdict and actual diagnostics separate. Bash prepends
+// recovery instructions for the model. VerifyCode embeds its output in both
+// fields. Normalize only the UI copy, before recording it in the transcript.
+func prepareCommandFailure(msg *ToolResultMsg) {
+	if !commandWithDiagnostics(msg.Name) {
+		return
+	}
+	output := msg.Content
+	if msg.Name == "bash" && strings.HasPrefix(output, "Actionable summary:\n- Command failed with exit code ") {
+		if _, next, ok := strings.Cut(output, "\n- Next: "); ok {
+			_, output, _ = strings.Cut(next, "\n\n")
+		}
+	}
+	output = strings.TrimSpace(output)
+	message := strings.TrimSpace(msg.Error)
+	if output == message {
+		output = ""
+	} else if output != "" && !format.HasDistinctOutput(message, output) {
+		message = strings.TrimSpace(strings.TrimSuffix(message, output))
+	}
+	msg.Content = diagnosticRedactor.Redact(safeToolOutputDisplayText(output))
+	msg.Error = diagnosticRedactor.Redact(safeToolOutputDisplayText(message))
+}
+
+func (m *Model) failedToolBody(name, message, output string) string {
+	message, output = strings.TrimSpace(message), strings.TrimSpace(output)
+	if message == "" {
+		message, output = output, ""
+	}
+	if message == "" {
+		message = "tool failed"
+	}
+	body := failureBody(message, name)
+	if !commandWithDiagnostics(name) {
+		return body
+	}
+	if !format.HasDistinctOutput(message, output) {
+		m.rememberToolOutput(name, message)
+		return body
+	}
+	m.rememberToolOutput(name, message+"\n"+output)
+	// A busy package can print hundreds of successful tests before the
+	// failing one. Keep that assertion and the source location together.
+	lines := strings.Split(output, "\n")
+	start := max(0, len(lines)-4)
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "--- FAIL:") || strings.HasPrefix(trimmed, "FAILED ") ||
+			strings.HasPrefix(trimmed, "FAIL ") || strings.HasPrefix(trimmed, "error:") {
+			start = i
+			break
+		}
+	}
+	end := min(start+4, len(lines))
+	width := max(12, m.width-7)
+	if m.width <= 0 {
+		width = 100
+	}
+	clipped := start != 0 || end < len(lines)
+	text := lipgloss.NewStyle().Foreground(ColorText)
+	for _, line := range lines[start:end] {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		visible := truncateForWidth(line, width)
+		body += "\n" + text.Render(visible)
+		clipped = clipped || visible != line
+	}
+	if clipped && m.toolOutput != nil {
+		hint := m.keyLabel("Ctrl+E") + " full output"
+		body += "\n" + lipgloss.NewStyle().Foreground(ColorMuted).Render(truncateForWidth(hint, width))
+	}
+	return body
 }

@@ -3,180 +3,113 @@ package app
 import (
 	"strings"
 	"testing"
+
+	"gokin/internal/tools"
 )
 
+func observedCheck(name, status string) tools.VerificationSummary {
+	return tools.VerificationSummary{
+		Status: status,
+		Checks: []tools.VerificationCheck{{Name: name, Status: status}},
+	}
+}
+
 func TestBuildResponseEvidenceFooter_EmptyTouchedPathsSkips(t *testing.T) {
-	got := buildResponseEvidenceFooter("Done.", nil, []string{"read"}, []string{"go test ./..."})
-	if got != "" {
-		t.Errorf("expected empty footer with no touched paths, got %q", got)
+	if got := buildResponseEvidenceFooter("Done.", nil, observedCheck("go test ./...", "passed")); got != nil {
+		t.Errorf("expected empty footer with no touched paths, got %+v", got)
 	}
 }
 
-func TestBuildResponseEvidenceFooter_FilesOnlyNoVerification(t *testing.T) {
-	got := buildResponseEvidenceFooter(
-		"Applied the change.",
-		[]string{"internal/app/foo.go"},
-		nil, nil,
-	)
-	if !strings.Contains(got, "📁 Changed: foo.go") {
-		t.Errorf("missing Changed block: %q", got)
+func TestBuildResponseEvidenceFooter_Outcomes(t *testing.T) {
+	tests := []struct {
+		name, tool, status, wantStatus, label string
+	}{
+		{"no checks", "", "not_run", "not_run", ""},
+		{"command", "bash: go test ./internal/app/", "passed", "passed", "go test ./internal/app/"},
+		{"test runner", "run_tests", "passed", "passed", "run tests"},
+		{"tool error", "verify_code", "failed", "failed", "verify code"},
+		{"refused", "run_tests", "denied", "denied", "run tests"},
+		{"skipped", "verify_code", "not_run", "not_run", "verify code"},
 	}
-	if strings.Contains(got, "Verified") {
-		t.Errorf("should not show Verified half when no commands run: %q", got)
-	}
-	if !strings.Contains(got, "⚠ Not verified") {
-		t.Errorf("should explicitly show missing verification: %q", got)
-	}
-}
-
-func TestBuildResponseEvidenceFooter_FilesAndVerifiedCommand(t *testing.T) {
-	got := buildResponseEvidenceFooter(
-		"Wrote the refactor.",
-		[]string{"internal/app/foo.go", "internal/app/bar.go"},
-		[]string{"edit", "bash"},
-		[]string{"go test ./internal/app/"},
-	)
-	if !strings.Contains(got, "📁 Changed:") || !strings.Contains(got, "foo.go") || !strings.Contains(got, "bar.go") {
-		t.Errorf("expected both filenames: %q", got)
-	}
-	if !strings.Contains(got, "✓ Verified: go test") {
-		t.Errorf("expected verified clause with go test: %q", got)
-	}
-	if !strings.HasPrefix(got, "\n\n_") || !strings.HasSuffix(got, "_") {
-		t.Errorf("expected markdown italics wrapping with leading blank line: %q", got)
-	}
-}
-
-func TestBuildResponseEvidenceFooter_VerifyToolFallback(t *testing.T) {
-	// No bash command ran, but run_tests tool was used — still gets Verified.
-	got := buildResponseEvidenceFooter(
-		"OK.",
-		[]string{"foo.go"},
-		[]string{"run_tests"},
-		nil,
-	)
-	if !strings.Contains(got, "✓ Verified: run tests") {
-		t.Errorf("expected run_tests fallback: %q", got)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			checks := observedCheck(test.tool, test.status)
+			got := buildResponseEvidenceFooter("Wrote the refactor.",
+				[]string{"internal/app/foo.go", "internal/app/bar.go"}, checks)
+			if got == nil || got.Files != "foo.go, bar.go" || got.Status != test.wantStatus || got.Checks != test.label {
+				t.Fatalf("incorrect summary: %+v", got)
+			}
+		})
 	}
 }
 
 func TestBuildResponseEvidenceFooter_FileCap(t *testing.T) {
-	files := []string{
-		"a.go", "b.go", "c.go", "d.go", "e.go", "f.go",
-	}
-	got := buildResponseEvidenceFooter("x", files, nil, nil)
-	// evidenceFooterMaxFiles = 4 → expect 4 names + "(+2 more)"
-	if !strings.Contains(got, "a.go") || !strings.Contains(got, "d.go") {
-		t.Errorf("expected first 4: %q", got)
-	}
-	if strings.Contains(got, "e.go") || strings.Contains(got, "f.go") {
-		t.Errorf("should not list overflow: %q", got)
-	}
-	if !strings.Contains(got, "(+2 more)") {
-		t.Errorf("expected overflow hint: %q", got)
+	files := []string{"a.go", "b.go", "c.go", "d.go", "e.go", "f.go"}
+	got := buildResponseEvidenceFooter("x", files, tools.VerificationSummary{})
+	if got == nil || got.Files != "a.go, b.go, c.go, d.go (+2 more)" {
+		t.Fatalf("expected first four files with overflow, got %+v", got)
 	}
 }
 
 func TestBuildResponseEvidenceFooter_DedupExactFilenames(t *testing.T) {
-	// Response already lists both files + mentions verification → skip.
-	// Use "passed" (past tense) to match donegate.OutputContainsVerificationSignals
-	// — it deliberately requires past-tense to avoid false positives from
-	// forward-looking language like "pass this as an arg".
 	response := "Updated internal/app/foo.go and bar.go. All tests passed."
-	got := buildResponseEvidenceFooter(
-		response,
-		[]string{"internal/app/foo.go", "internal/app/bar.go"},
-		[]string{"edit"},
-		[]string{"go test ./internal/app/"},
-	)
-	if got != "" {
-		t.Errorf("expected skip when response already covers everything, got %q", got)
+	files := []string{"internal/app/foo.go", "internal/app/bar.go"}
+	check := observedCheck("go test ./internal/app/", "passed")
+	if got := buildResponseEvidenceFooter(response, files, check); got != nil {
+		t.Errorf("expected skip when response covers everything, got %+v", got)
+	}
+	for _, status := range []string{"failed", "denied", "not_run"} {
+		got := buildResponseEvidenceFooter(response, files, observedCheck("go test ./internal/app/", status))
+		if got == nil || got.Status != status {
+			t.Fatalf("positive model claim hid the observed %s outcome: %+v", status, got)
+		}
 	}
 }
 
 func TestBuildResponseEvidenceFooter_ResponseNamesFilesButNotVerification(t *testing.T) {
-	// Files mentioned, but no verification signal → still show footer.
-	// Use a response that neither includes positive verification words
-	// (pass/passed/ok) nor the literal command prefix.
 	response := "Wrote foo.go and bar.go. Let me know if you want anything else."
-	got := buildResponseEvidenceFooter(
-		response,
-		[]string{"foo.go", "bar.go"},
-		[]string{"edit", "bash"},
-		[]string{"npm run lint"},
-	)
-	if got == "" {
-		t.Fatalf("expected footer (response misses verification): got empty")
-	}
-	if !strings.Contains(got, "✓ Verified: npm run lint") {
-		t.Errorf("expected Verified with lint command: %q", got)
+	got := buildResponseEvidenceFooter(response, []string{"foo.go", "bar.go"}, observedCheck("npm run lint", "passed"))
+	if got == nil || got.Status != "passed" || got.Checks != "npm run lint" {
+		t.Errorf("missing successful check: %+v", got)
 	}
 }
 
 func TestBuildResponseEvidenceFooter_ResponseAlreadySaysNotVerified(t *testing.T) {
-	response := "Updated foo.go. Not verified; tests were not run."
-	got := buildResponseEvidenceFooter(
-		response,
-		[]string{"foo.go"},
-		[]string{"edit"},
-		nil,
-	)
-	if got != "" {
-		t.Errorf("expected skip when response already says not verified, got %q", got)
-	}
-}
-
-func TestBuildResponseEvidenceFooter_ResponseAlreadySaysNotVerifiedRussian(t *testing.T) {
-	// Russian disclaimer must suppress the footer the same way the English
-	// one does — the no-verification markers slice includes "не провер" and
-	// "тесты не". Without this case a refactor of those markers (or a switch
-	// to word-boundary matching) could silently break the RU branch and the
-	// English-only test above would still pass.
-	cases := []string{
+	for _, response := range []string{
+		"Updated foo.go. Not verified; tests were not run.",
 		"Обновил foo.go. Тесты не запускались.",
 		"Изменил foo.go, но не проверял — запусти тесты сам.",
-	}
-	for _, response := range cases {
-		got := buildResponseEvidenceFooter(
-			response,
-			[]string{"foo.go"},
-			[]string{"edit"},
-			nil,
-		)
-		if got != "" {
-			t.Errorf("expected skip for Russian no-verification disclaimer %q, got %q", response, got)
+	} {
+		if got := buildResponseEvidenceFooter(response, []string{"foo.go"}, tools.VerificationSummary{}); got != nil {
+			t.Errorf("expected skip for no-verification disclaimer %q, got %+v", response, got)
 		}
 	}
 }
 
 func TestBuildResponseEvidenceFooter_ResponseMentionsVerificationCommand(t *testing.T) {
-	// Response quotes the literal command — treated as verification signal.
 	response := "Updated foo.go. Ran `go test ./internal/app` successfully."
-	got := buildResponseEvidenceFooter(
-		response,
-		[]string{"foo.go"},
-		[]string{"edit", "bash"},
-		[]string{"go test ./internal/app"},
-	)
-	if got != "" {
-		t.Errorf("expected skip when response quotes the command, got %q", got)
+	got := buildResponseEvidenceFooter(response, []string{"foo.go"}, observedCheck("go test ./internal/app", "passed"))
+	if got != nil {
+		t.Errorf("expected skip when response quotes the command, got %+v", got)
 	}
 }
 
-func TestPickVerificationCommands_FiltersNonVerification(t *testing.T) {
-	got := pickVerificationCommands(
-		[]string{"ls -la", "go test ./...", "cat file"},
-		nil,
-	)
-	if len(got) != 1 || got[0] != "go test ./..." {
-		t.Errorf("expected only go test command, got %v", got)
-	}
-}
-
-func TestPickVerificationCommands_FallsBackToTools(t *testing.T) {
-	got := pickVerificationCommands(nil, []string{"read", "verify_code"})
-	if len(got) != 1 || got[0] != "verify code" {
-		t.Errorf("expected verify_code fallback, got %v", got)
+func TestCompletionReviewUsesTheSameVerificationOutcomeAsTheFooter(t *testing.T) {
+	a := &App{responseToolsUsed: []string{"verify_code", "run_tests"}, responseTouchedPaths: []string{"main.go"},
+		responseCommands: []string{"git checkout main.go", "go test ./..."}}
+	for _, status := range []string{"not_run", "failed", "denied", "passed"} {
+		checks := tools.VerificationSummary{Status: status}
+		if status != "not_run" {
+			checks = observedCheck("run_tests", status)
+		}
+		ledger := a.snapshotResponseEvidence(checks).FormatForCompletionReview()
+		footer := a.buildEvidenceFooterIfEnabled("Done.", checks)
+		if footer == nil || footer.Status != status || !strings.Contains(ledger, "verification: "+status) {
+			t.Fatalf("inconsistent outcome for %s: %+v\n%s", status, footer, ledger)
+		}
+		if strings.Contains(ledger, "verification: "+status+" · go test") {
+			t.Fatal("a historical command replaced the observed result")
+		}
 	}
 }
 

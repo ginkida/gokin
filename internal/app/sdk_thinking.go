@@ -55,10 +55,10 @@ func (a *App) withSDKThinkingBudget(ctx context.Context) context.Context {
 	if a.sdkThinkingBudget != nil {
 		return client.ContextWithThinkingBudget(ctx, *a.sdkThinkingBudget)
 	}
-	// GLM-5.3 handles native "off" as its lowest automatic effort. An
+	// Mandatory reasoning handles native "off" as its lowest automatic effort. An
 	// explicitly selected effort can still override that default.
 	if a.config != nil && config.ResolveThinkingMode(a.config.Model.ThinkingMode) == config.ThinkingModeOff &&
-		!(runtimeProviderForConfig(a.config) == "glm" && config.GLMAlwaysOnReasoning(a.sdkTurnModel)) {
+		!config.AlwaysOnReasoning(runtimeProviderForConfig(a.config), a.sdkTurnModel) {
 		return client.ContextWithThinkingBudget(ctx, 0)
 	}
 	return ctx

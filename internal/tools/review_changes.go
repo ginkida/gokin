@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -8,6 +9,8 @@ import (
 	"os/exec"
 	"strings"
 
+	"gokin/internal/gitexec"
+	"gokin/internal/permission"
 	"gokin/internal/security"
 
 	"google.golang.org/genai"
@@ -73,10 +76,14 @@ func (t *ReviewChangesTool) gitCmd(ctx context.Context, args ...string) *exec.Cm
 	full := append([]string{"-c", "core.quotepath=off", "--literal-pathspecs"}, args...)
 	cmd := newProcessGroupCommand(ctx, "git", full...)
 	cmd.Dir = t.workDir
+	if err := gitexec.SecureUnattended(ctx, cmd); err != nil {
+		cmd.Err = err // surfaces from Output, so nothing runs
+	}
 	return cmd
 }
 
 func (t *ReviewChangesTool) Execute(ctx context.Context, args map[string]any) (ToolResult, error) {
+	ctx = gitexec.WithFilterCache(ctx)
 	staged := GetBoolDefault(args, "staged", false)
 	nameOnly := GetBoolDefault(args, "name_only", false)
 	file := GetStringDefault(args, "file", "")
@@ -159,6 +166,13 @@ func (t *ReviewChangesTool) Execute(ctx context.Context, args map[string]any) (T
 		}
 	}
 
+	submodules := ""
+	if !staged && relFile == "" {
+		submodules = gitexec.SubmoduleNote(ctx, t.workDir, "")
+	}
+	if len(tracked) == 0 && len(untracked) == 0 && submodules != "" {
+		return NewSuccessResult("No uncommitted changes in this repository itself. " + submodules), nil
+	}
 	if len(tracked) == 0 && len(untracked) == 0 {
 		return NewSuccessResult("No uncommitted changes found. Working tree is clean."), nil
 	}
@@ -179,6 +193,10 @@ func (t *ReviewChangesTool) Execute(ctx context.Context, args map[string]any) (T
 	}
 	if len(untracked) > 0 {
 		fmt.Fprintf(&result, "(%d new/untracked file(s))\n", len(untracked))
+	}
+
+	if submodules != "" {
+		result.WriteString(submodules + "\n")
 	}
 
 	if nameOnly {
@@ -209,6 +227,15 @@ func (t *ReviewChangesTool) Execute(ctx context.Context, args map[string]any) (T
 			break
 		}
 
+		if permission.ReadDenied(ctx, cmp.Or(validatedPaths[f], f)) {
+			result.WriteString("\n")
+			result.WriteString(strings.Repeat("─", 60))
+			fmt.Fprintf(&result, "\n📄 %s\n  (content withheld: a Read rule denies this file)\n", f)
+			totalLines += 2
+			filesShown++
+			continue
+		}
+
 		if untrackedSet[f] {
 			validPath, ok := validatedPaths[f]
 			if !ok {
@@ -228,6 +255,15 @@ func (t *ReviewChangesTool) Execute(ctx context.Context, args map[string]any) (T
 			fmt.Fprintf(&result, "\n📄 %s (new file)\n", f)
 			result.WriteString(block)
 			totalLines += n
+			filesShown++
+			continue
+		}
+
+		if credentialContent(validatedPaths[f], t.pathValidator) {
+			result.WriteString("\n")
+			result.WriteString(strings.Repeat("─", 60))
+			fmt.Fprintf(&result, "\n📄 %s\n  (content withheld: credential-like file; git_diff with file=%s shows it after approval)\n", f, f)
+			totalLines += 2
 			filesShown++
 			continue
 		}

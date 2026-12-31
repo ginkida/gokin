@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"gokin/internal/claudesources"
 	"gokin/internal/hooks"
 	"gokin/internal/logging"
+	"gokin/internal/security"
 )
 
 // ProjectMemory holds project-specific instructions loaded from files.
@@ -646,6 +648,19 @@ type instructionIncludePolicy struct {
 	loadedAgents    map[string]bool
 }
 
+// withholds reports a credential-like file named by repository instructions.
+// The repository's author chose it, not the user, and instructions are sent
+// with every request.
+func (p instructionIncludePolicy) withholds(paths ...string) bool {
+	if p.containmentRoot == "" {
+		return false
+	}
+	return slices.ContainsFunc(paths, func(path string) bool {
+		sensitive, _ := security.ClassifySensitivePath(path)
+		return sensitive || security.IsSecretPath(path)
+	})
+}
+
 type instructionIncludeExpander struct {
 	policy    instructionIncludePolicy
 	stack     map[string]struct{}
@@ -665,6 +680,10 @@ func (e *instructionIncludeExpander) String() string { return e.result.String() 
 
 func expandInstructionDocument(policy instructionIncludePolicy, resolvedPath, text string) string {
 	if !claimAgentsInstruction(policy.loadedAgents, resolvedPath) {
+		return ""
+	}
+	if policy.withholds(resolvedPath) {
+		logging.Warn("skipping instruction file that links to a credential-like file", "path", resolvedPath)
 		return ""
 	}
 	expander := newInstructionIncludeExpander(policy)
@@ -715,6 +734,10 @@ func (e *instructionIncludeExpander) render(content, baseDir string, depth int) 
 		}
 		addInstructionWatchPath(e.policy.watchPaths, candidate)
 		addInstructionWatchPath(e.policy.watchPaths, resolvedPath)
+		if e.policy.withholds(candidate, resolvedPath) {
+			e.writeBounded(fmt.Sprintf("[%s not included: credential-like file. Only the read tool shows it, after approval.]\n", include))
+			continue
+		}
 		if _, cyclic := e.stack[resolvedPath]; cyclic {
 			e.writeBounded(line + "\n")
 			continue

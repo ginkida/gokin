@@ -767,7 +767,7 @@ func (r *Runner) publishResumedAgentPanic(
 	outputTokens := agent.usageOutputTokens
 	cacheReadTokens := agent.usageCacheReadTokens
 	estimatedCost := agent.usageEstimatedCost
-	costTracked := agent.usageCostTracked
+	costTracked, costIncomplete := agent.usageCostTracked, agent.usageCostIncomplete
 	agent.stateMu.Unlock()
 
 	result := &AgentResult{
@@ -782,6 +782,7 @@ func (r *Runner) publishResumedAgentPanic(
 		CacheReadInputTokens: cacheReadTokens,
 		EstimatedCost:        estimatedCost,
 		CostTracked:          costTracked,
+		CostIncomplete:       costIncomplete,
 		MutatingToolCalls:    agent.MutatingToolCount(),
 		StatefulToolAttempts: agent.StatefulToolAttemptCount(),
 		TouchedPaths:         agent.GetMutatedPaths(),

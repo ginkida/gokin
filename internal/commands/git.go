@@ -318,6 +318,11 @@ func runCommandCtx(ctx context.Context, dir, name string, args ...string) (strin
 		cmd = gitexec.CommandContext(ctx, args...)
 	}
 	cmd.Dir = dir
+	if name == "git" && args[0] != "add" && args[0] != "commit" {
+		if err := gitexec.SecureUnattended(ctx, cmd); err != nil {
+			return err.Error(), err
+		}
+	}
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

@@ -3,7 +3,10 @@ package commands
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
+
+	"gokin/internal/gitexec"
 )
 
 // DiffCommand shows pending git changes inline. Designed as the
@@ -15,7 +18,7 @@ import (
 //
 // Modes (mirrors `git diff` itself):
 //
-//	/diff             - Working tree (unstaged + staged) summary + content
+//	/diff             - Unstaged tracked changes, summary + content
 //	/diff --stat      - Stats only (file list + +/- counts), no content
 //	/diff --staged    - Staged-only content (git diff --cached)
 //	/diff <file>      - Single-file diff
@@ -73,19 +76,14 @@ func (c *DiffCommand) Execute(ctx context.Context, args []string, app AppInterfa
 		}
 	}
 
-	// Build git args.
-	gitArgs := []string{"diff"}
+	// Ask Git for stats and patch in a single snapshot. Reading the tree
+	// twice can race with a save, leaving the summary and the patch at odds.
+	gitArgs := []string{"diff", "--color=never", "--stat"}
 	if staged {
 		gitArgs = append(gitArgs, "--cached")
 	}
-	if statOnly {
-		gitArgs = append(gitArgs, "--stat")
-	} else {
-		// Color is preserved in raw form; git's `--color` would inject
-		// ANSI sequences but we render through the TUI's normal text
-		// path which already styles diff blocks via diff_utils. Ask
-		// for `--color=never` so we don't double-up.
-		gitArgs = append(gitArgs, "--color=never")
+	if !statOnly {
+		gitArgs = append(gitArgs, "--patch")
 	}
 	if filePath != "" {
 		gitArgs = append(gitArgs, "--", filePath)
@@ -102,33 +100,22 @@ func (c *DiffCommand) Execute(ctx context.Context, args []string, app AppInterfa
 	// diff` never reports untracked files. Saying "clean" to someone whose
 	// new file is sitting right there is the same false answer as telling
 	// them they have no sessions while one is on disk unread.
-	if out == "" {
-		return c.emptyMessage(ctx, workDir, staged, filePath), nil
+	note := ""
+	if !staged && !filepath.IsAbs(filePath) {
+		note = gitexec.SubmoduleNote(ctx, workDir, filePath)
 	}
-
-	// Always include a one-line stats header at the top so users have
-	// at-a-glance scope context before scrolling content. We compute
-	// it separately because asking git for both --stat and content in
-	// one call requires --stat-only mode or piping to a parser; a
-	// second cheap call is simpler and the perf cost is negligible.
-	var header string
-	if !statOnly {
-		statArgs := append([]string{"diff"}, []string{}...)
-		if staged {
-			statArgs = append(statArgs, "--cached")
+	if out == "" {
+		message := c.emptyMessage(ctx, workDir, staged, filePath)
+		if note != "" {
+			message = "This repository itself: " + message + "\n\n" + note
 		}
-		statArgs = append(statArgs, "--stat")
-		if filePath != "" {
-			statArgs = append(statArgs, "--", filePath)
-		}
-		stat, _ := runGitCommandCtx(ctx, workDir, statArgs...)
-		stat = strings.TrimRight(stat, "\n")
-		if stat != "" {
-			header = stat + "\n\n"
-		}
+		return message, nil
 	}
 
 	body := truncateDiffOutput(out)
+	if note != "" {
+		body += "\n\n" + note
+	}
 	scope := "working tree"
 	if staged {
 		scope = "staged"
@@ -137,7 +124,7 @@ func (c *DiffCommand) Execute(ctx context.Context, args []string, app AppInterfa
 		scope = filePath
 	}
 
-	return fmt.Sprintf("Diff (%s):\n\n%s%s", scope, header, body), nil
+	return fmt.Sprintf("Diff (%s):\n\n%s", scope, body), nil
 }
 
 // emptyMessage tailors the "no changes" copy to whatever the user asked for,

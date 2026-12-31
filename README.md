@@ -5,13 +5,13 @@
   <a href="https://github.com/ginkida/gokin/stargazers"><img src="https://img.shields.io/github/stars/ginkida/gokin" alt="Stars"></a>
   <a href="https://github.com/ginkida/gokin/releases"><img src="https://img.shields.io/github/downloads/ginkida/gokin/total" alt="Downloads"></a>
   <a href="https://github.com/ginkida/gokin/blob/main/LICENSE"><img src="https://img.shields.io/github/license/ginkida/gokin" alt="License"></a>
-  <img src="https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go" alt="Go Version"></p>
+  <img src="https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go" alt="Go Version"></p>
 
 <p align="center">
   <img src="https://minio.ginkida.dev/minion/github/gokin-demo.gif" alt="Gokin Demo" width="800">
 </p>
 
-<h3 align="center">AI-powered coding agent for your terminal<br>GLM · DeepSeek · Ollama — 100% open source</h3>
+<h3 align="center">AI-powered coding agent for your terminal<br>GLM · DeepSeek · Kimi · Ollama — 100% open source</h3>
 
 <p align="center">
   <a href="#installation">Install</a> •
@@ -29,12 +29,12 @@
 
 Most AI coding tools are closed-source, route your code through third-party servers, and give you zero control over what gets sent to the model. Gokin is different: **a fast, secure, zero-telemetry CLI where your code goes directly to the provider you chose — and nothing else leaves your machine.**
 
-Three providers, one interface: **GLM (default), DeepSeek** (via Anthropic-compatible APIs) and **Ollama** (fully local). Secrets and credentials are automatically redacted before reaching any model, TLS is enforced on every connection, and no proxy or middleware ever touches your data.
+Choose **GLM** (the default), **DeepSeek**, **Kimi Code**, or **Ollama**. Run `gokin models` to compare model IDs and plan requirements before setting up a key.
 
 | | Gokin | Claude Code | Cursor |
 |---|-------|-------------|--------|
 | **Price** | Free → Pay-per-use | $20+/month | $20+/month |
-| **Providers** | 3 (GLM, DeepSeek, Ollama) | 1 (Claude) | Multi |
+| **Providers** | 4 (GLM, DeepSeek, Kimi, Ollama) | 1 (Claude) | Multi |
 | **Offline** | Ollama | — | — |
 | **Tools** | 59 built-in + MCP | ~30 | ~30 |
 | **Agents** | 5 parallel, shared memory | Basic | — |
@@ -48,6 +48,7 @@ Three providers, one interface: **GLM (default), DeepSeek** (via Anthropic-compa
 |-------|------|----------|
 | **Gokin + GLM Coding Plan** | Subscription | **Default** — GLM-5.3-Flash, 1M context, low/high/max reasoning and native image input |
 | **Gokin + DeepSeek** | Pay-per-use | 1M context, reasoning, implicit prompt caching |
+| **Gokin + Kimi Code** | Subscription | K3.1 Pro, K3.1 Pro Highspeed and K3.2 Flash, up to 1M context by plan |
 | **Gokin + Ollama** | Free | Privacy, offline, no API costs |
 
 Automated tests exercise provider protocol handling. Live model availability and quota limits depend on your account.
@@ -107,7 +108,7 @@ go build -o gokin ./cmd/gokin
 
 ### Requirements
 
-- **Go 1.25+** (build from source)
+- **Go 1.26+** (build from source)
 - **One AI provider** (see [Providers](#providers) below)
 - **Optional:** a recent `gopls` with MCP support for managed Go symbol
   search, references, and immediate post-edit diagnostics. Gokin detects it
@@ -118,7 +119,11 @@ go build -o gokin ./cmd/gokin
 ## Quick Start <a id="quick-start"></a>
 
 ```bash
-# Interactive setup — picks provider + API key
+# Inspect the built-in catalog without an account
+gokin models
+gokin models kimi
+
+# Interactive setup — choose a provider, API key and model
 gokin --setup
 
 # Or set an API key and go
@@ -127,13 +132,16 @@ gokin
 
 # Other providers work the same way:
 # export GOKIN_DEEPSEEK_KEY="sk-..."    # then run gokin --provider deepseek
-# Ollama needs no key — just run a local model
+# export GOKIN_KIMI_KEY="..."           # then run gokin --model k3.1-pro
+# gokin --provider ollama --model qwen3:8b   # use an installed tag
 ```
 
 Keys supplied through environment variables apply to the current process.
 Saving settings, onboarding or model preferences does not copy those keys into
 the configuration file or overwrite an existing saved key. Use `/login` when
 you explicitly want to save credentials for later launches.
+When switching providers, Gokin keeps a saved legacy `api.api_key` tied to its
+original provider. Set a separate provider key for each hosted service.
 
 **Then just talk naturally:**
 
@@ -159,6 +167,14 @@ printf 'explain this panic\n' | gokin --headless
 # Start the interactive TUI and immediately submit the first task.
 gokin "inspect the failing tests and propose a fix"
 ```
+
+Use `/context` in the TUI or `gokin -p '/context'` to see estimated context
+usage. Use `/usage` or `gokin -p '/usage'` to see the session's accumulated
+token counts, timing and available cost estimates. These commands use the
+configured runtime without submitting a model turn or consuming a pending
+recovery request. With `--output-format json`, inspect `context_usage` or
+`usage_report`. The top-level `usage` still measures the current invocation.
+For a saved session, `gokin sessions usage <id>` also works without a key.
 
 For scripts, `json` emits one terminal result. `stream-json` emits newline
 delimited progress records while the agent works (tool start/result, progress,
@@ -405,6 +421,7 @@ starting a model or loading provider configuration.
 
     gokin sessions list --dir . --limit 10
     gokin sessions info <id>
+    gokin sessions usage <id> --dir .
     gokin sessions messages <id> --offset 20 --limit 10
     gokin sessions messages <id> --with-ids
     gokin sessions messages <id> --delegated
@@ -414,8 +431,14 @@ starting a model or loading provider configuration.
     gokin sessions tag <id> reviewed
     gokin sessions tag <id>
 
-`list`, `info` and `messages` return JSON. Omit `--dir` to include all
-local projects. The message export reconstructs saved originals from the
+`list`, `info`, `usage` and `messages` return JSON. Omit `--dir` to include all
+local projects. `usage` reads the last saved counts even while a writer is active.
+The input total includes uncached input, cache creation and cache reads once.
+Per-model `inputTokens` counts only uncached input. `recorded: false` means the
+snapshot has no recorded calls. If `cost_tracked` is false, any dollar amount
+covers only models with known rates.
+
+The message export reconstructs saved originals from the
 compaction journal and applies pagination to the reconstructed conversation.
 It uses Gokin's native format, including structured tool calls and results.
 Use `messages <id> --retained` to inspect the saved context window with its
@@ -452,6 +475,10 @@ the main result. The stream carries the subagent's frames, and saved sessions
 include them in `messages --delegated`. Closing the input stops unfinished
 SDK tasks and saves any visible partial reply before releasing the session.
 `/clear` also stops them and saves the partial reply in the previous session.
+Set SDK option `forwardSubagentText: true` or pass `--forward-subagent-text`
+to include foreground subagent text and thinking in the live stream. Tool
+calls and results remain visible by default, and saved delegated transcripts
+retain the text of foreground subagents.
 SDK hosts can call `stopTask(task_id)` to stop a background subagent or Bash
 command. `backgroundTasks(tool_use_id)` moves a running subagent or an eligible
 Bash command to the background. Omit the ID to move all eligible tasks in the
@@ -459,8 +486,14 @@ connection. The active run keeps its ID while the main turn proceeds. Bash also
 accepts `run_in_background: true` and includes its output file in the task
 notification. Scoped plan approvals and isolated apply-back workspaces keep
 their Bash commands in the foreground.
-Use the `task_started`, `task_updated`, `task_notification` and
+The stdio SDK request `get_task_output` returns up to 8 KiB from the end of a
+Bash task's output. Completed output remains available when the same persistent
+session is resumed.
+Use the `task_started`, `task_progress`, `task_updated`, `task_notification` and
 `background_tasks_changed` events to follow the tasks in a connection.
+Set `agentProgressSummaries: true` in SDK options to include one-line model
+summaries for subagents.
+Long main-thread tool calls emit an SDK `tool_progress` heartbeat every 30 seconds.
 Reports from background tasks launched by the main agent trigger a follow-up
 while the SDK connection stays open. The follow-up result carries
 `origin.kind: "task-notification"` and the task's `runId`.
@@ -855,7 +888,11 @@ error tool result: the model is told not to retry that call and may finish the
 request using its remaining tools. `dontAsk` never prompts, denies calls that
 are not already allowed, and continues; conservative read-only Bash remains
 allowed by that mode.
-`acceptEdits` permits edits; an unapproved Bash check can be denied without
+`acceptEdits` permits edits, except to files that make other programs run:
+`.github`, `.vscode`, `.idea`, `.gitmodules`, `.mcp.json`, and the settings,
+hooks, skills, commands and agents in `.claude` and `.gokin`. Those need their
+own approval, or a rule such as `--allowed-tools 'Edit(./.github/**)'`. An
+unapproved Bash check can be denied without
 reverting the edit or failing the whole invocation. JSON results always include
 `permission_denials`, with `tool`, optional `tool_use_id`, and a short reason;
 raw inputs and potentially sensitive policy text are omitted. Any recorded
@@ -865,10 +902,21 @@ those calls. These fields do not change `status: "success"` or the exit code.
 Other failures, unfinished todos, incomplete delegated work, and mismatched
 file-change claims can also set `incomplete: true`. Use
 `--strict-permissions` to stop on the first ordinary denial with
-`status: "policy_blocked"`. Capability/schema ceilings, hard safety blocks and
-blocking pre-tool hooks, hook `continue:false`, and missing required managed
-hooks remain terminal with `status: "policy_blocked"`. Hook stops retain the
-existing `error.kind: "hook_stopped"` diagnostic.
+`status: "policy_blocked"`. Explicit tool ceilings (`--tools`,
+`--allowed-tools`), hard safety blocks, blocking pre-tool hooks, hook
+`continue:false`, and missing required managed hooks remain terminal with
+`status: "policy_blocked"`. Hook stops retain the existing
+`error.kind: "hook_stopped"` diagnostic.
+
+A model call that exceeds an explicit tool restriction, or hits a denial
+under `--strict-permissions`, ends the turn immediately. Gokin skips the
+remaining calls in that batch and sends no follow-up request to the model.
+
+For automation, inspect `verification.status` and `verification.checks`
+alongside the exit code. A failed check sets `incomplete: true` even when
+the model finishes normally. A check withheld during permission preflight
+can return `verification.status: "denied"` with a warning and no attempted
+tool call. That alone leaves `incomplete` unchanged.
 
 `--brief` requests one final summary line without verification narration. JSON
 results always include `files_changed`, a sorted array of paths reported as
@@ -889,6 +937,16 @@ Headless completion review also skips a single successful edit whose reported
 diff adds and removes exactly one line; unknown diff sizes, repeated mutations
 and multi-file changes retain review. A passing hard gate runs checks without
 adding model rounds; a failed check can still require an auto-fix round.
+
+After an auto-fix, Gokin checks newly touched packages and reruns the
+previously failing checks. If the same checks fail again with no recorded
+edits, automatic repair stops. Denied, skipped and timed-out checks do
+not trigger repair prompts. A skipped recheck cannot clear a prior failure.
+
+When the provider rejects a long conversation, Gokin attempts one context
+recovery. Completed tool calls and their results are kept together. If a
+summary is unavailable, Gokin prioritizes the original task and recent
+user instructions when trimming history to fit.
 
 ---
 
@@ -1116,10 +1174,10 @@ prepares its override for the immediately following prompt. A failed load or
 cancelled handoff does not activate settings. `model: inherit` keeps the invoking model, including when the caller
 is itself a sub-agent. Explicit model IDs must belong to the invoking provider's
 catalog. On GLM, `haiku`/`fast`/`flash` select `glm-5.3-flash`, while
-`sonnet`/`opus`/`pro`/`strong` select `glm-5.3`. These are native replacement
-tier mappings, not requests to Anthropic. Skill effort overrides currently
-require a GLM-5.3 model and use its `low`, `high`, or `max` level; Claude's
-`medium` maps to `high` and `xhigh` to `max`. The launch result reports the
+`sonnet`/`opus`/`pro`/`strong` select `glm-5.3`. Kimi Code maps the same groups
+to `k3.2-flash` and `k3.1-pro`. Skill effort overrides work on GLM-5.3/5.4
+and Kimi K3 models. They use `low`, `high` or `max`. Claude's `medium` maps to
+`high` and `xhigh` to `max`. The launch result reports the
 resolved model and effort. Validation runs before dynamic shell commands.
 Both foreground and sub-agent requests, tool continuations, cost accounting
 and auxiliary calls use the selected model. Paths and shell selection remain
@@ -2351,12 +2409,12 @@ Substantial live-model goal acceptance remains unverified against the
 Physical tool restriction — plan mode limits the model to read-only tools (read, grep, glob, diff, git status/log). Auto-exits when you approve the plan, restoring full tool access.
 
 ### Cost Tracking
-- Per-model pricing for all cloud providers (Ollama is free)
+- Token-based estimates for priced GLM and DeepSeek models. Local Ollama is counted as zero. Kimi Code reports tokens without converting subscription quota to dollars.
 - Real-time cost in status bar
 - `/cost` and `/stats` commands
 
 ### Prompt Caching
-- Stable prefixes for GLM and DeepSeek implicit prompt caching; provider-reported cache reads reduce cost estimates
+- Stable prefixes for implicit prompt caching on GLM, DeepSeek and Kimi Code. Cache reads reduce estimates on priced models.
 - System prompt, tools, and conversation prefix cached
 
 ### Claude Code replacement readiness
@@ -2379,7 +2437,7 @@ Set `GOKIN_LIVE_GLM_CONFIG` to an existing config file to run it; this uses
 provider quota and sends synthetic prompts only. Local protocol tests passing
 without that live gate do not establish coding quality on your account.
 
-Headless GLM-5.3 requests use the same adaptive thinking policy as interactive
+Headless GLM-5.3, GLM-5.4 and Kimi K3 requests use the same adaptive thinking policy as interactive
 requests when reasoning effort is `auto` and no numeric thinking budget is
 configured. A simple question can use `low`, while coding work receives a
 larger budget. Explicit `--effort low|high|max` and configured budgets retain
@@ -2406,10 +2464,10 @@ selection, sending four synthetic prompts per model. It disables tools and
 provider fallback and caps each invocation at 90 seconds and an estimated $0.10.
 
 ### Extended Thinking
-- Full multi-turn support for GLM / DeepSeek reasoning models
+- Multi-turn reasoning and tool calls for GLM, DeepSeek and Kimi Code
 - Signed thinking blocks preserved for providers that emit signatures; GLM unsigned reasoning is replayed byte-for-byte across tool calls
-- GLM-5.3 reasoning stays enabled at every effort level. `/thinking off` selects `low`; `/effort low|high|max` overrides adaptive budgets, and `/effort auto` restores adaptation
-- The CLI defaults to GLM-5.3-Flash, including the `coding`, `fast`, and `glm` presets. Select `gokin --model glm-5.3`, `/model glm-5.3`, or the `balanced` preset for the flagship model. Explicit saved model selections are preserved.
+- GLM-5.3, GLM-5.4 and Kimi K3 always use reasoning. `/thinking off` selects `low` unless overridden by `/effort low|high|max`. Use `/effort auto` to adapt per task.
+- The CLI defaults to GLM-5.3-Flash, including the `coding`, `fast`, and `glm` presets. Select `gokin --model glm-5.4` or `/model glm-5.4` for the latest flagship. The `balanced` preset keeps GLM-5.3. Explicit saved model selections are preserved.
 
 ### Safety & Permissions
 - **3-level permissions**: Low (auto), Medium (ask once), High (always ask)
@@ -2430,7 +2488,7 @@ provider fallback and caps each invocation at 90 seconds and an estimated $0.10.
 ```
 ┌──────────┐          ┌──────────────────────┐
 │  Gokin   │ ──TLS──▶ │  Provider API        │
-│  (local) │          │  (Z.AI / DeepSeek)   │
+│  (local) │          │ Z.AI, DeepSeek, Kimi │
 │          │ ◀──TLS── │                      │
 └──────────┘          └──────────────────────┘
        No middle servers. No telemetry. Direct.
@@ -2477,7 +2535,19 @@ Set `remote_workdir` to an absolute POSIX path on an SSH call to start the
 command there, including a background command. Relative upload and download
 paths resolve against that directory. If the shell cannot enter the directory,
 the command exits before running any of its statements. Set the directory on
-each call that needs it.
+each call that needs it. Relative `local_path` values use the active local
+checkout, including after switching to a worktree. Downloads replace the
+destination file after the complete transfer. An interrupted transfer keeps
+the previous destination intact. Uploads stage the file beside the destination
+and publish it after the transfer. Replacing an existing remote file requires
+the server's OpenSSH POSIX-rename extension and permission to create a file
+in that directory. The new file keeps the owner and group of the file it
+replaces. If the server does not allow that, or cannot set permissions, the
+existing file is rewritten in place instead: its owner is preserved, but an
+interrupted transfer can leave it incomplete. If the server disconnects during
+the final rename, inspect the remote destination before retrying. A file that
+grows during a transfer does not fail it: uploads send the size seen at the
+start, and downloads keep everything read up to the end of the file.
 
 Choose a directory for the current conversation with
 `/ssh-workspace build "/srv/team repo"`, using an SSH config alias and an
@@ -2530,53 +2600,169 @@ Real hosting-provider account acceptance remains separate.
 - Loaded from env vars or `~/.config/gokin/config.yaml`
 - Masked in all UI displays (`sk-12****cdef`)
 - Never included in conversation history or tool results
-- Ollama mode: zero network calls — fully airgapped
+- Ollama model discovery and inference use the configured Ollama server.
+  Use a local endpoint and installed models for offline inference.
 
 ---
 
 ## Providers <a id="providers"></a>
 
-| Provider | Models | Context | Cost ($/1M tokens) |
-|----------|--------|---------|---------------------|
-| **DeepSeek** | `deepseek-v4-pro`, `deepseek-flash` (`deepseek-v4-flash` alias) | 1M context, 384K max output | Peak: Pro $1.32/$3.96; Flash $0.30/$1.20 (off-peak half) |
-| **GLM** | `glm-5.3`, `glm-5.3-flash`, `glm-5.3-flashx`; older 5.2/5.1/5/4.7/4.5 | 5.3: 1M input, 128K output | 5.3: $1.40/$4.40; Flash: $0.15/$0.50; FlashX: $0.37/$1.25 |
-| **Ollama** | Any local model | Varies | Free |
+Run `gokin models` for the built-in catalog or `gokin models kimi --json` for
+a provider's model IDs, context limits and effort support. The catalog is
+available offline. Check your account for actual model access.
 
-DeepSeek model IDs, limits and peak/off-peak rates follow the [official DeepSeek pricing page](https://api-docs.deepseek.com/quick_start/pricing/) (checked 2026-10-22). Cost estimates use peak rates as a conservative ceiling.
+| Provider | Current model IDs | Context | Cost estimate per 1M input / output tokens |
+|----------|-------------------|---------|-------------------------------------------|
+| **GLM** | `glm-5.4`, `glm-5.3`, `glm-5.3-flash` (default), `glm-5.3-flashx` | 1M | 5.4 and 5.3 $1.40 / $4.40, Flash $0.15 / $0.50, FlashX $0.37 / $1.25 |
+| **DeepSeek** | `deepseek-v4-pro`, `deepseek-flash` | 1M | Peak Pro $1.32 / $3.96, Flash $0.30 / $1.20 |
+| **Kimi Code** | `k3.1-pro`, `k3.1-pro-highspeed`, `k3.2-flash` (Kimi default) | Up to 1M by plan | Subscription quota, USD estimate unavailable |
+| **Ollama** | Installed tags from `ollama list` | Varies | Local inference counted as zero |
 
-All cloud providers use Anthropic-compatible APIs and share the same client — fewer moving parts, consistent behavior. GLM and DeepSeek use server-managed implicit prefix caching; DeepSeek accepts and ignores explicit cache markers. Ollama uses its own native client and makes zero network calls.
+### Choose a model
 
-GLM model parameters and pay-as-you-go estimates follow [Z.ai model documentation](https://docs.z.ai/guides/llm/glm-5.3), [Flash documentation](https://docs.z.ai/guides/vlm/glm-5.3-flash), and [pricing](https://docs.z.ai/guides/overview/pricing) (checked 2026-10-08). Coding Plan subscription quotas are separate from token-cost estimates. FlashX is listed for pay-as-you-go access and is not included in Coding Plan.
+Run `gokin --setup` and enter a number or a provider name. You can also
+preselect an exact model with `gokin --setup --model k3.1-pro` or
+`gokin --setup --provider ollama --model qwen3:8b`. For local setup without
+a preset tag, choose an installed model by number or enter its full tag.
+
+```bash
+# One run. A full hosted model ID selects its provider.
+gokin --model glm-5.4 --effort max
+gokin --provider deepseek --model deepseek-flash
+gokin --model k3.1-pro --effort high
+
+# Save a default without sending a request or storing an environment key.
+gokin models use k3.1-pro
+
+# Query only the configured Ollama server and select an installed tag.
+gokin models ollama --installed
+gokin --provider ollama --model kimi-k2:latest
+gokin models use --provider ollama qwen3:8b
+```
+
+`models use` edits the user config or the file selected with `--config`.
+An explicit model clears a stale preset. Switching providers clears the
+previous provider's custom gateway. Project settings can still override
+user defaults.
+
+| In the TUI | What happens |
+|------------|--------------|
+| `/model list all` | Compare the current models across providers offline. |
+| `/model list kimi` | Inspect one provider, including legacy IDs. |
+| `/model` | Browse GLM, DeepSeek, Kimi Code and Ollama in one picker. |
+| `/model list` | Print the active provider's models. |
+| `/model k3.1-pro` | Select Kimi Code directly when its key is configured. |
+| `/provider` | Show providers and their setup status. |
+| `/provider ollama <tag>` | Verify and select an installed tag, even if a hosted model has the same ID. |
+
+Open the picker with `Alt+P` or `/model`. Use `Tab` / `Shift+Tab` or
+`←` / `→` to change tabs. Press `/` and type a name or ID, such as
+`k3.1`. The filter follows you between tabs. Use `↑` / `↓` and `Enter`
+to choose. `Esc` backs out of a confirmation, clears a filter or closes
+the picker. Your draft stays in the composer.
+
+Browsing keeps the current conversation. **Changing providers clears it**
+because providers use different tool and reasoning histories. The picker
+asks you to confirm with `y` first. If the new provider needs a key, enter
+it in the masked prompt. The selected model carries over through setup.
+
+When another provider is active, open the Ollama tab and press `Enter` to
+load installed tags. Browsing past the tab sends no request to Ollama.
+When Ollama is active, `/model` and `/model list` load tags automatically.
+Discovery uses the configured server with a five-second timeout. Press
+`r` outside the filter to refresh after an `ollama pull`. The picker
+rechecks the selected tag before switching. If it disappeared, the
+conversation stays intact. The status bar shows local models as
+`ollama/<tag>`.
+
+Check the running model with `ollama ps`. If its context is 32768 tokens,
+use `gokin models use --provider ollama qwen3:8b --context-window 32768`
+with the corresponding tag to set Gokin's input limit. This setting
+does not resize the server's context window.
+
+### Kimi Code subscriptions
+
+Create a **Kimi Code** key in the [Kimi Code Console](https://www.kimi.ai/code/console).
+Use `/login kimi` for masked entry, `GOKIN_KIMI_KEY` for an environment key,
+or `KIMI_API_KEY` as its fallback. The separate Moonshot developer platform
+issues different credentials. Gokin never falls back to a generic API key
+for Kimi Code.
+
+```bash
+# First run. Enter the key privately or keep an existing environment key.
+gokin --setup --model k3.1-pro
+
+# After setting the key, check the exact model on a small request.
+gokin -p --provider kimi --model k3.1-pro --effort high "Reply with OK"
+
+# On Plus, cap this run or remember a limit for Kimi K3.1 Pro only.
+gokin --model k3.1-pro --context-window 262144
+gokin models use k3.1-pro --context-window 262144
+
+# Remove the saved cap when upgrading to a plan with 1M context.
+gokin models use k3.1-pro --context-window 0
+```
+
+A run-time `--context-window` takes priority over the saved
+`context.model_windows` entry (for example, `kimi/k3.1-pro`), followed by
+`context.max_input_tokens` and the model's built-in limit. Check the
+effective limit with `/context`.
+
+The [Kimi Code model table](https://www.kimi.com/code/docs/en/kimi-code/models)
+lists K3.1 Pro on Plus up to 256K. Pro and higher unlock 1M and the
+Highspeed version. Highspeed consumes roughly twice the quota of regular
+Pro. K3.2 Flash supports 1M on Plus. The CLI also lists older IDs and their
+retirement notices. Use the current IDs for new sessions.
+
+K3 keeps reasoning enabled. Its default `high` effort stays fixed to preserve
+the cached prefix. Choose `--effort low`, `high`, `max` or opt into per-task
+adaptation with `--effort auto`. Switching effort or models can invalidate the
+Kimi cache. Check the console's usage history for actual quota consumption.
+`--max-budget-usd` requires a known tariff and cannot enforce a subscription quota.
+
+Gokin uses the international Messages endpoint `https://api.kimi.ai/coding`.
+For a mainland China account, pass `--base-url https://api.kimi.com/coding`.
+Gokin appends `/v1/messages`. Subscription limits, permissions and transient
+overload use the [Kimi error reference](https://www.kimi.com/code/docs/en/kimi-code/error-reference).
+Only transient failures use the overload retry loop.
+
+### GLM and DeepSeek
+
+[DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing/) lists
+`deepseek-flash` for V4.1 Flash and accepts `deepseek-v4-flash` as an alias.
+Gokin uses peak rates for conservative cost estimates.
+
+[GLM-5.4](https://docs.z.ai/guides/llm/glm-5.4) and
+[Flash](https://docs.z.ai/guides/vlm/glm-5.3-flash) support images and 1M
+context. [Z.ai pricing](https://docs.z.ai/guides/overview/pricing) applies to
+pay-as-you-go estimates. Coding Plan subscription quotas are separate.
+FlashX requires pay-as-you-go access. Older GLM IDs remain available for
+compatible gateways.
 
 GLM API access also depends on the provider's account and client entitlements.
 Z.AI limits Coding Plan use to its [listed tools](https://docs.z.ai/devpack/tool/others);
-Gokin is not named in that list (checked 2026-10-20). Protocol compatibility
+Gokin is not named in that list (checked 2026-12-29). Protocol compatibility
 alone does not establish subscription access. For error `1113`, verify that
 the key comes from the correct Personal or Team Coding Plan account, then check
 the subscription, endpoint, model and supported-client requirements in the
 [Z.AI FAQ](https://docs.z.ai/devpack/faq). The error alone does not establish that
 adding prepaid balance will resolve it.
 
-For deep coding work in CI, use `gokin -p --provider glm --model glm-5.3 --effort max "fix the failing tests"`. `--effort` changes only the current process configuration.
+For deep coding work in CI, use `gokin -p --provider glm --model glm-5.4 --effort max "fix the failing tests"`. `--effort` changes only the current process configuration.
 
 GLM Coding Plan users can enable the first-party `web_search_prime` tool with `/set glmsearch on`. It reuses `GOKIN_GLM_KEY`, `GLM_API_KEY`, or `api.glm_key`; no second credential is required. This boot-wired setting takes effect after restart.
-
-Switch anytime:
-```
-/provider deepseek    →  /model deepseek-v4-pro
-/provider glm         →  /model glm-5.3-flash
-/provider ollama      →  /model llama3.2
-```
 
 ---
 
 ## Commands <a id="commands"></a>
 
-65 slash commands. Some highlights:
+Frequently used slash commands
 
 | Command | Description |
 |---------|-------------|
-| `/login <provider> <key>` | Set API key |
+| `/login <provider>` | Enter the API key in a masked prompt |
+| `/resume` | Resume a saved session |
+| `/diff [--stat] [--staged] [file]` | Inspect tracked changes, unstaged by default |
 | `/provider` / `/model` | Switch provider or model |
 | `/plan` | Enter read-only planning mode |
 | `/commit` / `/pr` | Git commit, create GitHub PR |
@@ -2584,11 +2770,12 @@ Switch anytime:
 | `/loop <task> [interval]` | Autonomous background loop |
 | `/mcp [list\|add\|remove]` | Manage MCP servers |
 | `/stats` / `/cost` | Session statistics, token costs |
+| `/usage` / `/context` | Recorded model usage and estimated context occupancy |
 | `/doctor` | Diagnostics check |
 | `/settings` | Open interactive settings |
 | `/set <key> <on\|off>` | Change a setting directly |
 | `/shortcuts` | Keyboard shortcuts reference |
-| `/help` | Show all 65 commands |
+| `/help` | Show all commands |
 
 **Aliases:** `p`=plan, `c`=commit, `m`=model, `s`=status, `u`=undo, `r`=redo, `h`=help, `q`=clear, `st`=stats, `pr`=pr
 
@@ -2604,6 +2791,7 @@ Gokin-specific panels remain available through separate shortcuts and the palett
 | Key | Action |
 |-----|--------|
 | `Enter` | Send message |
+| `Ctrl+J` / `Alt+Enter` | Insert a newline, including while the agent is working |
 | `Esc` / `Ctrl+C` | Interrupt a response; idle `Ctrl+C` clears the draft, which Up restores |
 | `Ctrl+C` / `Ctrl+D` twice | Quit when idle; `Ctrl+D` deletes forward when input contains text |
 | `Ctrl+A` / `Ctrl+E` | Start / end of line |
@@ -2613,7 +2801,8 @@ Gokin-specific panels remain available through separate shortcuts and the palett
 | `Ctrl+S` | Stash or restore a draft; swap if both drafts contain text |
 | `Ctrl+P` / `Ctrl+N` | Previous / next visual line, then history at the boundary |
 | `Ctrl+G` / `Ctrl+X Ctrl+E` | Edit the prompt in `$VISUAL` / `$EDITOR`; Enter still confirms sending |
-| `Alt+P` | Model selector |
+| `Ctrl+R` | Search submitted prompts and commands |
+| `Alt+P` | Model and provider picker |
 | `F1` / `Alt+X` | Command palette |
 | `F2` | Settings |
 | `Alt+E` | Reveal the last tool output |
@@ -2627,7 +2816,28 @@ Gokin-specific panels remain available through separate shortcuts and the palett
 | `?` | Searchable shortcuts overlay |
 | `Tab` | Autocomplete |
 | `↑/↓` | Visual lines, then history |
-| `y/n` | Accept/reject diff |
+| `y` / `n` | Accept or reject a diff |
+| `y` / `a` / `n` | At a permission prompt, allow once, allow for this session or deny |
+
+### Daily workflow
+
+- **Compose.** The input grows up to six rows. Type `/` for recent and
+  common commands. `Tab` completes a suggestion. Type `@src` and press
+  `Tab` to descend into a folder. Selecting a file quotes paths with spaces.
+  A name such as `@price.go` can also find a nested file by name.
+- **Recall.** Press `Ctrl+R`, type part of an earlier prompt and use
+  `↑` / `↓` to move between matches. `Enter` loads it for editing.
+  `Esc` restores the draft. Sending still takes a separate `Enter`.
+- **Review.** Before approving an edit, compare the proposed lines or press
+  `?` for the tool arguments. After a change, the summary distinguishes
+  passed, failed, denied and missing checks. It counts checks run after
+  the last edit. Press `Alt+E` to expand the most recent command output or
+  open `/diff` to inspect the Git patch.
+
+Gokin saves up to 100 submitted entries in local input history across normal
+restarts. Drafts and inline login credentials are excluded. Other prompts
+can contain sensitive text. Use `--bare` or `--no-session-persistence` to skip
+loading and saving input history.
 
 In the transcript, `/` searches, `n`/`N` move between matches, and `r` refreshes
 the snapshot without appending duplicate tool output to the conversation.
@@ -2647,18 +2857,56 @@ Use `--config /path/to/config.yaml` to load an explicit file. An explicit
 file must already exist; runtime configuration saves are written back to that
 same file rather than the default location.
 
+### Project configuration
+
+A repository may carry its own `.gokin/config.yaml`; the nearest one, from the
+working directory upwards, is applied on top of yours. By default it can only
+choose a model of your current provider, reasoning, temperature and limits,
+timeouts, context thresholds and UI options, and make permissions, the sandbox,
+granted directories and memory stricter. The provider, MCP servers, hooks,
+formatters, base URLs, API keys and everything else are ignored with a warning
+that names them. To allow them, list the directory that contains `.gokin` in
+your own config:
+
+```yaml
+hooks:
+  trusted_workspaces:
+    - /absolute/path/to/project
+```
+
+A trusted project can run commands on your machine. Update settings, secret
+path exceptions and the trust list itself are never taken from a project.
+
+Two related limits on what a repository can make gokin run:
+
+- Sandboxed commands cannot write `.claude`, `.gokin` or `.mcp.json`, except
+  linked worktrees in `.claude/worktrees`. If such files are tracked, run a
+  `git checkout` or `git pull` that changes them outside the sandbox.
+- Status, diffs and blame do not start programs named in the repository's own
+  Git configuration, such as git-crypt filters or a custom diff driver, so those
+  files show as stored. Git LFS and everything in your global Git configuration
+  keep working. Objects missing from a partial clone or from the local LFS cache
+  are not downloaded.
+
 ### Minimal
 
 ```yaml
 # GLM Coding Plan (default: Flash; model.name can be omitted)
 api: { glm_key: "...", active_provider: "glm" }
 model: { name: "glm-5.3-flash" }
+```
 
+```yaml
 # Or DeepSeek
 api: { deepseek_key: "sk-...", active_provider: "deepseek" }
 model: { name: "deepseek-v4-pro" }
+```
 
-
+```yaml
+# Or Kimi Code with a key in GOKIN_KIMI_KEY
+api: { active_provider: "kimi" }
+model: { name: "k3.1-pro", reasoning_effort: "high" }
+# context: { max_input_tokens: 262144 }  # Plus
 ```
 
 ### Full Reference
@@ -2667,8 +2915,9 @@ model: { name: "deepseek-v4-pro" }
 api:
   deepseek_key: ""
   glm_key: ""
+  kimi_key: ""                    # Kimi Code subscription key
   ollama_key: ""                  # optional, for remote Ollama with auth
-  active_provider: "glm"          # glm | deepseek | ollama
+  active_provider: "glm"          # glm | deepseek | kimi | ollama
   ollama_base_url: "http://localhost:11434"
   retry:
     max_retries: 10
@@ -2680,8 +2929,8 @@ model:
   temperature: 1.0
   max_output_tokens: 65536         # headroom below GLM-5.3's 131K API cap
   custom_base_url: ""             # override endpoint
-  thinking_mode: "auto"           # auto | on | off; GLM-5.3 off means low effort
-  reasoning_effort: "auto"        # GLM-5.3: auto | low | high | max; explicit effort wins
+  thinking_mode: "auto"           # auto | on | off (low on GLM-5.3/5.4 and Kimi K3)
+  reasoning_effort: "auto"        # GLM-5.3/5.4 and Kimi K3 support auto | low | high | max
   enable_thinking: false          # legacy static switch
   thinking_budget: 0              # 0 = adaptive/provider default
 
@@ -2924,7 +3173,7 @@ Episodic-memory writes use an advisory lock plus
 atomic snapshots, so concurrent Gokin terminals merge updates instead of
 silently overwriting one another.
 
-Open the interactive settings screen with `Ctrl+S` or `/settings`. Interface
+Open settings with `/settings` or `F2` (`Ctrl+S` in the `gokin` profile). Interface
 toggles such as `hints`, `toolcalls`, `tokens`, `compactui`, and
 `reducedmotion`, `markdown`, `bell`, and `nativealerts` apply immediately;
 `/set` marks restart-only settings explicitly.
@@ -2939,7 +3188,7 @@ gokin/
 ├── internal/
 │   ├── app/            # Orchestrator (~2.7K LOC) & message loop (~3.7K LOC)
 │   ├── agent/          # Multi-agent system (~4.8K LOC)
-│   ├── client/         # AnthropicClient (GLM/DeepSeek) + OllamaClient
+│   ├── client/         # AnthropicClient (GLM/DeepSeek/Kimi) + OllamaClient
 │   ├── tools/          # 59 built-in tools, 9 tool sets
 │   ├── mcp/            # MCP client + manager (stdio/http)
 │   ├── loops/          # Autonomous loop scheduler

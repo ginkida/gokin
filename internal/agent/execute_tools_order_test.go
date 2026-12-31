@@ -64,6 +64,9 @@ func TestExecuteTools_PreservesWriteThenReadOrder(t *testing.T) {
 	if success, _ := results[1].Response.Response["success"].(bool); !success {
 		t.Fatalf("read did not observe preceding write: %#v", results[1].Response.Response)
 	}
+	if progress := a.taskProgress(); progress.ToolUses != 2 || progress.LastTool != "read" {
+		t.Fatalf("tool progress after write and read = %+v", progress)
+	}
 }
 
 type cancellationBlockingTool struct {

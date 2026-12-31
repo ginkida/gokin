@@ -16,6 +16,24 @@ type SecretRedactor struct {
 // ends in a credential word. Shared with the outbound guard.
 var envStyleCredentialPattern = regexp.MustCompile(`\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIALS?))=["']?([^\s"',;()\[\]{}]{8,})["']?`)
 
+// truncatedPrivateKeyPattern matches a private key even when an output limit or
+// a line range cut off its END line. Only the shape of the body then tells it
+// from text: the header is followed by base64 lines, which it never is where
+// source code merely names it. A line may carry the number, path or diff marker
+// that a tool put in front of it, and JSON escapes the line breaks.
+var truncatedPrivateKeyPattern = func() *regexp.Regexp {
+	const (
+		line   = `(?:\r|\\r)?(?:\n|\\n)[ \t>-]*(?:(?:\S*[:-])?\d+[\t:|-] ?)?`
+		header = line + `(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash): [^\r\n\\]*)?`
+		full   = line + `[A-Za-z0-9+/]{16,}={0,2}`
+		short  = line + `[A-Za-z0-9+/]{1,15}={0,2}`
+		name   = ` (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----`
+		end    = line + `-----END` + name
+	)
+	return regexp.MustCompile(`-----BEGIN` + name + `(?:` + header + `)*(?:` + full + `)+` +
+		`(?:(?:` + short + `)?` + end + `|` + short + `\r?(?m:$))?`)
+}()
+
 // NewSecretRedactor creates a new redactor with default patterns for common secrets.
 func NewSecretRedactor() *SecretRedactor {
 	whitelist := map[string]bool{
@@ -91,6 +109,7 @@ func NewSecretRedactor() *SecretRedactor {
 			// Covers: PRIVATE KEY, RSA PRIVATE KEY, EC PRIVATE KEY, etc.
 			regexp.MustCompile(`-----BEGIN [A-Z]+ PRIVATE KEY-----[\s\S]+?-----END [A-Z]+ PRIVATE KEY-----`),
 			regexp.MustCompile(`-----BEGIN [A-Z]+ KEY-----[\s\S]+?-----END [A-Z]+ KEY-----`),
+			truncatedPrivateKeyPattern,
 
 			// ============================================================
 			// Base64-encoded secrets (suspicious patterns)

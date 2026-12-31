@@ -2,11 +2,14 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"gokin/internal/fileutil"
 	"gokin/internal/logging"
 	"gokin/internal/security"
 	"gokin/internal/ssh"
@@ -25,6 +28,8 @@ type SSHTool struct {
 	configForCall   func(context.Context, map[string]any) (*ssh.SSHConfig, error)
 	workspaceSource func() ssh.Workspace
 }
+
+type sshWorkDirKey struct{}
 
 // maxSSHTimeoutSeconds bounds a model-supplied SSH timeout. Without a cap a huge
 // value overflows time.Duration (int64 ns) to a NEGATIVE duration — making the
@@ -101,7 +106,7 @@ PARAMETERS:
 - remote_workdir (optional): Absolute POSIX working directory for this call. Commands fail if it cannot be entered. Relative remote transfer paths are resolved against it.
 - action (optional): Action type - 'execute' (default), 'upload', 'download', 'list_sessions', 'close_session', 'workspace'
 - workspace_id (required when using the saved alias): Call action="workspace", then pass its workspace_id, host and remote_workdir to execute or transfer. This verifies the saved destination even after resume.
-- local_path (optional): Local file path for upload/download
+- local_path (optional): Local file path for upload/download. Relative paths use the active local workspace.
 - remote_path (optional): Remote file path for upload/download
 - key_path (optional): Explicit SSH identity (otherwise uses OpenSSH configuration/agent)
 - run_in_background (optional): Run command in background, returns task_id
@@ -160,7 +165,7 @@ func (t *SSHTool) Declaration() *genai.FunctionDeclaration {
 				},
 				"local_path": {
 					Type:        genai.TypeString,
-					Description: "Local file path for upload/download",
+					Description: "Local file path for upload/download, relative to the active local workspace",
 				},
 				"remote_path": {
 					Type:        genai.TypeString,
@@ -449,7 +454,8 @@ func (t *SSHTool) executeBackground(ctx context.Context, args map[string]any, co
 
 func (t *SSHTool) uploadFile(ctx context.Context, args map[string]any) (ToolResult, error) {
 	localPath, _ := GetString(args, "local_path")
-	if err := validateSSHLocalPath(localPath); err != nil {
+	localPath, err := resolveSSHLocalPath(ctx, localPath)
+	if err != nil {
 		return NewErrorResult(err.Error()), nil
 	}
 	remotePath := sshRemotePath(args)
@@ -466,18 +472,27 @@ func (t *SSHTool) uploadFile(ctx context.Context, args map[string]any) (ToolResu
 
 	// Upload file
 	logging.Info("uploading file via SSH", "local", localPath, "remote", remotePath, "host", config.Host)
-	if err := client.Upload(ctx, localPath, remotePath); err != nil {
+	notice, err := client.UploadWithNotice(ctx, localPath, remotePath)
+	if err != nil {
 		return NewErrorResult(fmt.Sprintf("upload to %s failed: %s (check remote path permissions)", config.Host, err)), nil
 	}
 
-	return NewSuccessResult(fmt.Sprintf("File uploaded successfully: %s -> %s@%s:%s",
-		localPath, sshDisplayUser(config), config.Host, remotePath)), nil
+	message := fmt.Sprintf("File uploaded successfully: %s -> %s@%s:%s",
+		localPath, sshDisplayUser(config), config.Host, remotePath)
+	if notice != "" {
+		message += "\n" + notice
+	}
+	return NewSuccessResult(message), nil
 }
 
 func (t *SSHTool) downloadFile(ctx context.Context, args map[string]any) (ToolResult, error) {
 	remotePath := sshRemotePath(args)
 	localPath, _ := GetString(args, "local_path")
-	if err := validateSSHLocalPath(localPath); err != nil {
+	localPath, err := resolveSSHLocalPath(ctx, localPath)
+	if err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
+	if err := security.IsBlockedWritePath(localPath); err != nil {
 		return NewErrorResult(err.Error()), nil
 	}
 	config, err := t.resolveConfig(ctx, args)
@@ -493,12 +508,17 @@ func (t *SSHTool) downloadFile(ctx context.Context, args map[string]any) (ToolRe
 
 	// Download file
 	logging.Info("downloading file via SSH", "remote", remotePath, "local", localPath, "host", config.Host)
-	if err := client.Download(ctx, remotePath, localPath); err != nil {
+	err = client.Download(ctx, remotePath, localPath)
+	committed := errors.Is(err, fileutil.ErrAtomicWriteCommitUncertain)
+	if err != nil && !committed {
 		return NewErrorResult(fmt.Sprintf("download from %s failed: %s (check remote path exists)", config.Host, err)), nil
 	}
 
-	return NewSuccessResultWithData(fmt.Sprintf("File downloaded successfully: %s@%s:%s -> %s",
-		sshDisplayUser(config), config.Host, remotePath, localPath), map[string]any{"written_paths": []string{localPath}}), nil
+	content := fmt.Sprintf("File downloaded successfully: %s@%s:%s -> %s", sshDisplayUser(config), config.Host, remotePath, localPath)
+	if committed {
+		content += "\nThe local file was replaced, but the filesystem could not confirm directory durability."
+	}
+	return NewSuccessResultWithData(content, map[string]any{"written_paths": []string{localPath}}), nil
 }
 
 func sshDisplayUser(cfg *ssh.SSHConfig) string { _, user, _ := cfg.Destination(); return user }
@@ -563,22 +583,47 @@ func (t *SSHTool) Cleanup() {
 	}
 }
 
-// validateSSHLocalPath blocks SSH file transfers involving sensitive paths.
-func validateSSHLocalPath(localPath string) error {
+// resolveSSHLocalPath validates the same absolute path passed to SFTP.
+func resolveSSHLocalPath(ctx context.Context, localPath string) (string, error) {
+	if localPath == "" {
+		return "", fmt.Errorf("local_path is empty")
+	}
+	if strings.HasPrefix(localPath, "~/") {
+		// Same source as security.SecretPaths, so ~/.ssh is always denied.
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve SSH local home directory: %w", err)
+		}
+		localPath = filepath.Join(home, localPath[2:])
+	} else if workDir, _ := ctx.Value(sshWorkDirKey{}).(string); workDir != "" && !filepath.IsAbs(localPath) {
+		if filepath.VolumeName(localPath) != "" {
+			return "", fmt.Errorf("a drive-relative SSH local path has no workspace base")
+		}
+		localPath = filepath.Join(workDir, localPath)
+	}
 	abs, err := filepath.Abs(localPath)
 	if err != nil {
-		return fmt.Errorf("invalid local path: %s", err)
+		return "", fmt.Errorf("invalid local path: %w", err)
 	}
 	blocked := []string{"/etc/", "/var/", "/usr/", "/sys/", "/proc/"}
 	for _, prefix := range blocked {
 		if strings.HasPrefix(abs, prefix) {
-			return fmt.Errorf("local path %s is in a restricted system directory", abs)
+			return "", fmt.Errorf("local path %s is in a restricted system directory", abs)
 		}
 	}
 	if security.IsSecretPath(abs) {
-		return fmt.Errorf("local path is a credential location; copy the file into the workspace")
+		return "", fmt.Errorf("local path is a credential location; copy the file into the workspace")
 	}
-	// Resolve aliases and missing leaf paths through the same credential deny.
-	_, err = security.NewPathValidator(nil, true).Validate(abs)
-	return err
+	resolved, err := security.NewPathValidator(nil, true).Validate(abs)
+	if err != nil {
+		return "", err
+	}
+	// A symlink must not reach what the literal path cannot. /var is left out:
+	// macOS temp directories and some Linux homes resolve below it.
+	for _, prefix := range []string{"/etc/", "/private/etc/", "/usr/", "/sys/", "/proc/"} {
+		if strings.HasPrefix(resolved, prefix) {
+			return "", fmt.Errorf("local path %s is in a restricted system directory", resolved)
+		}
+	}
+	return resolved, nil
 }

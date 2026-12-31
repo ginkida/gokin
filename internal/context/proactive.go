@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"gokin/internal/format"
+	"gokin/internal/tools"
 )
 
 // ProactiveReader surfaces sibling / test-paired files alongside a just-
@@ -29,6 +32,7 @@ import (
 //   - Chase nested directories — siblings only, direct children.
 type ProactiveReader struct {
 	workDir         string
+	reader          *tools.AutomaticReader
 	maxFiles        int
 	maxLinesPerFile int
 }
@@ -44,9 +48,15 @@ func NewProactiveReader(workDir string, maxFiles, maxLinesPerFile int) *Proactiv
 	}
 	return &ProactiveReader{
 		workDir:         workDir,
+		reader:          tools.NewAutomaticReader(workDir, nil, nil),
 		maxFiles:        maxFiles,
 		maxLinesPerFile: maxLinesPerFile,
 	}
+}
+
+// SetReader installs the reader that knows the user's grants and Read policy.
+func (p *ProactiveReader) SetReader(r *tools.AutomaticReader) {
+	p.reader = r
 }
 
 // RelatedFile is one entry in the proactive-context block appended to a
@@ -89,7 +99,7 @@ func (p *ProactiveReader) RelatedFor(path string, alreadyRead map[string]bool) [
 	// 1. Paired test file first (strongest signal).
 	if paired := pairedTestPath(absPath); paired != "" && !seen[paired] {
 		if !alreadyRead[paired] {
-			if preview, ok := readPreview(paired, p.maxLinesPerFile); ok {
+			if preview, ok := p.readPreview(paired); ok {
 				candidates = append(candidates, RelatedFile{
 					Path:    paired,
 					Preview: preview,
@@ -127,7 +137,7 @@ func (p *ProactiveReader) RelatedFor(path string, alreadyRead map[string]bool) [
 			if seen[sibPath] || alreadyRead[sibPath] {
 				continue
 			}
-			preview, ok := readPreview(sibPath, p.maxLinesPerFile)
+			preview, ok := p.readPreview(sibPath)
 			if !ok {
 				continue
 			}
@@ -167,7 +177,7 @@ func FormatBlock(files []RelatedFile, workDir string) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n\n--- Related files in this package ---\n")
+	b.WriteString(format.RelatedFilesHeader)
 	b.WriteString("(context previews only; before editing any file below, call `read` on that exact file for full content)\n\n")
 	for _, f := range files {
 		rel := f.Path
@@ -244,25 +254,18 @@ func pairedTestPath(srcPath string) string {
 	return ""
 }
 
-// readPreview returns the first n lines of path (at most), or (nil, false)
-// if the file is unreadable or empty. Falls back to returning the whole
-// file verbatim when it's shorter than n lines.
-func readPreview(path string, maxLines int) (string, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
+// readPreview returns the first maxLinesPerFile lines of path (at most), or
+// ("", false) if the file is unreadable, empty or not one to show unasked. The
+// byte cap is defensive against binary files sneaking in via weird extensions
+// (e.g. a vendored `.so.go`-named artifact).
+func (p *ProactiveReader) readPreview(path string) (string, bool) {
+	data, ok := p.reader.Read(path, 64*1024)
+	if !ok || len(data) == 0 {
 		return "", false
 	}
-	if len(data) == 0 {
-		return "", false
-	}
-	// Soft cap on bytes too — defensive against binary files sneaking in
-	// via weird extensions (e.g. a vendored `.so.go`-named artifact).
-	if len(data) > 64*1024 {
-		data = data[:64*1024]
-	}
-	lines := strings.SplitN(string(data), "\n", maxLines+1)
-	if len(lines) > maxLines {
-		lines = lines[:maxLines]
+	lines := strings.SplitN(string(data), "\n", p.maxLinesPerFile+1)
+	if len(lines) > p.maxLinesPerFile {
+		lines = lines[:p.maxLinesPerFile]
 	}
 	return strings.Join(lines, "\n"), true
 }

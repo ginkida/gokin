@@ -17,62 +17,55 @@ var welcomeWordmark = [3]string{
 	"  └─┘ └─┘ ┴ ┴ ┴ ┘└┘",
 }
 
-// renderWelcomePanel returns the multi-line idle screen shown when the
-// output buffer is empty and the user is at input.
-//
-// Layout (Gokin Classic scene A):
-//
-//	┌─┐ ┌─┐ ┬┌─ ┬ ┌┐┌
-//	│ ┬ │ │ ├┴┐ │ │││         ← violet wordmark (single brand color)
-//	└─┘ └─┘ ┴ ┴ ┴ ┘└┘
-//	v0.84.8                   ← dim version
-//
-//	tips                      ← muted section header
-//	  type a question or paste a stack trace
-//	  / for slash commands  ·  @ to pin a file
-//	  Ctrl+K switches model ·  ? for shortcuts
-//
-//	project                   ← muted section header (omitted if no data)
-//	  ~/code/payments-api
-//	  branch: main
-//
-//	Plan mode is on — …       ← mode hint (only when active)
-//
-// A previous pass split each letter (g/o/k/i/n) into its own color hue —
-// that broke the brand mark into a "rainbow logo" feel and competed with
-// the chat content below. Mono-violet reads as a tag, which is what a
-// brand-mark on an idle screen should be.
+// renderWelcomeViewport takes the exact space left by the live composer,
+// including wrapped drafts, menus and notifications. Keep a little more
+// whitespace below the panel than above it so the input stays distinct.
+func (m Model) renderWelcomeViewport(rows int) string {
+	if rows < 1 {
+		return ""
+	}
+	body := m.welcomeContent(rows)
+	slack := max(rows-lipgloss.Height(body), 0)
+	// Leave room for the first-run safety note even as it disappears.
+	top := slack * 2 / 5
+	if m.width >= 60 && rows >= 14 {
+		top = min(top, (rows-14)*2/5)
+	}
+	return strings.Repeat("\n", top) + body + strings.Repeat("\n", slack-top)
+}
+
+// renderWelcomePanel is the stand-alone layout with a single-line composer.
 func (m Model) renderWelcomePanel() string {
+	return m.welcomeContent(welcomeLineBudget(m.height))
+}
+
+func (m Model) welcomeContent(lineBudget int) string {
 	logoStyle := lipgloss.NewStyle().Foreground(ColorPrimary).Bold(true)
-	versionStyle := lipgloss.NewStyle().Foreground(ColorDim)
-	headerStyle := lipgloss.NewStyle().Foreground(ColorMuted).Bold(true)
+	versionStyle := lipgloss.NewStyle().Foreground(ColorMuted)
 	tipStyle := lipgloss.NewStyle().Foreground(ColorMuted)
-	pathStyle := lipgloss.NewStyle().Foreground(ColorText)
-	branchStyle := lipgloss.NewStyle().Foreground(ColorSecondary)
-	// Key-cap look: bold accent on a muted bracket. No background pill —
-	// background-filled pills competed with the body type and looked
-	// like cells in a textbook table when stacked 4-deep in the tips
-	// block. Brackets carry the cap metaphor without the visual weight.
+	pathStyle := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
 	kbdStyle := lipgloss.NewStyle().Foreground(ColorHighlight).Bold(true)
 	width := m.width
 	if width <= 0 {
 		width = 80
 	}
-	height := m.height
-	if height <= 0 {
-		height = 24
-	}
-	lineBudget := welcomeLineBudget(height)
 
 	version := safeKeyEntryText(m.version)
 	if version != "" && !strings.HasPrefix(version, "v") && !strings.HasPrefix(version, "V") {
 		version = "v" + version
 	}
 
-	// Tiny terminals need recovery/discovery affordances more than a
-	// decorative wordmark. Label the keys whenever the row budget permits;
-	// bare keycaps alone do not tell a first-time user what they open.
-	if width < 28 || height < 11 {
+	// While choosing a command or looking through history, leave the menu
+	// in focus. Never clip a wordmark or duplicate the menu's key guide.
+	if !m.firstLaunchWelcomePending && m.input.hasComposerGuidance() {
+		if mode := m.welcomeCompactModeHint(); mode != "" {
+			return ansi.Truncate(mode, width, "…")
+		}
+		return ""
+	}
+
+	// On tiny terminals the mode and two discovery keys take priority.
+	if width < 28 || lineBudget < 7 {
 		title := logoStyle.Render("Gokin")
 		if version != "" && width >= 14 {
 			title += versionStyle.Render(" " + version)
@@ -122,21 +115,20 @@ func (m Model) renderWelcomePanel() string {
 		return joinWelcomeLines(width, lineBudget, lines)
 	}
 
-	// Medium-width or short terminals use a dense quick-start instead of the
-	// 3-row logo and multi-line project card. This preserves room for input.
-	if width < 60 || height < 22 {
-		lines := []string{logoStyle.Render("Gokin")}
-		if version != "" {
-			lines[0] += versionStyle.Render("  " + version)
+	if width < 60 || lineBudget < 14 {
+		actions := kbdStyle.Render(m.keyLabel("Ctrl+P")) + tipStyle.Render(" actions · ")
+		lines := []string{
+			logoStyle.Render("Gokin") + versionStyle.Render("  "+version),
+			actions + kbdStyle.Render("?") + tipStyle.Render(" shortcuts (empty)"),
+			kbdStyle.Render("/") + tipStyle.Render(" commands · ") + kbdStyle.Render("@") +
+				tipStyle.Render(" files · ") + kbdStyle.Render("/quickstart"),
+			kbdStyle.Render("Shift+Tab") + tipStyle.Render(" cycles modes"),
 		}
-		lines = append(lines,
-			tipStyle.Render("Type a question or paste an error"),
-			kbdStyle.Render(m.keyLabel("Ctrl+P"))+tipStyle.Render(" actions · ")+kbdStyle.Render("?")+tipStyle.Render(" shortcuts (empty)"),
-			kbdStyle.Render("/")+tipStyle.Render(" commands · ")+kbdStyle.Render("@")+tipStyle.Render(" files · ")+kbdStyle.Render("/quickstart"),
-			kbdStyle.Render("Shift+Tab")+tipStyle.Render(" cycles modes"),
-		)
 		if project := m.welcomeProjectSummary(); project != "" {
 			lines = append(lines, pathStyle.Render(project))
+		}
+		if model := m.welcomeModel(width); model != "" {
+			lines = append(lines, model)
 		}
 		if hint := m.welcomeCompactModeHint(); hint != "" {
 			lines = append(lines, hint)
@@ -144,42 +136,95 @@ func (m Model) renderWelcomePanel() string {
 		return joinWelcomeLines(width, lineBudget, lines)
 	}
 
+	// Bound the reading width on wide terminals. Each column fits even at
+	// 60 cells, including both keyboard profiles and the longest mode name.
+	span := min(width-2, 80)
+	inset := strings.Repeat(" ", (width-span)/2)
+	gap := 4
+	left := (span - gap) / 2
+	right := span - left - gap
+	rule := lipgloss.NewStyle().Foreground(ColorBorder)
+	heading := lipgloss.NewStyle().Foreground(ColorText).Bold(true)
+	section := func(text string, cells int) string {
+		return heading.Render(text) + "  " + rule.Render(strings.Repeat("─", cells-lipgloss.Width(text)-2))
+	}
+	keys := func(key, label string, align int) string {
+		return padRight(kbdStyle.Render(key), align) + tipStyle.Render(label)
+	}
+	column := func(a, b string) string { return padRight(a, left+gap) + b }
+
+	infoWidth := span - 24
+	var info []string
+	repo := statusBarProjectPath(m.displayWorkDir())
+	name := safeKeyEntryText(m.projectName)
+	if repo == "" {
+		repo = name
+	}
+	if repo != "" {
+		project := pathStyle.Render(truncateMiddleForWidth(repo, infoWidth))
+		remaining := infoWidth - lipgloss.Width(project) - 3
+		if name != "" && name != repo && remaining >= 10 {
+			project += tipStyle.Render(" · " + truncateMiddleForWidth(name, remaining))
+		}
+		info = append(info, project)
+	}
+	if branch := safeKeyEntryText(m.gitBranch); branch != "" {
+		branchStyle := lipgloss.NewStyle().Foreground(ColorSecondary)
+		info = append(info, tipStyle.Render("branch: ")+branchStyle.Render(truncateMiddleForWidth(branch, infoWidth-8)))
+	}
+	if model := m.welcomeModel(infoWidth); model != "" {
+		info = append(info, model)
+	}
+
 	var lines []string
-
-	// Wordmark + version.
-	for _, line := range welcomeWordmark {
-		lines = append(lines, logoStyle.Render(line))
+	for i, part := range welcomeWordmark {
+		line := logoStyle.Render(strings.TrimSpace(part))
+		if len(info) > 0 {
+			line = padRight(line, 20) + rule.Render("│")
+			if i < len(info) {
+				line += "   " + info[i]
+			}
+		}
+		lines = append(lines, line)
 	}
-	if version != "" {
-		lines = append(lines, "  "+versionStyle.Render(version))
-	}
-	lines = append(lines, "")
-
-	// Tips section.
-	lines = append(lines,
-		headerStyle.Render("  tips"),
-		tipStyle.Render("    type a question, or paste a stack trace"),
-		tipStyle.Render("    ")+kbdStyle.Render("/")+tipStyle.Render(" for slash commands · ")+kbdStyle.Render("@")+tipStyle.Render(" to pin a file"),
-		tipStyle.Render("    ")+kbdStyle.Render(m.keyLabel("Ctrl+P"))+tipStyle.Render(" all actions · ")+kbdStyle.Render(m.keyLabel("Ctrl+S"))+tipStyle.Render(" settings · ")+kbdStyle.Render(m.keyLabel("Ctrl+K"))+tipStyle.Render(" model"),
-		tipStyle.Render("    ")+kbdStyle.Render("?")+tipStyle.Render(" shortcuts (empty) · ")+kbdStyle.Render("Shift+Tab")+tipStyle.Render(" cycles Normal/Plan/YOLO"),
-		tipStyle.Render("    ")+kbdStyle.Render("/quickstart")+tipStyle.Render(" guided examples"),
+	lines = append(lines, versionStyle.Render(version), "",
+		column(section("Quick tips", left), section("Session", right)),
+		column(keys("/", "slash commands", 11), keys("/resume", "resume chat", 13)),
+		column(keys("@", "to pin a file", 11), keys("/diff", "review edits", 13)),
+		column(keys(m.keyLabel("Ctrl+S"), "settings", 11), keys("/context", "token usage", 13)),
+		column(keys("Shift+Tab", "Normal/Plan/YOLO", 11), keys("/quickstart", "examples", 13)),
+		"",
+		keys(m.keyLabel("Ctrl+P"), " all actions", 0)+"    "+
+			keys(m.keyLabel("Ctrl+K"), " model", 0)+"    "+keys("?", " shortcuts (empty)", 0),
 	)
-	if sel := getTextSelectionHint(); sel != "" {
-		lines = append(lines, tipStyle.Render("    "+safeKeyEntryText(sel)))
+	if mode := m.welcomeModeHint(); mode != "" {
+		if lipgloss.Width(mode) > span {
+			mode = m.welcomeCompactModeHint()
+		}
+		lines = append(lines, "", mode)
 	}
-
-	// Project section — only when we actually have something to show.
-	if section := m.welcomeProjectSection(headerStyle, pathStyle, branchStyle, tipStyle); section != "" {
-		lines = append(lines, "")
-		lines = append(lines, strings.Split(strings.TrimSuffix(section, "\n"), "\n")...)
+	for i, line := range lines {
+		if line != "" {
+			lines[i] = inset + line
+		}
 	}
-
-	// Mode hint carried over from the prior 1-line welcome.
-	if hint := m.welcomeModeHint(); hint != "" {
-		lines = append(lines, "", "  "+hint)
-	}
-
 	return joinWelcomeLines(width, lineBudget, lines)
+}
+
+// The configured provider is useful even when the same model can be served
+// by several backends. Prefer the exact model tag to a long display label.
+func (m Model) welcomeModel(width int) string {
+	id := safeKeyEntryText(m.currentModel)
+	provider := providerShortName(m.modelProvider)
+	label := lipgloss.NewStyle().Foreground(ColorMuted)
+	model := lipgloss.NewStyle().Foreground(ColorHighlight)
+	if id == "" {
+		return label.Render(truncateMiddleForWidth(provider, width))
+	}
+	if provider != "" && lipgloss.Width(provider+" · "+id) <= width {
+		return label.Render(provider+" · ") + model.Render(id)
+	}
+	return model.Render(truncateMiddleForWidth(id, width))
 }
 
 // welcomeLineBudget reserves the composer/status area while remaining honest
@@ -212,7 +257,7 @@ func (m Model) welcomeProjectSummary() string {
 	if branch := safeKeyEntryText(m.gitBranch); branch != "" {
 		parts = append(parts, "branch: "+branch)
 	}
-	project := safeKeyEntryText(statusBarProjectPath(m.workDir))
+	project := safeKeyEntryText(statusBarProjectPath(m.displayWorkDir()))
 	name := safeKeyEntryText(m.projectName)
 	if project != "" {
 		if name != "" {
@@ -223,45 +268,6 @@ func (m Model) welcomeProjectSummary() string {
 		parts = append(parts, name)
 	}
 	return strings.Join(parts, "  ·  ")
-}
-
-// welcomeProjectSection renders the project block. Returns "" when there's
-// no project context to show (fresh shell in an unfamiliar cwd).
-func (m Model) welcomeProjectSection(
-	headerStyle, pathStyle, branchStyle, tipStyle lipgloss.Style,
-) string {
-	pretty := safeKeyEntryText(statusBarProjectPath(m.workDir))
-	projectName := safeKeyEntryText(m.projectName)
-	gitBranch := safeKeyEntryText(m.gitBranch)
-	if pretty == "" && projectName == "" && gitBranch == "" {
-		return ""
-	}
-
-	var b strings.Builder
-	b.WriteString(headerStyle.Render("  project"))
-	b.WriteString("\n")
-
-	if pretty != "" {
-		display := pretty
-		if projectName != "" {
-			display += " (" + projectName + ")"
-		}
-		b.WriteString("    ")
-		b.WriteString(pathStyle.Render(display))
-		b.WriteString("\n")
-	} else if projectName != "" {
-		b.WriteString("    ")
-		b.WriteString(pathStyle.Render(projectName))
-		b.WriteString("\n")
-	}
-	if gitBranch != "" {
-		b.WriteString("    ")
-		b.WriteString(tipStyle.Render("branch: "))
-		b.WriteString(branchStyle.Render(gitBranch))
-		b.WriteString("\n")
-	}
-
-	return b.String()
 }
 
 // welcomeModeHint renders the active mode on the recurring idle panel. Normal

@@ -63,3 +63,30 @@ func TestTimingIncludesKnownDetachedLaunchGap(t *testing.T) {
 		t.Fatalf("launch gap was hidden: timing=%+v warnings=%s", finished, warnings.String())
 	}
 }
+
+func TestTimingIdleConnectionIsNotShutdown(t *testing.T) {
+	var warnings bytes.Buffer
+	trace := newTrace(&warnings, 20*time.Millisecond)
+	trace.StartTurn()
+	trace.EndTurnAwaitingInput()
+	time.Sleep(35 * time.Millisecond)
+	trace.StartTurn()
+	trace.EndTurnAwaitingInput()
+	time.Sleep(35 * time.Millisecond)
+	// Before teardown starts, neither the timer nor StartTurn may warn.
+	trace.mu.Lock()
+	early := warnings.String()
+	trace.mu.Unlock()
+	if early != "" {
+		t.Fatalf("idle connection warned: %q", early)
+	}
+	trace.Phase("session_end_hooks")
+	time.Sleep(35 * time.Millisecond)
+	finished := trace.Finish()
+	if text := warnings.String(); strings.Count(text, "Warning:") != 1 || !strings.Contains(text, "headless shutdown") || !strings.Contains(text, "slowest phase=session_end_hooks") {
+		t.Fatalf("warnings=%q", text)
+	}
+	if finished.BetweenTurnsMS < 70 || finished.ShutdownMS == nil || *finished.ShutdownMS != finished.PhasesMS["shutdown.session_end_hooks"] {
+		t.Fatalf("idle time measured as shutdown: %+v", finished)
+	}
+}

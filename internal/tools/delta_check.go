@@ -483,7 +483,13 @@ func (e *Executor) deltaGitStatusPaths(ctx context.Context, workDir string) (map
 	runGit := func(args ...string) ([]byte, error) {
 		cmd := gitexec.CommandContext(ctx, append([]string{"-C", workDir}, args...)...)
 		cmd.Dir = workDir
-		cleanup, err := PrepareVerificationCommand(ctx, cmd, e.workspaceFor(ctx).Registry, workDir, e.workspaceFor(ctx).SandboxPolicy)
+		prepare := func(cmd *exec.Cmd) (func(), error) {
+			return PrepareVerificationCommand(ctx, cmd, e.workspaceFor(ctx).Registry, workDir, e.workspaceFor(ctx).SandboxPolicy)
+		}
+		if err := gitexec.SecureSandboxed(ctx, cmd, prepare); err != nil {
+			return nil, err
+		}
+		cleanup, err := prepare(cmd)
 		if err != nil {
 			return nil, err
 		}

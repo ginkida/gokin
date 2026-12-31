@@ -926,10 +926,7 @@ func formatToolActivity(toolName string, args map[string]any) string {
 func GenerateResultSummary(toolName, result string) string {
 	switch toolName {
 	case "read":
-		lines := strings.Count(result, "\n")
-		if lines > 0 {
-			return fmt.Sprintf("%d lines", lines)
-		}
+		return readOutcome(result)
 	case "glob":
 		lines := strings.Count(strings.TrimSpace(result), "\n") + 1
 		if strings.TrimSpace(result) == "" {

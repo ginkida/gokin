@@ -13,11 +13,18 @@ import (
 
 	"gokin/internal/chat"
 	"gokin/internal/config"
+	"gokin/internal/permission"
 	"gokin/internal/testkit"
 	"gokin/internal/tools"
 )
 
 func previewReviewExecutor(t *testing.T, maxFiles int) (string, *tools.Executor) {
+	t.Helper()
+	root, b := previewReviewBuilder(t, maxFiles)
+	return root, b.executor
+}
+
+func previewReviewBuilder(t *testing.T, maxFiles int) (string, *Builder) {
 	t.Helper()
 	root := testkit.ResolvedTempDir(t)
 	cfg := &config.Config{}
@@ -36,7 +43,7 @@ func previewReviewExecutor(t *testing.T, maxFiles int) (string, *tools.Executor)
 	if err := b.initIntegrations(); err != nil {
 		t.Fatal(err)
 	}
-	return root, b.executor
+	return root, b
 }
 
 func writePreviewReviewFile(t *testing.T, root, name, content string) string {
@@ -57,13 +64,21 @@ func readPreviewReviewFile(t *testing.T, executor *tools.Executor, path string) 
 	return result
 }
 
+// blockingPreview stands for preview I/O on a disk that does not answer.
+type blockingPreview struct{ entered, release chan struct{} }
+
+func (p blockingPreview) RelatedBlock(string, map[string]bool) string {
+	close(p.entered)
+	<-p.release
+	return ""
+}
+
 func TestCancelledPreviewDoesNotBlockSessionReset(t *testing.T) {
 	root, executor := previewReviewExecutor(t, 1)
 	source := writePreviewReviewFile(t, root, "foo.go", "package fixture\n")
-	pipe := filepath.Join(root, "foo_test.go")
-	if err := syscall.Mkfifo(pipe, 0600); err != nil {
-		t.Fatal(err)
-	}
+	preview := blockingPreview{entered: make(chan struct{}), release: make(chan struct{})}
+	readTool, _ := executor.Registry().Get("read")
+	readTool.(*tools.ReadTool).SetProactiveContext(preview)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	readDone := make(chan struct{})
@@ -71,26 +86,14 @@ func TestCancelledPreviewDoesNotBlockSessionReset(t *testing.T) {
 		defer close(readDone)
 		_, _ = executor.InvokeTool(ctx, "read", map[string]any{"file_path": source})
 	}()
-	// A nonblocking writer opens only once the preview has opened the FIFO.
-	var writer *os.File
-	deadline := time.After(3 * time.Second)
-	for writer == nil {
-		fd, err := syscall.Open(pipe, syscall.O_WRONLY|syscall.O_NONBLOCK, 0600)
-		if err == nil {
-			writer = os.NewFile(uintptr(fd), pipe)
-			break
-		}
-		select {
-		case <-deadline:
-			t.Fatal("preview did not open the FIFO")
-		case <-time.After(time.Millisecond):
-		}
+	select {
+	case <-preview.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the read did not reach the preview")
 	}
 	resetDone := make(chan struct{})
 	t.Cleanup(func() {
-		// Nonempty content prevents the sibling scan from reopening the pipe.
-		_, _ = writer.WriteString("package fixture\n")
-		_ = writer.Close()
+		close(preview.release)
 		select {
 		case <-resetDone:
 		case <-time.After(3 * time.Second):
@@ -108,6 +111,22 @@ func TestCancelledPreviewDoesNotBlockSessionReset(t *testing.T) {
 	case <-resetDone:
 	case <-time.After(500 * time.Millisecond):
 		t.Error("cancelled preview I/O blocked session reset")
+	}
+}
+
+func TestPreviewIgnoresSpecialFilesAndHonorsReadRules(t *testing.T) {
+	root, b := previewReviewBuilder(t, 3)
+	a := writePreviewReviewFile(t, root, "a.go", "package fixture\n")
+	writePreviewReviewFile(t, root, "b.go", "package fixture\n// denied\n")
+	writePreviewReviewFile(t, root, "c.go", "package fixture\n// shown\n")
+	if err := syscall.Mkfifo(filepath.Join(root, "a_test.go"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b.permManager = permission.NewManager(nil, true)
+	b.permManager.SetRunToolRules(nil, []string{"read(./b.go)"})
+	got := readPreviewReviewFile(t, b.executor, a).Content
+	if strings.Contains(got, "// denied") || !strings.Contains(got, "// shown") {
+		t.Fatalf("previews: %s", got)
 	}
 }
 

@@ -36,8 +36,8 @@ func TestHeadlessPermissionResultsKeepTerminalBoundaries(t *testing.T) {
 			} else if len(state.Denials()) != 0 {
 				t.Fatal("terminal boundary recorded as ordinary denial")
 			}
-			if (PermissionStopError(ctx) != nil) != test.strict {
-				t.Fatal("strict stop mismatch")
+			if IsPermissionStopError(PermissionStopError(ctx)) != (test.strict || test.result.PolicyBlock.Terminal) {
+				t.Fatal("permission stop mismatch")
 			}
 		})
 	}

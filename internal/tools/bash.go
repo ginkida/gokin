@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -608,6 +609,9 @@ func (t *BashTool) executeLocked(ctx context.Context, args map[string]any) (Tool
 
 	description := GetStringDefault(args, "description", "Bash command")
 	result, err := t.executeForeground(ctx, command, stdinContent, description, commandTimeout)
+	if t.sandboxEnabled {
+		result.Content += sandboxConfigNote(result.Content)
+	}
 	if result.Success && readPath != "" {
 		if !filepath.IsAbs(readPath) {
 			// A SessionStart environment script may set the directory.
@@ -867,7 +871,8 @@ func (t *BashTool) updateSessionAfterCommandLegacy(command string) {
 func startCommandErrorResult(execCtx context.Context, err error) ToolResult {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded):
-		return NewErrorResult("command did not start: the tool timeout elapsed before execution began (the tool timeout may be misconfigured — check tools.timeout)")
+		return newTimeoutResult("command did not start: the tool timeout elapsed before execution began " +
+			"(the tool timeout may be misconfigured — check tools.timeout)")
 	case errors.Is(err, context.Canceled) || errors.Is(execCtx.Err(), context.Canceled):
 		return NewErrorResult("command did not start: cancelled before execution began")
 	default:
@@ -884,10 +889,24 @@ func interruptedCommandResult(execCtx context.Context, configuredTimeout time.Du
 		if !backgroundAllowed {
 			hint = "Background execution is unavailable in this isolated workspace; use run_tests for test suites or retry once with a larger timeout_seconds"
 		}
-		return NewErrorResult(fmt.Sprintf("command timed out after %v. %s", configuredTimeout, hint))
+		return newTimeoutResult(fmt.Sprintf("command timed out after %v. %s", configuredTimeout, hint))
 	default:
-		return NewErrorResult("command deadline exceeded")
+		return newTimeoutResult("command deadline exceeded")
 	}
+}
+
+var sandboxConfigRefusal = regexp.MustCompile(`(?m)^.*(\.claude|\.gokin|\.mcp\.json)\b.*(Operation not permitted|Read-only file system|Device or resource busy).*$`)
+
+// sandboxConfigNote explains a refused write to project setup. Git reports it
+// as a warning only: a checkout succeeds and leaves the old version in place,
+// which the next commit would bring back.
+func sandboxConfigNote(output string) string {
+	if !sandboxConfigRefusal.MatchString(output) {
+		return ""
+	}
+	return "\n\nNote: .claude, .gokin and .mcp.json are read-only for sandboxed commands, even when the command succeeds. " +
+		"After a checkout, merge or pull, tracked files there may still have their old version: check git status and do not commit them. " +
+		"The user can update them outside the sandbox, or approve a change with the edit or write tool."
 }
 
 // executeForeground runs a command and waits for completion.

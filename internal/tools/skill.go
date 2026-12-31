@@ -574,7 +574,7 @@ func (t *SkillTool) execute(ctx context.Context, args map[string]any, forUser bo
 		return NewErrorResult(err.Error()), nil
 	}
 	if skill.Context == "fork" {
-		return t.executeFork(ctx, skill, arguments, positionalOverride)
+		return t.executeFork(ctx, skill, arguments, positionalOverride, forUser)
 	}
 	settings, err := t.resolveInlineModelSettings(ctx, skill, forUser)
 	if err != nil {

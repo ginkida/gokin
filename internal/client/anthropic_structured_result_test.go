@@ -20,8 +20,20 @@ func TestAnthropicToolResultPayloadSurvivesContinuationAndHistoryReplay(t *testi
 	}{
 		{"structured", map[string]any{"value": "gokin-glm-probe-ok", "items": []any{"one", true}}, `{"items":["one",true],"value":"gokin-glm-probe-ok"}`},
 		{"structured-content", map[string]any{"content": map[string]any{"count": 3}}, `{"content":{"count":3}}`},
+		{"successful-error-text", map[string]any{"content": "Error: in source", "success": true}, "Error: in source"},
 		{"text-envelope", map[string]any{"content": "plain result", "success": true}, "plain result"},
 		{"data-envelope", map[string]any{"content": "", "data": map[string]any{"value": "nested"}}, `{"value":"nested"}`},
+		{"test-failure", map[string]any{
+			"success": false, "error": "exit 1", "content": "AssertionError: 5 != 0",
+		}, "Error: exit 1\nAssertionError: 5 != 0"},
+		{"edit-context", map[string]any{
+			"success": false, "error": "match missing", "content": "17: return 0",
+		}, "Error: match missing\n17: return 0"},
+		{"inline-diagnostic", map[string]any{
+			"success": false, "error": "verification failed:\nSyntaxError: invalid syntax",
+			"content": "SyntaxError: invalid syntax",
+		}, "Error: verification failed:\nSyntaxError: invalid syntax"},
+		{"duplicate", map[string]any{"success": false, "error": "exit 1", "content": "exit 1"}, "Error: exit 1"},
 		{"error-envelope", map[string]any{"content": "unused", "error": "probe failed"}, "Error: probe failed"},
 	} {
 		for _, replay := range []bool{false, true} {
@@ -76,6 +88,10 @@ func TestAnthropicToolResultPayloadSurvivesContinuationAndHistoryReplay(t *testi
 						block := rawBlock.(map[string]any)
 						if block["type"] == "tool_result" {
 							found++
+							wantError := tc.response["success"] == false || tc.response["error"] != nil
+							if (block["is_error"] == true) != wantError {
+								t.Errorf("tool error status not preserved: %#v", block)
+							}
 							if block["tool_use_id"] != "probe-1" || block["content"] != tc.want {
 								t.Fatalf("tool result payload was lost: %#v, want %q", block, tc.want)
 							}
@@ -92,7 +108,7 @@ func TestAnthropicToolResultPayloadSurvivesContinuationAndHistoryReplay(t *testi
 
 func TestAnthropicUnserializableToolResultDoesNotClaimSuccess(t *testing.T) {
 	for _, response := range []map[string]any{{"value": make(chan int)}, {"data": make(chan int)}} {
-		if got := anthropicToolResultContent(response); !strings.HasPrefix(got, "Error:") {
+		if got, failed := renderToolResult(response); !failed || !strings.HasPrefix(got, "Error:") {
 			t.Fatalf("unserializable result claimed success: %q", got)
 		}
 	}

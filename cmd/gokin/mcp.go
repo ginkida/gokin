@@ -27,7 +27,15 @@ type mcpCLIOptions struct {
 
 func newMCPCmd() *cobra.Command {
 	return newMCPCmdWithOptions(mcpCLIOptions{
-		load:    func() (*config.Config, error) { return loadConfiguredConfig(cfgFile) },
+		load: func() (*config.Config, error) {
+			cfg, err := loadConfiguredConfig(cfgFile)
+			if err != nil {
+				return nil, err
+			}
+			// A save writes every setting. Without this a default model would be
+			// stored next to another provider.
+			return cfg, config.NormalizeConfig(cfg)
+		},
 		save:    func(cfg *config.Config) error { return cfg.Save() },
 		plugins: cliPluginMCPServers, browser: mcpauth.OpenBrowser,
 	})

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"gokin/internal/robustness"
+	"gokin/internal/tools"
 )
 
 var (
@@ -70,7 +71,20 @@ func (p *PolicyEngine) ExecuteRequest(ctx context.Context, fn func() error) erro
 		return fn()
 	}
 
-	err := p.requestBreaker.Execute(ctx, fn)
+	// A provider that returned a tool request was reachable. A local
+	// refusal should not open its circuit or trigger provider recovery.
+	var stop error
+	err := p.requestBreaker.Execute(ctx, func() error {
+		err := fn()
+		if tools.IsPermissionStopError(err) || tools.IsHookStopError(err) {
+			stop = err
+			return nil
+		}
+		return err
+	})
+	if stop != nil {
+		return stop
+	}
 	if errors.Is(err, robustness.ErrCircuitOpen) {
 		return fmt.Errorf("%w: API temporarily unavailable (rate limited or down) — try again in a minute or switch provider with /model", ErrRequestCircuitOpen)
 	}

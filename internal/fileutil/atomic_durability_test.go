@@ -1,8 +1,10 @@
 package fileutil
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +12,29 @@ import (
 	"sync"
 	"testing"
 )
+
+func TestAtomicWriteStreamCancellationBeforeReplace(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "original.txt")
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := AtomicWriteStream(ctx, path, 0600, func(output io.Writer) error {
+		_, err := io.WriteString(output, "completed stream")
+		cancel()
+		return err
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("late cancellation error = %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "original" {
+		t.Fatalf("original contents = %q, %v", data, err)
+	}
+	assertNoAtomicTemps(t, dir)
+}
 
 func TestAtomicWriteDurabilityOrder(t *testing.T) {
 	dir := t.TempDir()

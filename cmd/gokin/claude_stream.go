@@ -51,7 +51,7 @@ func (w *claudeStreamWriter) Write(data []byte) (int, error) {
 			w.initialized = true
 		}
 		return w.out.Write(data)
-	case "assistant", "user", "stream_event":
+	case "assistant", "user", "stream_event", "tool_progress":
 		return w.out.Write(data)
 	}
 	if frame.Type == "result" && frame.SessionID != "" && w.resultSessionID != frame.SessionID {

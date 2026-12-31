@@ -8,7 +8,7 @@ import (
 	"gokin/internal/config"
 )
 
-func TestRemovedProviderSessionRefusedAsCrossProvider(t *testing.T) {
+func TestForeignProviderSessionRefusedByGLM(t *testing.T) {
 	for _, provider := range []string{"kimi", "minimax"} {
 		t.Run(provider, func(t *testing.T) {
 			t.Setenv("XDG_DATA_HOME", t.TempDir())

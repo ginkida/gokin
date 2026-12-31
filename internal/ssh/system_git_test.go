@@ -82,36 +82,7 @@ func TestGitSSHAuthenticatedCloneFetchPush(t *testing.T) {
 	}
 	jump := newTestSSHServer(t, auth, func(server *testSSHServer) { server.allowForward = true })
 	server := newTestSSHServer(t, auth, withExecFn(func(channel cryptossh.Channel, remote string) int {
-		var service string
-		for _, candidate := range []string{"git-upload-pack", "git-receive-pack"} {
-			if remote == candidate+" "+shellWord(bare) {
-				service = candidate
-			}
-		}
-		if service == "" {
-			io.WriteString(channel.Stderr(), "unexpected synthetic Git service")
-			return 1
-		}
-		command := exec.CommandContext(ctx, "git", strings.TrimPrefix(service, "git-"), bare)
-		gitexec.KillProcessGroupOnCancel(command)
-		input, err := command.StdinPipe()
-		if err != nil {
-			return 1
-		}
-		defer input.Close()
-		command.Stdout, command.Stderr = channel, channel.Stderr()
-		if err := command.Start(); err != nil {
-			return 1
-		}
-		go func() { io.Copy(input, channel); input.Close() }()
-		err = command.Wait()
-		if exit, ok := err.(*exec.ExitError); ok {
-			return exit.ExitCode()
-		}
-		if err != nil {
-			return 1
-		}
-		return 0
+		return serveFixtureGit(ctx, channel, remote, bare)
 	}))
 	config := targetConfig(server) + " IdentityFile \"" + identity + "\"\n IdentitiesOnly yes\n ProxyJump bastion\n" + fmt.Sprintf("Host bastion\n HostName 127.0.0.1\n Port %d\n User fixture\n UserKnownHostsFile %s\n IdentityFile \"%s\"\n IdentitiesOnly yes\n", jump.port(), jump.knownHostsPath, identity)
 	cfg := prepareFixture(t, writeSSHConfig(t, config))
@@ -213,4 +184,37 @@ func TestGitSSHAuthenticatedCloneFetchPush(t *testing.T) {
 	if _, err := denied.CombinedOutput(); err == nil || server.connections.Load() != connections {
 		t.Fatal("unrecognized client identity reached the remote Git service")
 	}
+}
+
+func serveFixtureGit(ctx context.Context, channel cryptossh.Channel, remote, bare string) int {
+	var service string
+	for _, candidate := range []string{"git-upload-pack", "git-receive-pack"} {
+		if remote == candidate+" "+shellWord(bare) {
+			service = candidate
+		}
+	}
+	if service == "" {
+		io.WriteString(channel.Stderr(), "unexpected synthetic Git service")
+		return 1
+	}
+	command := exec.CommandContext(ctx, "git", strings.TrimPrefix(service, "git-"), bare)
+	gitexec.KillProcessGroupOnCancel(command)
+	input, err := command.StdinPipe()
+	if err != nil {
+		return 1
+	}
+	defer input.Close()
+	command.Stdout, command.Stderr = channel, channel.Stderr()
+	if err := command.Start(); err != nil {
+		return 1
+	}
+	go func() { io.Copy(input, channel); input.Close() }()
+	err = command.Wait()
+	if exit, ok := err.(*exec.ExitError); ok {
+		return exit.ExitCode()
+	}
+	if err != nil {
+		return 1
+	}
+	return 0
 }

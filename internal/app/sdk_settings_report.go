@@ -35,17 +35,17 @@ func (a *App) sdkGetSettings(ctx context.Context) (map[string]any, error) {
 		selectedModel = activeModel
 	}
 	var selectedEffort any
-	if runtimeProviderForConfig(a.config) == "glm" && config.GLMAlwaysOnReasoning(selectedModel) {
+	if config.SupportsReasoningEffort(runtimeProviderForConfig(a.config), selectedModel) {
 		effort := a.sdkFlagEffort
 		if effort == "" {
 			effort = a.mainAgentEffort
 		}
 		if effort == "" {
-			effort = a.config.Model.ReasoningEffort
+			effort = a.config.Model.ConfiguredEffort(runtimeProviderForConfig(a.config), selectedModel)
 		}
 		switch {
 		case a.sdkThinkingBudget != nil:
-			selectedEffort = config.GLMEffortForBudget(*a.sdkThinkingBudget)
+			selectedEffort = config.EffortForBudget(*a.sdkThinkingBudget)
 		case effort != "" && effort != "auto":
 			selectedEffort = effort
 		case config.ResolveThinkingMode(a.config.Model.ThinkingMode) == config.ThinkingModeOff:

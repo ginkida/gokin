@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"gokin/internal/format"
+
 	"github.com/charmbracelet/lipgloss"
 )
 
@@ -140,10 +142,7 @@ func stripModelFacingContext(content string) string {
 func toolOutcomeSummary(name, content string) string {
 	switch strings.ToLower(strings.ReplaceAll(name, "-", "_")) {
 	case "read":
-		if n := displayLineCount(content); n > 0 {
-			return pluralLines(n)
-		}
-		return ""
+		return readOutcome(content)
 	case "bash", "test", "build", "run_tests", "verify_code":
 		if strings.TrimSpace(content) == "(no matches)" {
 			return "no matches"
@@ -244,24 +243,19 @@ func generateToolResultSummary(toolName, content, detail string) string {
 	default:
 		detail = summarizeToolDetail(detail, 56)
 	}
-	lineCount := displayLineCount(content)
-
-	switch normalizedTool {
-	case "read":
-		// Codex-style: path first ("what was read") with line count in
-		// parens as supporting context. Old format was "N lines from
-		// path" which led with the count — fine for technical density,
-		// noisier in an exploration phase where the agent reads 10
-		// files in a row and you just want a column of file paths.
-		if detail != "" {
-			if lineCount > 0 {
-				return fmt.Sprintf("%s (%s)", detail, pluralLines(lineCount))
-			}
+	if normalizedTool == "read" {
+		label := readOutcome(content)
+		if detail == "" {
+			return label
+		}
+		if label == "" {
 			return detail
 		}
-		if lineCount > 0 {
-			return pluralLines(lineCount)
-		}
+		return fmt.Sprintf("%s (%s)", detail, label)
+	}
+
+	lineCount := displayLineCount(content)
+	switch normalizedTool {
 	case "glob":
 		// Codex-style: pattern first, count in parens. Empty content or
 		// the "(no matches)" sentinel both render as the pattern with
@@ -395,6 +389,30 @@ func pluralCount(n int, singular, plural string) string {
 // already use the "line/lines" wording (read, bash output, etc.).
 func pluralLines(n int) string {
 	return pluralCount(n, "line", "lines")
+}
+
+// Count only the requested file, keeping hints and previews in the expanded result.
+func readOutcome(content string) string {
+	source, _, related := strings.Cut(content, format.RelatedFilesHeader)
+	source, _, partial := strings.Cut(source, "\n\n[Truncated: showed lines ")
+	var label string
+	switch {
+	case source == "(empty file)":
+		label = "empty file"
+	case strings.HasPrefix(source, "(offset ") && strings.Contains(source, "beyond end of file"):
+		label = "past end of file"
+	case source != "":
+		if n := displayLineCount(source); n > 0 {
+			label = pluralLines(n)
+		}
+	}
+	if partial {
+		label += " · partial"
+	}
+	if related {
+		label += " + previews"
+	}
+	return label
 }
 
 func displayLineCount(content string) int {

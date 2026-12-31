@@ -68,6 +68,13 @@ func newSessionsCmd() *cobra.Command {
 		}
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(info)
 	})
+	add("usage SESSION_ID", "Read saved token usage and estimated costs as JSON", cobra.ExactArgs(1), func(cmd *cobra.Command, history *chat.HistoryManager, dir string, args []string) error {
+		report, err := history.LoadSessionUsage(args[0], dir)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(report)
+	})
 	messagePage := sessionPage{}
 	var retained, withIDs, delegated bool
 	var agentID string

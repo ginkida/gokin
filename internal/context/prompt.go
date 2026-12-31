@@ -609,6 +609,7 @@ func (b *PromptBuilder) SetLastMessage(msg string) {
 var providerSupportsPrefixCaching = map[string]bool{
 	"anthropic": true,
 	"deepseek":  true,
+	"kimi":      true,
 	"glm":       true, // implicit prefix caching (verified); trim would bust it
 }
 
@@ -634,7 +635,7 @@ func (b *PromptBuilder) SetPrefixCachingEnabled(enabled bool) {
 	}
 }
 
-// SetProvider records the active provider family ("glm", "deepseek", "ollama"). Used to inject a provider-specific addendum with
+// SetProvider records the active provider family ("glm", "deepseek", "kimi", "ollama"). Used to inject a provider-specific addendum with
 // behavioural guidance in Build(). Empty string means no addendum.
 func (b *PromptBuilder) SetProvider(provider string) {
 	provider = strings.TrimSpace(strings.ToLower(provider))
@@ -910,6 +911,8 @@ func providerAddendum(provider string) string {
 	switch provider {
 	case "glm":
 		return glmOperatingRules
+	case "kimi":
+		return kimiOperatingRules
 	case "deepseek":
 		return deepseekOperatingRules
 	}
@@ -919,6 +922,11 @@ func providerAddendum(provider string) string {
 // glmOperatingRules adds GLM-specific guardrails. GLM-5.3 and Flash are strong
 // coding models that benefit from the same "plan-before-tools" discipline as DeepSeek,
 // plus explicit guidance on the architecture-first workflow for new features.
+const kimiOperatingRules = `## Operating rules (Kimi Code)
+- Batch independent reads and searches. Reuse their results until files change.
+- After tool calls, check the results and continue the task. Verify the changed behavior before reporting completion.
+- When a check fails, use its evidence to change the next action. Avoid repeating identical calls.`
+
 const glmOperatingRules = `## Operating rules (GLM-specific)
 
 Plan-then-act: before the first tool call of a turn, write a one-line plan. Format: "Plan: <3-7 word objective>". Skip for trivial single-tool turns.

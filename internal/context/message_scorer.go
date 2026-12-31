@@ -116,6 +116,9 @@ func (s *MessageScorer) ScoreMessage(msg *genai.Content) MessageScore {
 
 	// Analyze parts
 	for _, part := range msg.Parts {
+		if part == nil {
+			continue
+		}
 		s.scoreTextPart(&score, part.Text)
 		s.scoreFunctionCall(&score, part.FunctionCall)
 		s.scoreFunctionResponse(&score, part.FunctionResponse)

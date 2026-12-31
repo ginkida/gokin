@@ -21,7 +21,26 @@ type BackgroundTask struct {
 	TaskType                             string
 	Done                                 <-chan struct{}
 	ReadOutput                           func() tasks.SDKOutputTail
+	ReadProgress                         func() TaskProgress
+	SummarizeProgress                    func(context.Context, TaskProgress) string
 	parentReports                        *backgroundReportInbox
+}
+
+// TaskProgress describes the current invocation of a subagent.
+type TaskProgress struct {
+	TotalTokens int
+	ToolUses    int
+	LastTool    string
+}
+
+func (a *Agent) taskProgress() TaskProgress {
+	a.stateMu.RLock()
+	defer a.stateMu.RUnlock()
+	return TaskProgress{
+		TotalTokens: a.usageInputTokens + a.usageOutputTokens,
+		ToolUses:    a.runToolUses,
+		LastTool:    a.runLastTool,
+	}
 }
 
 // WithShellBackgroundTaskObserver connects Bash and subagent events to the
@@ -66,17 +85,20 @@ func beginBackgroundTask(ctx context.Context, a *Agent) func(*AgentResult) {
 
 func beginObservedTask(ctx context.Context, a *Agent, promote func() bool) func(*AgentResult) {
 	start, _ := ctx.Value(backgroundTaskObserverKey{}).(func(BackgroundTask) func(*AgentResult))
-	info := hooks.RuntimeInfoFromContext(ctx)
-	if start == nil || info.ToolUseID == "" || hooks.AgentHookActive(ctx) {
+	toolUseID, _, _ := tools.SDKTaskInvocation(ctx)
+	if start == nil || toolUseID == "" || hooks.AgentHookActive(ctx) {
 		return nil
 	}
 	description := strings.TrimSpace(tools.BackgroundTaskDescription(ctx))
 	if description == "" {
 		description = string(a.Type)
 	}
-	return start(BackgroundTask{ID: a.ID, ParentID: client.ObservedAgentID(ctx), ToolUseID: info.ToolUseID,
+	return start(BackgroundTask{ID: a.ID, ParentID: client.ObservedAgentID(ctx), ToolUseID: toolUseID,
 		Description: description, Type: a.Type, Depth: client.ObservedAgentDepth(ctx) + 1, Cancel: a.Cancel,
-		Promote: promote, parentReports: backgroundReportsFromContext(ctx)})
+		Promote: promote, ReadProgress: a.taskProgress, parentReports: backgroundReportsFromContext(ctx),
+		SummarizeProgress: func(ctx context.Context, progress TaskProgress) string {
+			return a.summarizeTaskProgress(ctx, description, progress)
+		}})
 }
 
 func (r *Runner) publishBackgroundResult(id string, result *AgentResult, finished func(*AgentResult)) {

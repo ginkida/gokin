@@ -137,6 +137,7 @@ func evalRunSpecHash(manifest *Manifest, scenarios []Scenario, matrix []matrixEn
 		DeferredSchemas bool `json:"deferred_schemas,omitempty"`
 
 		Version       int          `json:"version"`
+		Scoring       int          `json:"scoring_version"`
 		ManifestName  string       `json:"manifest_name"`
 		Scenarios     []Scenario   `json:"scenarios"`
 		Matrix        []runVariant `json:"matrix"`
@@ -165,6 +166,7 @@ func evalRunSpecHash(manifest *Manifest, scenarios []Scenario, matrix []matrixEn
 		DeferredSchemas: opts.DeferredSchemas,
 
 		Version:       manifest.Version,
+		Scoring:       2, // Changed files are captured before verification.
 		ManifestName:  manifest.Name,
 		Scenarios:     scenarios,
 		Matrix:        variants,

@@ -12,6 +12,8 @@ import (
 	"gokin/internal/permission"
 	"gokin/internal/tasks"
 	"gokin/internal/workspace"
+
+	"google.golang.org/genai"
 )
 
 // WorkspaceWriteTracker belongs to one executor/agent. Cached snapshots retain
@@ -69,7 +71,19 @@ func (t *WorkspaceWriteTracker) Partial() bool {
 }
 
 func observesWorkspaceWrites(name string) bool {
-	return name == "bash" || name == "run_tests" || name == "verify_code"
+	return name == "bash" || name == "run_tests" || name == "verify_code" || name == "git_branch"
+}
+
+// changesCheckout reports git_branch actions which can replace tracked files.
+func changesCheckout(args map[string]any) bool {
+	switch action, _ := GetString(args, "action"); action {
+	case "switch", "merge":
+		return true
+	case "create":
+		from, _ := GetString(args, "from")
+		return from != ""
+	}
+	return false
 }
 
 // ObserveTool scans only the built-in tools that actually launch workspace
@@ -85,8 +99,12 @@ func (t *WorkspaceWriteTracker) ObserveTool(ctx context.Context, root string, to
 		root = typed.workDir
 	case *VerifyCodeTool:
 		root = typed.workDir
+	case *GitBranchTool:
+		root = typed.workDir
 	case *NotebookEditTool:
 		root = typed.workDir
+	case *SSHTool:
+		ctx = context.WithValue(ctx, sshWorkDirKey{}, root)
 	default:
 		if observesWorkspaceWrites(name) {
 			name = ""
@@ -116,10 +134,12 @@ func (t *WorkspaceWriteTracker) ObserveTool(ctx context.Context, root string, to
 func (t *WorkspaceWriteTracker) Observe(ctx context.Context, root, name string, args map[string]any,
 	run func(context.Context) (ToolResult, error), background func(ToolResult, bool)) (ToolResult, error) {
 	command, _ := args["command"].(string)
-	if !observesWorkspaceWrites(name) || name == "bash" && permission.IsSideEffectFreeBashCommand(command) {
+	if !observesWorkspaceWrites(name) || name == "bash" && permission.IsSideEffectFreeBashCommand(command) ||
+		name == "git_branch" && !changesCheckout(args) {
 		return run(ctx)
 	}
 	limits := workspace.DefaultLimits()
+	startGeneration := verificationForContext(ctx).currentGeneration()
 	root = canonicalToolWorkDir(root)
 	t.mu.Lock()
 	o := &workspaceObservation{epoch: t.epoch, native: make(map[string]bool)}
@@ -139,6 +159,7 @@ func (t *WorkspaceWriteTracker) Observe(ctx context.Context, root, name string, 
 		t.mu.Unlock()
 		if background != nil {
 			result := withWorkspaceDelta(NewSuccessResult("Overlapping shell workspace changes observed."), delta)
+			result.commandPhase = commandRunning // these writes are not the command's outcome
 			if notice {
 				result.Content += "\nWorkspace changes made by shell commands are not undoable with /undo."
 			}
@@ -243,7 +264,7 @@ func (t *WorkspaceWriteTracker) Observe(ctx context.Context, root, name string, 
 			t.version = finishedVersion
 			t.partial = t.partial || delta.Partial
 		}
-		notice := len(delta.Paths) > 0 && !t.noticed && o.epoch == t.epoch
+		notice := name != "git_branch" && len(delta.Paths) > 0 && !t.noticed && o.epoch == t.epoch
 		if notice {
 			t.noticed = true
 		}
@@ -267,7 +288,8 @@ func (t *WorkspaceWriteTracker) Observe(ctx context.Context, root, name string, 
 				}
 				t.mu.Unlock()
 			}()
-			result := ToolResult{Success: success, Content: "Background bash completed."}
+			result := ToolResult{Success: success, Content: "Background bash completed.",
+				commandPhase: commandFinishedLater, startGeneration: startGeneration, startObserved: true, completedBashProcess: true}
 			if !success {
 				result.Error = "Background command did not complete successfully; see task_output for details."
 			}
@@ -296,8 +318,10 @@ func (t *WorkspaceWriteTracker) Observe(ctx context.Context, root, name string, 
 		err = nil
 	}
 	if (detached || result.detachedBashProcess) && result.Success {
+		result.commandPhase = commandRunning
 		return result, err
 	}
+	result.startGeneration, result.startObserved = startGeneration, true
 	return finish(result, false), err
 }
 
@@ -350,6 +374,10 @@ func (e *Executor) observeWorkspaceExecution(ctx, lifetime context.Context, tool
 	return e.workspaceWrites.ObserveTool(ctx, workDir, tool, args, run, func(result ToolResult, current bool) {
 		result.workDir = workDir
 		e.invalidateWorkspaceWrites(ctx, result)
+		// A foreground command moved to the background has no outcome until now.
+		if current && lifetime.Err() == nil && !result.StillRunning() && !GetBoolDefault(args, "run_in_background", false) {
+			ObserveHeadlessToolResult(ctx, &genai.FunctionCall{Name: tool.Name(), Args: args}, result)
+		}
 		if current && lifetime.Err() == nil && e.handler != nil && e.handler.OnToolEnd != nil {
 			e.handler.OnToolEnd(tool.Name(), args, result)
 		}

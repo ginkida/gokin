@@ -179,6 +179,58 @@ func TestRun_CommandAndVerificationWritesJSONL(t *testing.T) {
 	}
 }
 
+func TestRun_AttributesFileChangesToAgentBeforeVerification(t *testing.T) {
+	for _, tc := range []struct {
+		name, edit, verify, metric string
+		required, protected        []string
+		wantChange                 bool
+	}{
+		{
+			name: "generated file cannot satisfy required edit",
+			edit: "printf 'Done\n'", verify: "printf 'generated\n' > generated.txt",
+			metric: "required_files_changed", required: []string{"generated.txt"},
+		},
+		{
+			name:   "verifier restoration cannot hide protected edit",
+			edit:   "printf 'overwritten\n' > fixture.go && printf 'Done\n'",
+			verify: "printf 'package fixture\nconst Fixed = false\n' > fixture.go",
+			metric: "protected_files_unchanged", protected: []string{"fixture.go"}, wantChange: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			_, fixtures := writeEvalTestManifest(t, root)
+			result := runScenario(t.Context(), &Manifest{Name: "attribution"}, Scenario{
+				ID: "attribution", Fixture: "sample-fixture", Prompt: "Fix the fixture.",
+				VerificationCommands: []string{tc.verify},
+				FileMustChange:       tc.required, FileMustNotChange: tc.protected,
+			}, RunOptions{FixturesRoot: fixtures, AgentCommand: tc.edit, Timeout: 5 * time.Second}, filepath.Join(root, "work"), matrixEntry{})
+			if result.Status != "failed" || !result.Metrics["verification_passed"] || result.Metrics[tc.metric] ||
+				containsString(result.ChangedFiles, "fixture.go") != tc.wantChange || containsString(result.ChangedFiles, "generated.txt") {
+				t.Fatalf("result misattributed verifier changes: %+v", result)
+			}
+		})
+	}
+}
+
+func TestSnapshotFilesRecordsDanglingSymlinkAsChange(t *testing.T) {
+	root := t.TempDir()
+	before, err := snapshotFiles(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing.txt", filepath.Join(root, "alias.txt")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	after, err := snapshotFiles(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changes := diffSnapshots(before, after); len(changes) != 1 || changes[0] != "alias.txt" {
+		t.Fatalf("changes = %v", changes)
+	}
+}
+
 func TestRun_ProviderMatrixExpandsScenarios(t *testing.T) {
 	root := t.TempDir()
 	manifestPath, fixturesRoot := writeEvalTestManifest(t, root)
@@ -289,4 +341,29 @@ func containsString(items []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func TestSnapshotFilesBindsDeliveredSymlinkContent(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "vendor"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	input := filepath.Join(root, "vendor", "input.txt")
+	if err := os.Symlink(filepath.Join("vendor", "input.txt"), filepath.Join(root, "input.txt")); err != nil {
+		t.Skipf("symlink fixture unavailable: %v", err)
+	}
+	var hashes []string
+	for _, content := range []string{"one", "two"} {
+		if err := os.WriteFile(input, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		files, err := snapshotFiles(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hashes = append(hashes, files["input.txt"])
+	}
+	if hashes[0] == hashes[1] {
+		t.Fatal("changed content behind a link was not noticed")
+	}
 }

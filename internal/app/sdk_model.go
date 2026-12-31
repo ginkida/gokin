@@ -75,7 +75,7 @@ func (a *App) applySDKFlagSettings(ctx context.Context, raw json.RawMessage) (ma
 	if settings.EffortLevelSet {
 		effort = "auto"
 		if settings.EffortLevel != nil {
-			if provider != "glm" || !config.GLMAlwaysOnReasoning(model) {
+			if !config.SupportsReasoningEffort(provider, model) {
 				return nil, fmt.Errorf("effortLevel is unavailable for model %q", model)
 			}
 			effort = *settings.EffortLevel
@@ -178,7 +178,7 @@ func (a *App) applySDKTurnModel(ctx context.Context) error {
 // installTurnModelLocked rebinds all foreground and delegated model consumers.
 func (a *App) installTurnModelLocked(ctx context.Context, model, effort string) error {
 	cfg := a.config.Clone()
-	if effort != "" && config.GLMAlwaysOnReasoning(model) {
+	if effort != "" && config.SupportsReasoningEffort(runtimeProviderForConfig(cfg), model) {
 		cfg.Model.ReasoningEffort = effort
 	}
 	provider := runtimeProviderForConfig(cfg)

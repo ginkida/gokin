@@ -6,9 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -155,5 +158,34 @@ func TestMCPCLIRejectsUnpersistedPluginOAuthOverrides(t *testing.T) {
 	command.SetErr(&bytes.Buffer{})
 	if err := command.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "owning plugin") {
 		t.Fatalf("plugin override was silently ignored: %v", err)
+	}
+}
+
+func TestMCPAddKeepsProviderModelPair(t *testing.T) {
+	previous := cfgFile
+	t.Cleanup(func() { cfgFile = previous })
+	t.Chdir(t.TempDir())
+	t.Setenv("GOKIN_MODEL", "")
+	t.Setenv("GOKIN_BACKEND", "")
+	cfgFile = filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgFile, []byte("api: {active_provider: deepseek, deepseek_key: fixture}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := newMCPCmd()
+	cmd.SetArgs([]string{"add", "demo", "--", "true"})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadFrom(cfgFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.NormalizeConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ModelProvider() != "deepseek" || config.DetectKnownProviderFromModel(cfg.Model.Name) != "deepseek" || len(cfg.MCP.Servers) != 1 {
+		t.Fatalf("saved %s with model %s, servers %+v", cfg.ModelProvider(), cfg.Model.Name, cfg.MCP.Servers)
 	}
 }

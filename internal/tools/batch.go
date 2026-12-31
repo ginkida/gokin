@@ -64,6 +64,9 @@ func (t *BatchTool) validateWritePath(path string) (string, error) {
 	if err := security.IsBlockedWritePath(valid); err != nil {
 		return "", err
 	}
+	if security.IsExecutableConfigPath(pathBelow(t.workDir, valid)) {
+		return "", fmt.Errorf("%s holds commands or permissions gokin acts on; change it with the edit tool", valid)
+	}
 	return valid, nil
 }
 

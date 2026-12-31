@@ -6,6 +6,33 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
+type gitWorkspaceMsg struct {
+	request     uint64
+	dir, branch string
+}
+
+// A branch switch can happen in a tool call or outside Gokin. Probe only
+// after a turn, never from View, and ignore late replies from earlier turns.
+func (m *Model) refreshGitWorkspace() tea.Cmd {
+	read := m.readGitWorkspace
+	if read == nil {
+		return nil
+	}
+	m.gitWorkspaceRevision++
+	request := m.gitWorkspaceRevision
+	return func() tea.Msg {
+		dir, branch := read()
+		return gitWorkspaceMsg{request: request, dir: dir, branch: branch}
+	}
+}
+
+func (m Model) displayWorkDir() string {
+	if m.gitWorkspaceDir != "" {
+		return m.gitWorkspaceDir
+	}
+	return m.workDir
+}
+
 type runtimeStatusProvider interface {
 	GetUIRuntimeStatus() RuntimeStatusSnapshot
 }

@@ -76,6 +76,9 @@ func startupGitOutput(workDir string, args ...string) ([]byte, error) {
 	defer cancel()
 	cmd := gitexec.CommandContext(ctx, args...)
 	cmd.Dir = workDir
+	if err := gitexec.SecureUnattended(ctx, cmd); err != nil {
+		return nil, err
+	}
 	cmd.WaitDelay = 100 * time.Millisecond
 	killProbeGroupOnCancel(cmd)
 	output, err := cmd.Output()

@@ -41,6 +41,10 @@ func TestHeadlessVerificationReceiptUsesToolOutcomes(t *testing.T) {
 				if err != nil || result.Status != "success" || result.Verification.Status != test.status {
 					t.Fatalf("receipt=%+v err=%v", result, err)
 				}
+				if (test.status == "failed" || test.status == "denied") &&
+					(!result.Incomplete || len(result.Warnings) == 0) {
+					t.Fatal("a failed or denied check needs an incomplete result and a warning")
+				}
 				frames := decodeHeadlessJSONL(t, out.Bytes())
 				var decoded HeadlessResult
 				if err := json.Unmarshal(frames[len(frames)-1], &decoded); err != nil || decoded.Verification.Status != test.status {

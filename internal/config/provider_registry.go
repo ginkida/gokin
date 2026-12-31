@@ -71,6 +71,24 @@ var Providers = []ProviderDef{
 		},
 	},
 	{
+		Name:         "kimi",
+		DisplayName:  "Kimi Code",
+		DefaultModel: DefaultKimiModel,
+		// Kimi Code and the Moonshot developer platform issue different
+		// credentials. Never send a generic or another provider's key here.
+		EnvVars:       []string{"GOKIN_KIMI_KEY", "KIMI_API_KEY"},
+		GetKey:        func(api *APIConfig) string { return api.KimiKey },
+		SetKey:        func(api *APIConfig, key string) { api.KimiKey = key },
+		ModelPrefixes: []string{"kimi", "moonshot", "k3"},
+		SetupKeyURL:   "https://www.kimi.ai/code/console",
+		KeyValidation: KeyValidationDef{
+			URL:             KimiBaseURL + "/v1/models",
+			ExtraHeaders:    map[string]string{"User-Agent": "gokin"},
+			AuthMode:        "bearer",
+			SuccessStatuses: []int{200},
+		},
+	},
+	{
 		Name:         "ollama",
 		DisplayName:  "Ollama (local)",
 		DefaultModel: "llama3.2",
@@ -146,6 +164,9 @@ func DetectKnownProviderFromModel(modelName string) string {
 	}
 	for _, p := range Providers {
 		for _, prefix := range p.ModelPrefixes {
+			if prefix == "k3" && !KimiK3(lower) {
+				continue
+			}
 			if strings.HasPrefix(lower, strings.ToLower(prefix)) {
 				return p.Name
 			}

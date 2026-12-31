@@ -17,6 +17,25 @@ type providerMockClient struct {
 
 func (c *providerMockClient) GetProvider() string { return c.provider }
 
+func TestAgentModelAliasesStayOnProvider(t *testing.T) {
+	for _, tc := range []struct{ provider, current, alias, want string }{
+		{"kimi", "k3.1-pro", "fast", "k3.2-flash"},
+		{"kimi", "k3.2-flash", "pro", "k3.1-pro"},
+		{"kimi", "k3.1-pro-highspeed", "", "k3.1-pro-highspeed"},
+		{"deepseek", "deepseek-v4-pro", "flash", "deepseek-flash"},
+		{"deepseek", "deepseek-flash", "strong", "deepseek-v4-pro"},
+		{"ollama", "kimi-k2:latest", "fast", "kimi-k2:latest"},
+		{"ollama", "qwen3:8b", "pro", "qwen3:8b"},
+		{"glm", "glm-5.4", "fast", "glm-5.3-flash"},
+	} {
+		c := &providerMockClient{MockClient: testkit.NewMockClient(), provider: tc.provider}
+		c.SetModel(tc.current)
+		if model, err := resolveAgentModelName(c, tc.alias); err != nil || model != tc.want {
+			t.Errorf("%s/%s: %s -> %s, %v, want %s", tc.provider, tc.current, tc.alias, model, err, tc.want)
+		}
+	}
+}
+
 func TestRecordResponseUsageIncludesCachedInput(t *testing.T) {
 	a := &Agent{}
 

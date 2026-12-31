@@ -9,12 +9,14 @@ import { pathToFileURL } from 'node:url';
 const { query } = await import(pathToFileURL(join(process.env.GOKIN_AGENT_SDK_REFERENCE,
   'node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs')));
 const binary = process.env.GOKIN_REFERENCE_BINARY;
+const forward = process.argv[2] !== 'default';
 const root = await realpath(await mkdtemp(join(tmpdir(), 'gokin-sdk-delegated-')));
 const cwd = join(root, 'work');
 const config = join(root, 'config.yaml');
 const fixture = join(cwd, 'fixture.txt');
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTHORIZATION|CLAUDECODE)/i.test(key)));
+delete env.CLAUDE_CODE_FORWARD_SUBAGENT_TEXT;
 Object.assign(env, { HOME: root, XDG_CONFIG_HOME: join(root, 'config'),
   XDG_DATA_HOME: join(root, 'data'), CLAUDE_CONFIG_DIR: join(root, 'claude') });
 
@@ -59,7 +61,8 @@ try {
   await writeFile(config, 'api: {active_provider: glm, glm_key: fixture-local-key}\nmodel: {provider: glm, name: glm-5.3-flash, fallback_providers: []}\nengine: {mode: tools}\nmemory: {enabled: false}\nsession_memory: {enabled: false}\nhooks: {enabled: false}\nmcp: {enabled: false}\nsession: {enabled: true, auto_load: false}\n', { mode: 0o600 });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const stream = query({ prompt: 'Use the delegate to inspect the sample.', options: {
-    cwd, env, pathToClaudeCodeExecutable: binary, allowedTools: ['Task', 'Agent', 'Read'],
+    cwd, env, pathToClaudeCodeExecutable: binary, ...(forward ? { forwardSubagentText: true } : {}),
+    allowedTools: ['Task', 'Agent', 'Read'],
     agents: {
       'fixture-delegator': { description: 'Delegates the file read', prompt: 'Run the leaf agent', tools: ['Task', 'Read'] },
       'fixture-reader': { description: 'Reads the fixture', prompt: 'Read the file and report back', tools: ['Read'] },
@@ -82,11 +85,18 @@ try {
   const sessions = (...args) => JSON.parse(execFileSync(binary, ['sessions', ...args],
     { cwd, env, encoding: 'utf8' }));
   const saved = sessions('messages', sessionID, '--delegated');
-  assert.deepEqual(saved.map(row => row.uuid), live.map(row => row.uuid));
+  const expectedLive = forward ? saved : saved.filter(row => row.message.content.some(
+    block => block.type === 'tool_use' || block.type === 'tool_result' || row.type === 'user' && block.type === 'text'));
+  assert.deepEqual(expectedLive.map(row => row.uuid), live.map(row => row.uuid));
+  assert.ok(saved.some(row => JSON.stringify(row.message).includes('LEAF_REPORT')));
+  assert.equal(live.some(row => row.type === 'assistant' && row.message.content.some(
+    block => block.type === 'text' && block.text === 'LEAF_REPORT')), forward);
   assert.ok(saved.some(row => row.type === 'user' && JSON.stringify(row.message).includes('child-only file content')));
   const parent = saved.find(row => row.parent_tool_use_id === 'parent-task');
   const leaf = saved.find(row => row.parent_tool_use_id === 'nested-task');
   assert.ok(parent && leaf, JSON.stringify(saved));
+  assert.deepEqual(parent.message.content, [{ type: 'text', text: 'Delegate the file read' }]);
+  assert.deepEqual(leaf.message.content, [{ type: 'text', text: 'Read the sample file' }]);
   assert.equal(parent.parent_agent_id, null);
   assert.equal(leaf.parent_agent_id, parent.agent_id);
   assert.notEqual(leaf.agent_id, parent.agent_id);

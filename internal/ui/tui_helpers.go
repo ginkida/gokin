@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/atotto/clipboard"
 	tea "github.com/charmbracelet/bubbletea"
@@ -88,6 +89,10 @@ func visibleTerminalControlText(text string) string {
 			return r
 		case 0x7f:
 			return '␡'
+		// Direction overrides can make code appear in a different order.
+		case '\u061c', '\u200e', '\u200f', '\u202a', '\u202b', '\u202c', '\u202d', '\u202e',
+			'\u2066', '\u2067', '\u2068', '\u2069':
+			return '�'
 		}
 		if r >= 0 && r < 0x20 {
 			return rune(0x2400) + r
@@ -1048,12 +1053,16 @@ func (m *Model) AppendMarkdown(text string) {
 
 // LoadInputHistory loads input history from file.
 func (m *Model) LoadInputHistory() error {
-	return m.input.LoadHistory()
+	if err := m.input.LoadHistory(); err != nil {
+		return err
+	}
+	m.input.historySession = &inputHistorySession{}
+	return nil
 }
 
 // SaveInputHistory saves input history to file.
 func (m *Model) SaveInputHistory() error {
-	return m.input.SaveHistory()
+	return m.input.historySession.save(m.input.commandAliases)
 }
 
 // ClearOutput clears the output viewport.
@@ -1261,4 +1270,43 @@ func (m Model) lastStreamSnippet() string {
 		cut = cut[:sp] // prefer a word boundary over a mid-word cut
 	}
 	return strings.TrimRight(cut, " ,.;:—-") + "…"
+}
+
+// focusedExcerpt keeps a matched word or a changed character visible. Only
+// inspect a small window: an input-history record can contain a 1 MiB paste.
+// Callers supply plain text with at pointing to the start of a UTF-8 rune.
+func focusedExcerpt(text string, at, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	start, end := at, at
+	for range width {
+		if start == 0 {
+			break
+		}
+		_, n := utf8.DecodeLastRuneInString(text[:start])
+		start -= n
+	}
+	for range 2 * width {
+		if end == len(text) {
+			break
+		}
+		_, n := utf8.DecodeRuneInString(text[end:])
+		end += n
+	}
+	if start == 0 && end == len(text) {
+		line := strings.ReplaceAll(text, "\n", " ")
+		if lipgloss.Width(line) <= width {
+			return line
+		}
+	}
+	prefix := strings.ReplaceAll(text[start:at], "\n", " ")
+	if cells := lipgloss.Width(prefix); start > 0 || cells >= width/2 {
+		prefix = "…" + ansi.Cut(prefix, max(0, cells-width/4), cells)
+	}
+	suffix := strings.ReplaceAll(text[at:end], "\n", " ")
+	if end < len(text) {
+		suffix += "…"
+	}
+	return truncateForWidth(prefix+suffix, width)
 }

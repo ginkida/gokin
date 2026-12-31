@@ -97,7 +97,7 @@ try {
     yield { type: 'user', message: { role: 'user', content: 'Begin nested report fixture.' } };
     await inputGate;
   }
-  const options = { cwd, env, pathToClaudeCodeExecutable: binary, allowedTools: ['Task', 'Agent', 'Read'],
+  const options = { cwd, env, pathToClaudeCodeExecutable: binary, forwardSubagentText: true, allowedTools: ['Task', 'Agent', 'Read'],
     agents: {
       'fixture-parent': { description: 'Parent fixture', prompt: 'NESTED_PARENT_ACTOR', tools: ['Task', 'Read'] },
       'fixture-leaf': { description: 'Leaf fixture', prompt: 'NESTED_LEAF_ACTOR', tools: ['Read'] },

@@ -20,12 +20,14 @@ import (
 	"gokin/internal/commands"
 	"gokin/internal/goals"
 	"gokin/internal/hooks"
+	"gokin/internal/hybrid"
 	"gokin/internal/lifecycle"
 	"gokin/internal/logging"
 	"gokin/internal/mcp"
 	"gokin/internal/permission"
 	"gokin/internal/security"
 	"gokin/internal/tools"
+	"gokin/internal/toolschema"
 
 	"google.golang.org/genai"
 )
@@ -110,6 +112,7 @@ type HeadlessOptions struct {
 	SDKInterruptReceipts   bool // set by the SDK stream transport
 	SDKBackgroundTasks     bool // the SDK transport owns cancellation and joins on close
 	IncludePartialMessages bool
+	ForwardSubagentText    bool
 	Lifecycle              *lifecycle.Trace
 	// StrictPermissions makes the first ordinary tool denial terminal.
 	StrictPermissions bool
@@ -184,6 +187,8 @@ type HeadlessResult struct {
 	Status            string                   `json:"status"`
 	Error             *HeadlessError           `json:"error,omitempty"`
 	Usage             HeadlessUsage            `json:"usage"`
+	UsageReport       *chat.SessionUsageReport `json:"usage_report,omitempty"`
+	ContextUsage      map[string]any           `json:"context_usage,omitempty"`
 	Cost              HeadlessCost             `json:"cost"`
 	DurationMS        int64                    `json:"duration_ms"`
 	Warnings          []string                 `json:"warnings,omitempty"`
@@ -221,7 +226,13 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 	}
 	trace.StartTurn()
 	defer func() {
-		trace.EndTurn()
+		if opts.StreamState != nil && !opts.InlineExternalSteers {
+			// Streamed stdin may deliver another prompt at any later time.
+			opts.StreamState.background.trace = trace
+			trace.EndTurnAwaitingInput()
+		} else {
+			trace.EndTurn()
+		}
 		if ownedTrace {
 			trace.Finish()
 		}
@@ -299,6 +310,7 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 		prompt = opts.SDKTaskReport.text
 	}
 	prompt = strings.TrimSpace(prompt)
+	reportOnly := opts.SDKTaskReport == nil && headlessReportCommand(prompt) != ""
 	if prompt == "" && (a == nil || a.hooksManager == nil) {
 		return emitEarlyFailure("validation", fmt.Errorf("prompt is required"))
 	}
@@ -413,27 +425,29 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 	if a.contextManager != nil {
 		a.contextManager.SetAuxiliaryRequestContext(runCtx)
 	}
-	runCtx = a.withSessionStartHooks(runCtx)
-	if err := hooks.AwaitSessionStart(runCtx); err != nil {
-		return emitEarlyFailure("session_start", err)
-	}
 	hasSubmittedPrompt := prompt != ""
 	var startupFollowups []string
-	for _, message := range []string{a.takeSessionInitialMessage(), a.takeMainAgentInitialPrompt(), prompt} {
-		if message != "" {
-			startupFollowups = append(startupFollowups, message)
+	if !reportOnly {
+		runCtx = a.withSessionStartHooks(runCtx)
+		if err := hooks.AwaitSessionStart(runCtx); err != nil {
+			return emitEarlyFailure("session_start", err)
 		}
+		for _, message := range []string{a.takeSessionInitialMessage(), a.takeMainAgentInitialPrompt(), prompt} {
+			if message != "" {
+				startupFollowups = append(startupFollowups, message)
+			}
+		}
+		if len(startupFollowups) == 0 {
+			return emitEarlyFailure("validation", fmt.Errorf("prompt is required; pass a prompt or provide SessionStart initialUserMessage"))
+		}
+		prompt, startupFollowups = startupFollowups[0], startupFollowups[1:]
 	}
-	if len(startupFollowups) == 0 {
-		return emitEarlyFailure("validation", fmt.Errorf("prompt is required; pass a prompt or provide SessionStart initialUserMessage"))
-	}
-	prompt, startupFollowups = startupFollowups[0], startupFollowups[1:]
 	// Re-evaluate durable recovery state only after the shared foreground slot
 	// is ours. The prior turn may have persisted a retry while this invocation
 	// was waiting to claim the slot; launching an unrelated prompt from the
 	// earlier snapshot would bypass that lineage.
 	var headlessLineage conversationLineage
-	if report := opts.SDKTaskReport; report != nil {
+	if reportOnly || opts.SDKTaskReport != nil {
 		headlessLineage = a.captureConversationLineage()
 	} else {
 		pendingRecovery, headlessLineage, err = a.prepareHeadlessRecovery(prompt)
@@ -487,7 +501,7 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 		if opts.SDKProtocol {
 			sdk := newSDKJSONPresenter(opts.Stdout, result.SessionID, opts.IncludePartialMessages, false)
 			sdk.taskReport = opts.SDKTaskReport
-			if a.sessionManager.PersistenceEnabled() {
+			if !reportOnly && a.sessionManager.PersistenceEnabled() {
 				delegated = &sdkDelegatedTranscript{}
 				if opts.StreamState != nil {
 					delegated = &opts.StreamState.delegated
@@ -521,6 +535,10 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 				sdk.capabilities = append(sdk.capabilities, sdkMCPCallCapabilities()...)
 			}
 			sdk.toolName = a.sdkCanonicalToolName
+			sdk.forwardSubagentText = opts.ForwardSubagentText
+			if opts.SDKBackgroundTasks && opts.StreamState != nil {
+				sdk.backgroundAgent = opts.StreamState.background.isBackgroundAgent
+			}
 			sdk.mainAgent = a.activeMainAgentName()
 			sdk.outputStyle = a.sdkOutputStyle()
 			sdk.mcpServers = a.sdkMCPStatus(runCtx)
@@ -536,6 +554,7 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 				cwd = binding.WorkDir
 			}
 			sdk.Initialize(cwd, a.clientSnapshot().GetModel(), permissionMode, names, nil)
+			runCtx = client.ContextWithToolHeartbeats(runCtx)
 			runCtx = client.ContextWithMessageObserver(runCtx, func(event client.MessageEvent) {
 				if event.AgentID != "" && a.recoveryEpoch.Load() != headlessLineage.epoch {
 					return
@@ -577,7 +596,7 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 	}()
 	finishOutput := sp.Finish
 	a.runSystemPromptMu.Lock()
-	if opts.Brief {
+	if opts.Brief && !reportOnly {
 		a.runBriefPrompt = briefResultInstruction
 	}
 	a.runSystemPromptMu.Unlock()
@@ -585,15 +604,19 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 		a.runSystemPromptMu.Lock()
 		a.runBriefPrompt = ""
 		a.runSystemPromptMu.Unlock()
-		if opts.Brief {
+		if opts.Brief && !reportOnly {
 			if current := a.clientSnapshot(); current != nil {
 				a.applySystemInstruction(current, a.session.GetSystemInstruction(), false)
 			}
 		}
 	}()
-	a.prepareHeadlessRuntime(opts.SDKProtocol && opts.SDKBackgroundTasks)
-	restoreStructuredInstruction := a.installStructuredOutputInstruction(opts.JSONSchema)
-	defer restoreStructuredInstruction()
+	if !reportOnly {
+		a.prepareHeadlessRuntime(opts.SDKProtocol && opts.SDKBackgroundTasks)
+		restoreStructuredInstruction := a.installStructuredOutputInstruction(opts.JSONSchema)
+		defer restoreStructuredInstruction()
+	} else if headlessReportCommand(prompt) == "/context" {
+		a.prepareHeadlessContextReport(runCtx, opts.SDKProtocol && opts.SDKBackgroundTasks)
+	}
 
 	// Prefer direct execution over the task router: one agent, deterministic
 	// behavior — the right default for evals and scripts. NOTE: since the
@@ -615,7 +638,19 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 			runCtx, submissionErr = a.withPromptSubmission(runCtx, prompt)
 		}
 		if submissionErr == nil {
-			runCtx, work, commandResult, localCommand, goalErr = a.headlessSlashCommand(runCtx, prompt)
+			switch command := headlessReportCommand(prompt); {
+			case command == "":
+				runCtx, work, commandResult, localCommand, goalErr = a.headlessSlashCommand(runCtx, prompt)
+			case len(goalFields) != 1:
+				localCommand = true
+				goalErr = fmt.Errorf("usage: %s", command)
+			case command == "/context":
+				localCommand = true
+				commandResult, result.ContextUsage, goalErr = a.headlessContextReport(runCtx, sp)
+			case command == "/usage":
+				localCommand = true
+				commandResult, result.UsageReport, goalErr = a.headlessUsageReport(runCtx, sp, result.SessionID)
+			}
 			if !localCommand && goalErr == nil {
 				work, commandResult, goalCommand, goalErr = a.goalCommand(runCtx, prompt)
 			}
@@ -751,7 +786,9 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 	a.closeAsyncHooks()
 	var sdkUsage chat.SDKSessionUsage
 	if _, ok := sp.(*sdkJSONPresenter); ok {
-		a.session.AddSDKTurnDuration(headlessLineage.sessionID, time.Since(started).Milliseconds())
+		if !reportOnly {
+			a.session.AddSDKTurnDuration(headlessLineage.sessionID, time.Since(started).Milliseconds())
+		}
 		sdkUsage = a.session.SDKUsage()
 	}
 	// Persist the turn SYNCHRONOUSLY so a subsequent headless resume continues
@@ -762,7 +799,7 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 	// though the updated state was never committed. The model result remains in
 	// stdout/JSON for inspection, while the process fails closed.
 	var saveErr error
-	if a.sessionManager != nil {
+	if !reportOnly && a.sessionManager != nil {
 		trace.Phase("session_save")
 		// Terminal paths such as a failed done-gate or recovered panic return
 		// before message_processor's normal checkpoint sync. Persist the executor
@@ -796,9 +833,11 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 	// counts are lost in exactly the mode that runs evals and scripts — the
 	// traffic the measurement most needs. A telemetry failure must not change
 	// the headless exit status, so this is logged, not returned.
-	trace.Phase("tool_usage_flush")
-	if err := a.toolUsage.Flush(); err != nil {
-		logging.Debug("tool usage ledger flush failed in headless", "error", err)
+	if !reportOnly {
+		trace.Phase("tool_usage_flush")
+		if err := a.toolUsage.Flush(); err != nil {
+			logging.Debug("tool usage ledger flush failed in headless", "error", err)
+		}
 	}
 
 	a.mu.Lock()
@@ -929,6 +968,16 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 	}
 	unfinished, _ := tools.IncompleteTodoSummary(a.registry)
 	result.Incomplete = result.ClaimMismatch || result.Status != "success" || unfinished > 0 || permissionState.Incomplete()
+	// A model can finish normally after a failed test. A check withheld
+	// during preflight is a verification limitation, while a denied call
+	// actually attempted by the model is accounted for below.
+	switch result.Verification.Status {
+	case "failed":
+		result.Incomplete = true
+		result.Warnings = append(result.Warnings, "Verification failed. See verification.checks for details.")
+	case "denied":
+		result.Warnings = append(result.Warnings, "Verification denied. See verification.checks for details.")
+	}
 	if len(result.PermissionDenials) > 0 {
 		result.Incomplete = true
 		deniedTools := make([]string, 0, len(result.PermissionDenials))
@@ -950,7 +999,8 @@ func (a *App) RunHeadlessWithOptions(ctx context.Context, prompt string, opts He
 			return result, errors.Join(runErr, err)
 		}
 	}
-	if format == HeadlessOutputText && len(result.FilesChanged) > 0 && result.Verification.Status != "passed" {
+	if format == HeadlessOutputText && result.Verification.Status != "passed" &&
+		(len(result.FilesChanged) > 0 || result.Verification.Status == "failed" || result.Verification.Status == "denied") {
 		if _, err := fmt.Fprintf(opts.Stderr, "Not verified: %s (see JSON verification checks for details).\n", result.Verification.Status); err != nil {
 			return result, errors.Join(runErr, err)
 		}
@@ -1277,6 +1327,38 @@ func (a *App) headlessFinalResultSnapshot() string {
 }
 
 func (a *App) prepareHeadlessRuntime(sdkBackgroundTasks bool) {
+	a.prepareHeadlessClient(sdkBackgroundTasks, true)
+	if a.session != nil {
+		a.session.SetProvider(runtimeProviderForConfig(a.config))
+	}
+}
+
+// prepareHeadlessContextReport gives the client the instruction and schemas of
+// an ordinary next request, without a turn or changes to the session. It always
+// rebuilds them: set_model or an effort change may have replaced the client.
+func (a *App) prepareHeadlessContextReport(ctx context.Context, sdkBackgroundTasks bool) {
+	reviewFiles, readShell := a.sdkPlanCapabilities(ctx)
+	if a.promptBuilder != nil {
+		a.promptBuilder.SetSDKPlanCapabilities(reviewFiles, readShell)
+		defer a.promptBuilder.SetSDKPlanCapabilities(false, false)
+	}
+	a.prepareHeadlessClient(sdkBackgroundTasks, false)
+	if a.client == nil {
+		return
+	}
+	// Mirror the per-request filter in processMessageWithContext.
+	turnTools := a.toolsForMessageDecisionWithSDKPlan("", hybrid.Decision{}, reviewFiles, readShell)
+	if ceiling, restricted := tools.ToolCapabilityCeilingFromContext(ctx); restricted {
+		turnTools = tools.FilterGeminiToolsByCapability(turnTools, ceiling)
+	}
+	turnTools = tools.FilterHeadlessTools(a.executor.ContextWithHeadlessToolPolicy(ctx), turnTools)
+	profile := a.session.ToolSchemaProfile()
+	profile.Configure(turnTools)
+	toolschema.Install(a.client, profile)
+	a.client.SetTools(turnTools)
+}
+
+func (a *App) prepareHeadlessClient(sdkBackgroundTasks, persistBase bool) {
 	// Keep logs out of stdout/stderr so eval output remains the model answer.
 	if a.config == nil || !a.config.Debug {
 		logging.DisableLogging()
@@ -1317,12 +1399,9 @@ func (a *App) prepareHeadlessRuntime(sdkBackgroundTasks bool) {
 	systemPrompt = a.buildDefaultSystemInstruction()
 	if (strings.TrimSpace(systemPrompt) != "" || a.hasRunSystemPromptCustomization()) &&
 		a.client != nil {
-		a.applySystemInstruction(a.client, systemPrompt, true)
+		a.applySystemInstruction(a.client, systemPrompt, persistBase)
 	}
 	a.pushTurnContext()
-	if a.session != nil {
-		a.session.SetProvider(runtimeProviderForConfig(a.config))
-	}
 }
 
 // stdoutPresenter streams the model's answer to stdout for headless runs.

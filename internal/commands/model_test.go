@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"gokin/internal/client"
@@ -57,6 +60,96 @@ func newModelApp(active string, currentModel string) *fakeAppForModel {
 			},
 		},
 		setter: &fakeModelSetter{model: currentModel},
+	}
+}
+
+func TestModelCommandListAcrossProvidersIsReadOnly(t *testing.T) {
+	a := newModelApp("glm", "glm-5.4")
+	cmd := &ModelCommand{}
+	before := a.cfg.Clone()
+	for _, tc := range []struct {
+		filter string
+		want   []string
+		absent string
+	}{
+		{"all", []string{
+			"> glm-5.4", "k3.1-pro-highspeed", "deepseek-flash", "ollama --installed", "clears this conversation",
+		}, "glm-4.5"},
+		{"KIMI", []string{"Kimi Code", "k3.1-pro", "2x quota", "k3.2-flash", "kimi-for-coding"}, "deepseek-flash"},
+		{"deepseek", []string{"DeepSeek", "deepseek-v4-pro", "deepseek-flash"}, "k3.1-pro"},
+		{"unknown", []string{"Usage:", "all"}, "k3.1-pro"},
+	} {
+		out, err := cmd.Execute(t.Context(), []string{"list", tc.filter}, a)
+		if tc.filter == "all" && strings.Count(out, "\n") > 18 {
+			t.Errorf("cross-provider catalog needs too much scrolling:\n%s", out)
+		}
+		if err != nil || strings.Contains(out, tc.absent) {
+			t.Fatalf("wrong catalog %s: %s, %v", tc.filter, out, err)
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(out, want) {
+				t.Errorf("catalog %q missing %q: %s", tc.filter, want, out)
+			}
+		}
+	}
+	if a.clearCalls != 0 || a.applyCalls != 0 || a.cfg.Model.Name != before.Model.Name || a.cfg.ModelProvider() != "glm" {
+		t.Fatal("catalog browsing switched the session")
+	}
+}
+
+func TestModelCommandListOllamaOnlyQueriesActiveServer(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/api/tags" {
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+		fmt.Fprint(w, `{"models":[{"name":"qwen3:latest"},{"name":"k3.1-pro"}]}`)
+	}))
+	defer server.Close()
+	cmd := &ModelCommand{}
+	a := newModelApp("ollama", "qwen3")
+	a.cfg.Model.CustomBaseURL = server.URL
+	out, err := cmd.Execute(t.Context(), []string{"list"}, a)
+	if err != nil || !strings.Contains(out, "> qwen3:latest") || !strings.Contains(out, "k3.1-pro") || calls.Load() != 1 {
+		t.Fatalf("wrong installed tags: %q, %v", out, err)
+	}
+	_, _ = cmd.Execute(t.Context(), []string{"list", "all"}, a)
+	a.cfg.SelectProvider(config.GetProvider("glm"))
+	a.cfg.API.OllamaBaseURL = server.URL
+	_, _ = cmd.Execute(t.Context(), []string{"list", "ollama"}, a)
+	if a.clearCalls != 0 || a.applyCalls != 0 || calls.Load() != 1 {
+		t.Fatal("offline list performed extra operations")
+	}
+}
+
+func TestModelCommandVerifiesOllamaTag(t *testing.T) {
+	t.Setenv("GOKIN_OLLAMA_KEY", "")
+	t.Setenv("OLLAMA_API_KEY", "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"models":[{"name":"qwen3:latest"},{"name":"gemma3:latest"},{"name":"team/coder:8b"}]}`)
+	}))
+	defer server.Close()
+	for tag, installed := range map[string]bool{
+		"gemma3": true, "team/coder:8b": true, "qwen3:14bb": false, "lamma3.2": false, "flash": false,
+	} {
+		a := newModelApp("ollama", "qwen3")
+		a.cfg.Model.CustomBaseURL = server.URL
+		out, err := (&ModelCommand{}).Execute(t.Context(), []string{tag}, a)
+		if err != nil || strings.Contains(out, "Not verified") || (a.applyCalls == 1) != installed {
+			t.Fatalf("%s: applied=%d out=%q err=%v", tag, a.applyCalls, out, err)
+		}
+		if !installed && (a.cfg.Model.Name != "qwen3" || !strings.Contains(out, "ollama pull "+tag)) {
+			t.Fatalf("%s: selection=%s out=%q", tag, a.cfg.Model.Name, out)
+		}
+	}
+	// Esc during the lookup is not permission to switch without checking.
+	a := newModelApp("ollama", "qwen3")
+	a.cfg.Model.CustomBaseURL = server.URL
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := (&ModelCommand{}).Execute(ctx, []string{"gemma3"}, a); err == nil || a.applyCalls != 0 {
+		t.Fatalf("cancelled lookup switched the model: %v", err)
 	}
 }
 
@@ -214,7 +307,7 @@ func TestMatchModelAcrossProviders_NoMatch(t *testing.T) {
 // appears in the rendered hint. Catches drift where a provider adds
 // models but the hint still points at retired IDs.
 func TestModelCommand_AllProviderHintsReferRealModels(t *testing.T) {
-	providers := []string{"deepseek", "glm", "glm"}
+	providers := config.KeyProviderNames()
 	for _, p := range providers {
 		t.Run(p, func(t *testing.T) {
 			app := newModelApp(p, "")

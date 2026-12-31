@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 
 	"gokin/internal/client"
 	appcontext "gokin/internal/context"
@@ -47,19 +48,59 @@ type sdkContextCell struct {
 	Fullness   float64 `json:"squareFullness"`
 }
 
+type sdkContextMCPTool struct {
+	Name       string `json:"name"`
+	ServerName string `json:"server_name"`
+	Tokens     int    `json:"tokens"`
+}
+
+type sdkContextReport struct {
+	model                     string
+	used, window, modelWindow int
+	compactAt                 int
+	autoSummary               bool
+	categories                []sdkContextCategory
+	mcpTools                  []sdkContextMCPTool
+	apiUsage                  any
+}
+
 func (a *App) sdkContextUsage(ctx context.Context, detailJSON json.RawMessage) (map[string]any, error) {
 	detail := "full"
 	if len(detailJSON) > 0 && (json.Unmarshal(detailJSON, &detail) != nil || detail != "summary" && detail != "full") {
 		return nil, fmt.Errorf("context usage detail must be summary or full")
 	}
-	if err := a.lockSDKSessionLease(ctx); err != nil {
+	report, err := a.captureSDKContextUsage(ctx)
+	if err != nil {
 		return nil, err
+	}
+	mcpTools := make([]map[string]any, 0, len(report.mcpTools))
+	for _, tool := range report.mcpTools {
+		mcpTools = append(mcpTools, map[string]any{
+			"name": tool.Name, "serverName": tool.ServerName, "tokens": tool.Tokens, "isLoaded": true,
+		})
+	}
+	result := map[string]any{
+		"categories": report.categories, "totalTokens": report.used, "maxTokens": report.window, "rawMaxTokens": report.window,
+		"percentage": report.percentage(), "gridRows": sdkContextGrid(report.categories, report.window), "model": report.model,
+		"memoryFiles": []any{}, "mcpTools": mcpTools, "agents": []any{},
+		"isAutoCompactEnabled": report.autoSummary, "apiUsage": report.apiUsage,
+		"gokin": map[string]any{"detail": detail, "estimated": true},
+	}
+	if report.autoSummary {
+		result["autoCompactThreshold"] = report.compactAt
+	}
+	return result, nil
+}
+
+func (a *App) captureSDKContextUsage(ctx context.Context) (sdkContextReport, error) {
+	if err := a.lockSDKSessionLease(ctx); err != nil {
+		return sdkContextReport{}, err
 	}
 	a.mu.Lock()
 	if a.shuttingDown || a.session == nil || a.config == nil {
 		a.mu.Unlock()
 		a.sessionLeaseMu.Unlock()
-		return nil, fmt.Errorf("context usage requires an active session")
+		return sdkContextReport{}, fmt.Errorf("context usage requires an active session")
 	}
 	cl, cfg := a.client, a.config.Context
 	last := a.sdkAPIUsage
@@ -70,14 +111,15 @@ func (a *App) sdkContextUsage(ctx context.Context, detailJSON json.RawMessage) (
 
 	snapshot, err := client.EstimateContextFootprint(cl, history)
 	if err != nil {
-		return nil, err
+		return sdkContextReport{}, err
 	}
-	window := appcontext.GetModelLimits(snapshot.Model).MaxInputTokens
-	if cfg.MaxInputTokens > 0 {
-		window = cfg.MaxInputTokens
+	modelWindow := appcontext.GetProviderModelLimits(snapshot.Provider, snapshot.Model).MaxInputTokens
+	window := modelWindow
+	if limit := cfg.InputWindow(snapshot.Provider, snapshot.Model); limit > 0 {
+		window = limit
 	}
 	native, external := 0, 0
-	mcpTools := []map[string]any{}
+	mcpTools := []sdkContextMCPTool{}
 	visibleServers := map[string]bool{}
 	for _, server := range a.sdkMCPStatus(ctx) {
 		visibleServers[server.Name] = true
@@ -88,10 +130,7 @@ func (a *App) sdkContextUsage(ctx context.Context, detailJSON json.RawMessage) (
 			if tool, isMCP := registered.(*mcp.MCPTool); ok && isMCP {
 				external += declaration.Tokens
 				if visibleServers[tool.GetServerName()] {
-					mcpTools = append(mcpTools, map[string]any{
-						"name": tool.ClaudeToolName(), "serverName": tool.GetServerName(),
-						"tokens": declaration.Tokens, "isLoaded": true,
-					})
+					mcpTools = append(mcpTools, sdkContextMCPTool{tool.ClaudeToolName(), tool.GetServerName(), declaration.Tokens})
 				}
 				continue
 			}
@@ -122,27 +161,83 @@ func (a *App) sdkContextUsage(ctx context.Context, detailJSON json.RawMessage) (
 	}
 	rows = append(rows, sdkContextCategory{"free_space", "Free space", free, "gray", "free"})
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return sdkContextReport{}, err
 	}
 	if !a.conversationLineageMatches(lineage) {
-		return nil, fmt.Errorf("session changed during context read")
+		return sdkContextReport{}, fmt.Errorf("session changed during context read")
 	}
 	var apiUsage any
 	if last.lineage == lineage && last.tokens != nil {
 		apiUsage = last.tokens
 	}
-	result := map[string]any{
-		"categories": rows, "totalTokens": used, "maxTokens": window, "rawMaxTokens": window,
-		"percentage": math.Round(float64(used) * 100 / float64(window)),
-		"gridRows":   sdkContextGrid(rows, window), "model": snapshot.Model,
-		"memoryFiles": []any{}, "mcpTools": mcpTools, "agents": []any{},
-		"isAutoCompactEnabled": cfg.EnableAutoSummary, "apiUsage": apiUsage,
-		"gokin": map[string]any{"detail": detail, "estimated": true},
+	return sdkContextReport{
+		model: snapshot.Model, used: used, window: window, modelWindow: modelWindow, compactAt: compactAt,
+		autoSummary: cfg.EnableAutoSummary, categories: rows, mcpTools: mcpTools, apiUsage: apiUsage,
+	}, nil
+}
+
+func (report sdkContextReport) percentage() float64 {
+	return math.Round(float64(report.used) * 100 / float64(report.window))
+}
+
+func (report sdkContextReport) slashPayload() map[string]any {
+	categories := make([]map[string]any, 0, len(report.categories))
+	for _, row := range report.categories {
+		categories = append(categories, map[string]any{"name": row.Name, "tokens": row.Tokens, "kind": row.Kind})
 	}
-	if cfg.EnableAutoSummary {
-		result["autoCompactThreshold"] = compactAt
+	payload := map[string]any{
+		"model": report.model, "total_tokens": report.used, "raw_max_tokens": report.window, "percentage": report.percentage(),
+		"categories": categories, "mcp_tools": report.mcpTools, "memory_files": []any{}, "agents": []any{},
 	}
-	return result, nil
+	if report.used > report.window {
+		kind := "hard_limit"
+		if report.window < report.modelWindow {
+			kind = "compaction_window"
+		}
+		payload["over_limit"] = map[string]any{"tokens_over": report.used - report.window, "kind": kind}
+	}
+	return payload
+}
+
+func (report sdkContextReport) markdown() string {
+	var text strings.Builder
+	percent := fmt.Sprintf("%.1f%%", 100*float64(report.used)/float64(report.window))
+	if report.used > 0 && percent == "0.0%" {
+		percent = "<0.1%"
+	}
+	fmt.Fprintf(&text, "## Context usage\n\n%s uses an estimated %d of %d tokens (%s).\n\n", report.model,
+		report.used, report.window, percent)
+	if report.used > report.window {
+		fmt.Fprintf(&text, "Over the context window by **%d tokens**. Use /compact to shorten the history.\n\n", report.used-report.window)
+	} else if report.autoSummary {
+		fmt.Fprintf(&text, "Automatic compaction threshold **%d tokens**.\n\n", report.compactAt)
+	}
+	text.WriteString("| Category | Tokens |\n| --- | ---: |\n")
+	for _, row := range report.categories {
+		fmt.Fprintf(&text, "| %s | %d |\n", row.Name, row.Tokens)
+	}
+	return strings.TrimSuffix(text.String(), "\n")
+}
+
+// ContextUsageReport implements the interactive /context command.
+func (a *App) ContextUsageReport(ctx context.Context) (string, error) {
+	report, err := a.captureSDKContextUsage(ctx)
+	if err != nil {
+		return "", err
+	}
+	return report.markdown(), nil
+}
+
+func (a *App) headlessContextReport(ctx context.Context, presenter headlessOutputPresenter) (string, map[string]any, error) {
+	report, err := a.captureSDKContextUsage(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	text, details := report.markdown(), report.slashPayload()
+	if sdk, ok := presenter.(*sdkJSONPresenter); ok {
+		text = sdk.emitLocalReport(report.model, text, "context_usage", details)
+	}
+	return text, details, nil
 }
 
 func sdkContextGrid(categories []sdkContextCategory, window int) [][]sdkContextCell {

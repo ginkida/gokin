@@ -4,9 +4,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 
 	"gokin/internal/securefs"
 )
@@ -101,12 +106,45 @@ func resolveSecretPaths(paths []string) []string {
 // location or one of its descendants. A similarly named project directory is
 // not a credential location merely because its basename matches.
 func IsSecretPath(resolved string) bool {
+	path := denyPathKey(resolved)
 	for _, secret := range SecretPaths() {
-		if pathWithin(resolved, secret) {
+		if pathWithin(path, denyPathKey(secret)) {
 			return true
 		}
 	}
 	return false
+}
+
+// denyPathKey compares locations the way the default macOS and Windows
+// filesystems do: ~/.SSH and ~/.ſsh are ~/.ssh there, and macOS also shows the
+// whole data volume under /System/Volumes/Data. It is used for deny lists
+// only. Workspace containment and grants stay case-sensitive.
+func denyPathKey(path string) string {
+	return denyPathKeyFor(runtime.GOOS, path)
+}
+
+func denyPathKeyFor(goos, path string) string {
+	if goos != "darwin" && goos != "windows" {
+		return path
+	}
+	path = foldName(path)
+	if goos == "darwin" {
+		if rest, ok := strings.CutPrefix(path, "/system/volumes/data"); ok && (rest == "" || rest[0] == '/') {
+			return "/" + strings.TrimPrefix(rest, "/")
+		}
+	}
+	return path
+}
+
+// foldName ignores case and accent composition. ASCII, which is nearly every
+// path a directory walk asks about, needs no Unicode tables.
+func foldName(name string) string {
+	for i := range len(name) {
+		if name[i] >= utf8.RuneSelf {
+			return norm.NFD.String(cases.Fold().String(norm.NFD.String(name)))
+		}
+	}
+	return strings.ToLower(name)
 }
 
 func secretPathError(path string) error {

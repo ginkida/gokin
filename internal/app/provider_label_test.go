@@ -19,7 +19,7 @@ func TestShortActiveProviderName(t *testing.T) {
 	}{
 		{"deepseek_full_provider", "deepseek", "DeepSeek"},
 		{"glm_abbrev_provider", "glm", "GLM"},
-		{"glm_single_word", "glm", "GLM"},
+		{"kimi_strips_code", "kimi", "Kimi"},
 		{"ollama_strips_parens", "ollama", "Ollama"},
 		// Empty ActiveProvider+Backend → GetActiveProvider defaults to
 		// "glm", so the label reflects that. This documents the chain

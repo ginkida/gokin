@@ -12,17 +12,29 @@ import (
 // ── GenerateResultSummary ────────────────────────────────────────────────────
 
 func TestGenerateResultSummary_Read(t *testing.T) {
-	// Multiple lines — counts newlines
-	if got := GenerateResultSummary("read", "line1\nline2\nline3"); got != "2 lines" {
-		t.Errorf("read 3 lines (2 newlines): %q", got)
-	}
-	// Single line (no newlines) falls through to default ""
-	if got := GenerateResultSummary("read", "just one line"); got != "" {
-		t.Errorf("read 1 line (no newline): %q", got)
-	}
-	// Empty result
-	if got := GenerateResultSummary("read", ""); got != "" {
-		t.Errorf("read empty: %q", got)
+	for _, tc := range []struct {
+		result, want string
+	}{
+		{"line1\nline2\nline3", "3 lines"},
+		{"just one line", "1 line"},
+		{"(empty file)", "empty file"},
+		{"", ""},
+		{"1\tfirst\n2\tlast\n\n\n--- Related files in this package ---\nexample\n", "2 lines + previews"},
+		{"1\tfirst\n\n[Truncated: showed lines 1-1 (1 of 2 total). Use offset=2 to continue.]\n", "1 line · partial"},
+	} {
+		if got := GenerateResultSummary("read", tc.result); got != tc.want {
+			t.Errorf("feed summary %q, want %q", got, tc.want)
+		}
+		if got := toolOutcomeSummary("read", tc.result); got != tc.want {
+			t.Errorf("tool outcome %q, want %q", got, tc.want)
+		}
+		want := "file.go"
+		if tc.want != "" {
+			want += " (" + tc.want + ")"
+		}
+		if got := generateToolResultSummary("read", tc.result, "file.go"); got != want {
+			t.Errorf("detail summary %q, want %q", got, want)
+		}
 	}
 }
 

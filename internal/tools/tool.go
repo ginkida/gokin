@@ -9,6 +9,7 @@ import (
 	"google.golang.org/genai"
 
 	"gokin/internal/config"
+	"gokin/internal/format"
 	"gokin/internal/toolschema"
 )
 
@@ -82,6 +83,13 @@ type ToolResult struct {
 	// before the shell ran. It is private execution provenance.
 	completedBashProcess bool
 	detachedBashProcess  bool
+	// commandPhase tells the final outcome of a command which outlives its
+	// call from the results published before it.
+	commandPhase commandPhase
+	// startGeneration is the verification generation when an observed command
+	// was launched.
+	startGeneration int
+	startObserved   bool
 	// mutation is runtime provenance captured before result redaction and
 	// compaction. It is immutable and never exposed by ToMap or JSON encoding.
 	mutation *goMutationSnapshot
@@ -102,6 +110,8 @@ type ToolResult struct {
 	Success bool
 	// VerificationSkipped distinguishes a successful no-op from a real check.
 	VerificationSkipped bool
+	// TimedOut distinguishes an inner tool deadline from a failed assertion.
+	TimedOut bool `json:"-"`
 
 	// Execution metadata for user awareness
 	ExecutionSummary *ExecutionSummary // Summary of what was done
@@ -127,6 +137,18 @@ type ToolResult struct {
 	HookStopReason string
 	HookStopKind   string
 }
+
+type commandPhase uint8
+
+const (
+	commandReturned      commandPhase = iota // the call itself carries the outcome
+	commandRunning                           // no outcome yet
+	commandFinishedLater                     // the outcome arrived after the call
+)
+
+// StillRunning reports a successful start, which says nothing about how the
+// command will end.
+func (r ToolResult) StillRunning() bool { return r.commandPhase == commandRunning }
 
 // WorkDir identifies the executor's workspace at the time of the call.
 func (r ToolResult) WorkDir() string { return r.workDir }
@@ -156,6 +178,10 @@ func NewErrorResult(errMsg string) ToolResult {
 		Error:   errMsg,
 		Success: false,
 	}
+}
+
+func newTimeoutResult(message string) ToolResult {
+	return ToolResult{TimedOut: true, Error: message}
 }
 
 // NewPolicyBlockedResult creates a failed result carrying machine-readable
@@ -210,9 +236,10 @@ func (r ToolResult) ToMap() map[string]any {
 		// otherwise flood the model context — the field used to escape every
 		// compressor cap (review finding; per-tool caps like verify_code's are
 		// a tighter first line, this is the backstop for ALL tools).
-		result["error"] = truncateToolResultContent(r.Error, "")
+		const gap = "\n...[OUTPUT TRUNCATED]...\n"
+		result["error"] = format.ClipDiagnostic(r.Error, config.DefaultToolResultMaxChars, gap)
 		if r.Content != "" {
-			result["content"] = truncateToolResultContent(r.Content, "")
+			result["content"] = format.ClipDiagnostic(r.Content, config.DefaultToolResultMaxChars, gap)
 		}
 	}
 

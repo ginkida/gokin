@@ -255,8 +255,8 @@ func TestAutoResumeCompactionReattachesDroppedSkillResponse(t *testing.T) {
 
 	manager := newSkillBoundaryContextManager(t, session)
 	a := &App{contextManager: manager}
-	if removed := a.performAutoResumeCompaction(); removed <= 0 {
-		t.Fatalf("auto-resume compaction removed %d messages, want destructive compaction", removed)
+	if result := a.performAutoResumeCompaction(t.Context()); !result.Changed || result.Removed <= 0 {
+		t.Fatalf("expected compaction to reduce history, got %+v", result)
 	}
 	committed := session.GetHistory()
 	assertOneSkillBoundaryCarry(t, committed)

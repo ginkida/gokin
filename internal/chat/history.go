@@ -319,6 +319,34 @@ func SessionSnapshotPath(sessionID string) (string, error) {
 	return sessionJSONPath(dir, sessionID)
 }
 
+// LoadSessionUsage reads a single committed snapshot without restoring its
+// history, taking a writer lease, or materializing archived tool payloads.
+func (m *HistoryManager) LoadSessionUsage(sessionID, dir string) (SessionUsageReport, error) {
+	filename, err := SessionSnapshotPath(sessionID)
+	if err != nil {
+		return SessionUsageReport{}, err
+	}
+	data, err := readSessionSnapshot(filename)
+	if err != nil {
+		return SessionUsageReport{}, err
+	}
+	var snapshot struct {
+		ID      string          `json:"id"`
+		WorkDir string          `json:"work_dir"`
+		Usage   SDKSessionUsage `json:"sdk_usage"`
+	}
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return SessionUsageReport{}, fmt.Errorf("%w: %w", errSessionStateCorrupt, err)
+	}
+	if snapshot.ID != sessionID {
+		return SessionUsageReport{}, fmt.Errorf("%w: requested %q, file contains %q", errSessionIdentityMismatch, sessionID, snapshot.ID)
+	}
+	if !(SessionInfo{WorkDir: snapshot.WorkDir}).MatchesDirectory(dir) {
+		return SessionUsageReport{}, fmt.Errorf("session %q belongs to a different project", sessionID)
+	}
+	return snapshot.Usage.Report(sessionID), nil
+}
+
 // LoadFull loads a complete session state.
 func (m *HistoryManager) LoadFull(sessionID string) (*SessionState, error) {
 	filename, err := SessionSnapshotPath(sessionID)

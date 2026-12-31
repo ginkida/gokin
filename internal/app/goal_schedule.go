@@ -35,7 +35,10 @@ func goalCheckInInterval() time.Duration {
 }
 
 func retryableGoalError(err error) bool {
-	if err == nil || isAutomaticRetryUnsafe(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || tools.IsHookStopError(err) || client.IsTerminalProviderError(err) || client.IsRateLimitError(err) || unrecoverableGoalError(err) || errors.Is(err, ErrRequestCircuitOpen) {
+	if err == nil || isAutomaticRetryUnsafe(err) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		tools.IsHookStopError(err) || tools.IsPermissionStopError(err) || client.IsTerminalProviderError(err) ||
+		client.IsRateLimitError(err) || unrecoverableGoalError(err) || errors.Is(err, ErrRequestCircuitOpen) {
 		return false
 	}
 	return client.IsOverloadError(err) || client.IsRetryableError(err) || client.IsHTTPTimeout(err) || client.IsStreamIdleTimeout(err)

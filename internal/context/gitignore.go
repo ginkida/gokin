@@ -1,10 +1,16 @@
 package context
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"gokin/internal/fileutil"
 )
+
+// Git's own pointer, config and exclude files are far smaller than this.
+const maxGitMetadataBytes = 1 << 20
 
 // gokinGitignoreEntries are paths that should be git-ignored.
 var gokinGitignoreEntries = []string{
@@ -33,10 +39,18 @@ func EnsureGokinGitignore(workDir string) {
 	if commonDir == "" {
 		return
 	}
-	excludePath := filepath.Join(commonDir, "info", "exclude")
+	// A link here would send the write to a file outside the repository.
+	infoDir := filepath.Join(commonDir, "info")
+	if info, err := os.Lstat(infoDir); err == nil && !info.IsDir() {
+		return
+	}
+	excludePath := filepath.Join(infoDir, "exclude")
+	existing, err := fileutil.ReadRegularFile(excludePath, maxGitMetadataBytes)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return
+	}
 
 	tracked, _ := os.ReadFile(filepath.Join(workDir, ".gitignore"))
-	existing, _ := os.ReadFile(excludePath)
 	trackedLines := ignoreLines(string(tracked))
 	excludeLines := ignoreLines(string(existing))
 
@@ -50,7 +64,7 @@ func EnsureGokinGitignore(workDir string) {
 		return
 	}
 
-	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
+	if err := os.MkdirAll(infoDir, 0o755); err != nil {
 		return
 	}
 	f, err := os.OpenFile(excludePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
@@ -86,35 +100,68 @@ func ignoreLines(content string) map[string]bool {
 
 // gitCommonDir resolves the git directory that holds info/exclude for a
 // repository rooted at workDir, without spawning git. It handles a plain .git
-// directory and a linked worktree's `.git` file (gitdir: + commondir).
-// It returns "" when workDir is not a repository root.
+// directory and the `.git` file of a linked worktree or a submodule. That file
+// comes with the checkout, so the directory it names is used only when its own
+// metadata points back here. It returns "" for anything else.
 func gitCommonDir(workDir string) string {
+	workDir, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		return ""
+	}
 	dotGit := filepath.Join(workDir, ".git")
-	info, err := os.Stat(dotGit)
+	info, err := os.Lstat(dotGit)
 	if err != nil {
 		return ""
 	}
 	if info.IsDir() {
 		return dotGit
 	}
-	data, err := os.ReadFile(dotGit)
-	if err != nil {
-		return ""
-	}
-	gitDir, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir:")
+	pointer, ok := strings.CutPrefix(readGitMetadata(dotGit), "gitdir:")
 	if !ok {
 		return ""
 	}
-	gitDir = strings.TrimSpace(gitDir)
-	if !filepath.IsAbs(gitDir) {
-		gitDir = filepath.Join(workDir, gitDir)
+	gitDir := resolveGitPointer(workDir, pointer)
+	if gitDir == "" {
+		return ""
 	}
-	if common, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
-		c := strings.TrimSpace(string(common))
-		if !filepath.IsAbs(c) {
-			c = filepath.Join(gitDir, c)
+
+	// Linked worktree: <common>/worktrees/<name>/gitdir names this .git file.
+	if common := readGitMetadata(filepath.Join(gitDir, "commondir")); common != "" {
+		commonDir := resolveGitPointer(gitDir, common)
+		if commonDir == "" || filepath.Dir(gitDir) != filepath.Join(commonDir, "worktrees") ||
+			resolveGitPointer(gitDir, readGitMetadata(filepath.Join(gitDir, "gitdir"))) != dotGit {
+			return ""
 		}
-		return filepath.Clean(c)
+		return commonDir
 	}
-	return filepath.Clean(gitDir)
+
+	// Submodule: core.worktree in its config names this directory.
+	for _, line := range strings.Split(readGitMetadata(filepath.Join(gitDir, "config")), "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		if strings.EqualFold(strings.TrimSpace(key), "worktree") && resolveGitPointer(gitDir, strings.Trim(value, " \t\"")) == workDir {
+			return gitDir
+		}
+	}
+	return ""
+}
+
+func readGitMetadata(path string) string {
+	data, _ := fileutil.ReadRegularFile(path, maxGitMetadataBytes)
+	return strings.TrimSpace(string(data))
+}
+
+// resolveGitPointer returns the existing path a git pointer names, or "".
+func resolveGitPointer(base, pointer string) string {
+	pointer = strings.TrimSpace(pointer)
+	if pointer == "" {
+		return ""
+	}
+	if !filepath.IsAbs(pointer) {
+		pointer = filepath.Join(base, pointer)
+	}
+	resolved, err := filepath.EvalSymlinks(pointer)
+	if err != nil {
+		return ""
+	}
+	return resolved
 }

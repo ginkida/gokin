@@ -206,7 +206,7 @@ func (m *GitStatusModel) SetDiff(content string) {
 	if strings.TrimSpace(content) == "" {
 		content = "No diff available for this file"
 	}
-	m.diffViewport.SetContent(content)
+	m.diffViewport.SetContent(renderGitDiff(content))
 	m.diffViewport.GotoTop()
 }
 

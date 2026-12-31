@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -73,18 +74,46 @@ func (t *CheckImpactTool) secretPathValidator() *security.PathValidator {
 	return t.engine.pathValidator
 }
 
+// credentialContent reports a file whose content only an explicit call naming
+// it may return, judging a link by its own name and by what it opens.
+func credentialContent(path string, validator *security.PathValidator) bool {
+	if sensitive, _ := security.ClassifySensitivePath(path); sensitive {
+		return true
+	}
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
+	}
+	sensitive, _ := security.ClassifySensitivePath(path)
+	return sensitive || validator.IsSecretPath(path)
+}
+
+// pathBelow names path relative to the workspace when it lies there: the
+// workspace itself may be a skill or a worktree below .claude.
+func pathBelow(workDir, path string) string {
+	if root, err := filepath.EvalSymlinks(workDir); err == nil {
+		workDir = root
+	}
+	if rel, err := filepath.Rel(workDir, path); err == nil && filepath.IsLocal(rel) {
+		return rel
+	}
+	return path
+}
+
 // walkScopedFiles prunes credential subtrees before enumerating them. WalkDir
 // never descends into symlinked directories; a symlinked FILE is reported when
-// its target is a regular file outside every credential location (the glob
-// engine this replaced returned such files too). Glob matching is relative to
+// its target is a regular file inside the validator's directories that is
+// neither in a credential location nor credential-like (the target itself is
+// still reported under its own name). refused, which may be nil, gets the name
+// of every other matching link to a file, so a search never drops one silently.
+// Glob matching is relative to
 // the validated root so a pattern cannot introduce an unvalidated absolute or
 // parent directory.
 //
 // The walk starts at the pattern's static prefix ("src/**/*.go" walks src/) and
 // a pattern without "**" never descends deeper than it has segments, so a
 // root-level "*.go" reads one directory instead of the whole tree.
-func walkScopedFiles(root, pattern string, validator *security.PathValidator, visit func(string, fs.DirEntry) error) error {
-	slashPattern := filepath.ToSlash(pattern)
+func walkScopedFiles(root, pattern string, validator *security.PathValidator, visit func(string, fs.DirEntry) error, refused func(string)) error {
+	slashPattern := path.Clean(filepath.ToSlash(pattern)) // "./*.go" is "*.go"
 	if !doublestar.ValidatePattern(slashPattern) {
 		return doublestar.ErrBadPattern
 	}
@@ -95,33 +124,36 @@ func walkScopedFiles(root, pattern string, validator *security.PathValidator, vi
 			return nil
 		}
 	}
+	// A link inside the static prefix ("link/sub/*") is followed by the OS before
+	// WalkDir sees it, so the place the walk really starts needs the same check.
+	realRoot, err := filepath.EvalSymlinks(walkRoot)
+	if err != nil {
+		return nil
+	}
+	if !validator.Contains(realRoot) {
+		if refused != nil {
+			refused(walkRoot)
+		}
+		return nil
+	}
 	recursive := strings.Contains(slashPattern, "**")
 	segments := strings.Count(strings.Trim(slashPattern, "/"), "/") + 1
-	return filepath.WalkDir(walkRoot, func(path string, entry fs.DirEntry, err error) error {
+	return filepath.WalkDir(walkRoot, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if entry.IsDir() {
-			if validator.IsSecretPath(path) {
+			if rel, relErr := filepath.Rel(walkRoot, name); relErr != nil || validator.IsSecretPath(filepath.Join(realRoot, rel)) {
 				return filepath.SkipDir
 			}
-			if !recursive && path != walkRoot {
-				if rel, relErr := filepath.Rel(root, path); relErr == nil && strings.Count(filepath.ToSlash(rel), "/")+1 >= segments {
+			if !recursive && name != walkRoot {
+				if rel, relErr := filepath.Rel(root, name); relErr == nil && strings.Count(filepath.ToSlash(rel), "/")+1 >= segments {
 					return filepath.SkipDir
 				}
 			}
 			return nil
 		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			target, err := filepath.EvalSymlinks(path)
-			if err != nil || validator.IsSecretPath(target) {
-				return nil
-			}
-			if info, err := os.Stat(target); err != nil || !info.Mode().IsRegular() {
-				return nil
-			}
-		}
-		rel, err := filepath.Rel(root, path)
+		rel, err := filepath.Rel(root, name)
 		if err != nil {
 			return err
 		}
@@ -129,10 +161,25 @@ func walkScopedFiles(root, pattern string, validator *security.PathValidator, vi
 		if err != nil {
 			return err
 		}
-		if matched {
-			return visit(path, entry)
+		if !matched {
+			return nil
 		}
-		return nil
+		if entry.Type()&os.ModeSymlink != 0 {
+			target, err := filepath.EvalSymlinks(name)
+			if err != nil {
+				return nil
+			}
+			if info, err := os.Stat(target); err != nil || !info.Mode().IsRegular() {
+				return nil
+			}
+			if !validator.Contains(target) || credentialContent(target, validator) {
+				if refused != nil {
+					refused(name)
+				}
+				return nil
+			}
+		}
+		return visit(name, entry)
 	})
 }
 

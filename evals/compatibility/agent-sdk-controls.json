@@ -117,9 +117,10 @@
       "declared_type": "SDKControlGetContextUsageRequest",
       "direction": "host_to_cli",
       "status": "partial",
-      "notes": "Local SDK reports the effective model window, estimated current instructions, committed history, published built-in and visible MCP schemas, free space, compaction reserve and latest root response API usage. Summary and full both use estimates with no provider calls. Native full counting and per-file, per-agent, skill and message-part attribution remain open.",
+      "notes": "Local SDK reports the effective model window, estimated current instructions, committed history, published built-in and visible MCP schemas, free space, compaction reserve and latest root response API usage. Summary, full and headless /context use the same local estimate with no provider calls. Native full counting and per-file, per-agent, skill and message-part attribution remain open.",
       "evidence": [
         "internal/app/sdk_context_usage.go",
+        "internal/app/sdk_context_usage_test.go",
         "internal/client/context_footprint.go",
         "cmd/gokin/testdata/reference_agent_sdk_model.mjs",
         "cmd/gokin/testdata/reference_agent_sdk_mcp.mjs"
@@ -364,8 +365,14 @@
       "subtype": "get_task_output",
       "declared_type": "SDKControlGetTaskOutputRequest",
       "direction": "host_to_cli",
-      "status": "unsupported",
-      "notes": "No SDK control bridge. Existing native/slash-command functionality does not establish support for this wire subtype."
+      "status": "partial",
+      "notes": "The local SDK control reads up to 8 KiB of captured Bash output and returns the byte count and truncation flag without a model call. The completed tail is available after exact-session resume. Monitor tasks and remote hosts remain open.",
+      "evidence": [
+        "internal/app/sdk_task_output.go",
+        "internal/app/sdk_task_output_test.go",
+        "internal/tasks/sdk_output_test.go",
+        "cmd/gokin/testdata/reference_agent_sdk_task_output.mjs"
+      ]
     },
     {
       "subtype": "apply_flag_settings",

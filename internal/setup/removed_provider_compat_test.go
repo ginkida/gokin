@@ -10,8 +10,8 @@ import (
 )
 
 func TestSetupAfterRemovedProviderKeepsNewSelection(t *testing.T) {
-	for _, provider := range []string{"deepseek", "ollama"} {
-		for _, preset := range []string{"kimi", "creative"} {
+	for _, provider := range []string{"deepseek", "kimi", "ollama"} {
+		for _, preset := range []string{"minimax", "creative"} {
 			t.Run(provider+"/"+preset, func(t *testing.T) {
 				dir := t.TempDir()
 				t.Setenv("XDG_CONFIG_HOME", dir)
@@ -20,10 +20,10 @@ func TestSetupAfterRemovedProviderKeepsNewSelection(t *testing.T) {
 					t.Fatal(err)
 				}
 				raw := `api:
-  active_provider: kimi
-  backend: kimi
+  active_provider: minimax
+  backend: minimax
   api_key: removed-generic-key
-  kimi_key: removed-key
+  kimi_key: keep-kimi-key
   minimax_key: removed-key
   glm_key: keep-glm-key
   retry:
@@ -31,14 +31,14 @@ func TestSetupAfterRemovedProviderKeepsNewSelection(t *testing.T) {
       kimi: {http_timeout: 10s}
       minimax: {stream_idle_timeout: 30s}
 model:
-  provider: kimi
-  name: k3
-  preset: kimi
+  provider: minimax
+  name: MiniMax-M2.7
+  preset: minimax
   fallback_providers: [kimi, minimax, deepseek]
   custom_base_url: https://removed.example/anthropic
 future_setting: keep-me
 `
-				raw = strings.Replace(raw, "preset: kimi", "preset: "+preset, 1)
+				raw = strings.Replace(raw, "preset: minimax", "preset: "+preset, 1)
 				if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -46,7 +46,7 @@ future_setting: keep-me
 				if provider == "ollama" {
 					_, err = saveOllamaConfig("", "llama3.2", "")
 				} else {
-					_, err = saveProviderConfig(provider, "new-deepseek-key", "")
+					_, err = saveProviderConfig(provider, "new-"+provider+"-key", "")
 				}
 				if err != nil {
 					t.Fatal(err)
@@ -66,10 +66,13 @@ future_setting: keep-me
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, old := range []string{"kimi", "minimax", "removed-generic-key", "removed.example"} {
+				for _, old := range []string{"minimax", "removed-key", "removed-generic-key", "removed.example"} {
 					if strings.Contains(string(saved), old) {
 						t.Errorf("saved config retained %q: %s", old, saved)
 					}
+				}
+				if provider != "kimi" && cfg.API.KimiKey != "keep-kimi-key" {
+					t.Fatal("setup discarded Kimi credentials")
 				}
 				if !strings.Contains(string(saved), "keep-me") || cfg.API.GLMKey != "keep-glm-key" {
 					t.Fatal("setup clobbered unrelated settings")

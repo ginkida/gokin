@@ -98,6 +98,18 @@ func TestResultCheckpointNeverPublishesUnreadableOversizedRow(t *testing.T) {
 func TestRunResumesExactCheckpointPrefix(t *testing.T) {
 	root := t.TempDir()
 	manifestPath, fixturesRoot := writeEvalTestManifest(t, root)
+	manifest, err := LoadManifest(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The workspace copy holds a regular file here; the fixture is unchanged.
+	fixture := filepath.Join(fixturesRoot, manifest.Scenarios[0].Fixture)
+	if err := os.WriteFile(filepath.Join(fixture, "real.txt"), []byte("content\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real.txt", filepath.Join(fixture, "alias.txt")); err != nil {
+		t.Skipf("symlink fixture unavailable: %v", err)
+	}
 	seedOutput := filepath.Join(root, "seed.jsonl")
 	base := RunOptions{
 		ManifestPath: manifestPath,

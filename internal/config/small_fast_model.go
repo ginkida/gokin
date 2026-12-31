@@ -23,7 +23,7 @@ func SmallFastModel(provider, current string) (string, error) {
 		if model == "" {
 			continue
 		}
-		if len(model) > 1024 || !utf8.ValidString(model) || strings.IndexFunc(model, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		if !validModelID(model) {
 			return "", fmt.Errorf("%s must contain a full model ID without whitespace or control characters", key)
 		}
 		switch strings.ToLower(model) {
@@ -45,6 +45,9 @@ func SmallFastModel(provider, current string) (string, error) {
 	if provider == "glm" && GLMAlwaysOnReasoning(current) {
 		return GLMFlashModel, nil
 	}
+	if provider == "kimi" && KimiSupportsThinking(current) {
+		return KimiModelAlias(current, "haiku"), nil
+	}
 	if current == "" || strings.EqualFold(current, "haiku") {
 		return "", fmt.Errorf("no small fast model is configured for provider %q", provider)
 	}
@@ -57,20 +60,31 @@ func ResolveModelAlias(provider, current, selection string) (string, error) {
 	}
 	if provider == "deepseek" {
 		switch strings.ToLower(strings.TrimSpace(selection)) {
-		case "deepseek-chat", "deepseek-reasoner":
+		case "deepseek-chat", "deepseek-reasoner", "flash", "fast":
 			return "deepseek-flash", nil
+		case "pro", "strong":
+			return "deepseek-v4-pro", nil
 		}
 	}
 	if strings.EqualFold(strings.TrimSpace(selection), "haiku") {
 		return SmallFastModel(provider, current)
 	}
+	if provider == "kimi" {
+		return KimiModelAlias(current, selection), nil
+	}
 	return selection, nil
+}
+
+func validModelID(model string) bool {
+	return model != "" && len(model) <= 1024 && utf8.ValidString(model) && strings.IndexFunc(model, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+	}) < 0
 }
 
 // ValidateModelSelection checks an explicit provider-local model choice without
 // reading the default small-model environment preference.
 func ValidateModelSelection(provider, current, model string) error {
-	if model == "" || len(model) > 1024 || !utf8.ValidString(model) || strings.IndexFunc(model, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+	if !validModelID(model) {
 		return fmt.Errorf("model must be a full ID without whitespace or control characters")
 	}
 	if provider == "" || provider == "auto" {

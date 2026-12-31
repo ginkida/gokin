@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -14,7 +17,7 @@ jobs:
 
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
-          go-version: '1.25.13'
+          go-version: '1.26.12'
 
       - name: Download dependencies
         run: go mod download
@@ -80,7 +83,7 @@ jobs:
 
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
-          go-version: '1.25.13'
+          go-version: '1.26.12'
 
       - name: Verify Git for Windows
         run: git --version
@@ -105,16 +108,16 @@ jobs:
 
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
-          go-version: '1.25'
+          go-version: '1.26'
 
       - name: The guard must use the same toolchain spec as release.yml
         # Otherwise this job silently stops reproducing the release build.
         run: |
           set -euo pipefail
-          ci=$(grep -A2 'setup-go' .github/workflows/ci.yml | grep -m1 "go-version: '1.25'" || true)
+          ci=$(grep -A2 'setup-go' .github/workflows/ci.yml | grep -m1 "go-version: '1.26'" || true)
           rel=$(grep -m1 "go-version:" .github/workflows/release.yml | tr -d " '")
-          test -n "$ci" || { echo "ci.yml release-toolchain job no longer pins go-version: '1.25'"; exit 1; }
-          test "$rel" = "go-version:1.25" || {
+          test -n "$ci" || { echo "ci.yml release-toolchain job no longer pins go-version: '1.26'"; exit 1; }
+          test "$rel" = "go-version:1.26" || {
             echo "release.yml now uses $rel — update the release-toolchain job in ci.yml to match"; exit 1; }
 
       - name: Build under the release toolchain
@@ -123,7 +126,7 @@ jobs:
         # this guard would silently stop guarding.
         env:
           GOTOOLCHAIN: local
-        run: go build -o /dev/null ./cmd/gokin
+        run: go build -trimpath -o /dev/null ./cmd/gokin
 
   build:
     runs-on: ubuntu-latest
@@ -139,10 +142,10 @@ jobs:
 
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
-          go-version: '1.25.13'
+          go-version: '1.26.12'
 
       - name: Build
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-        run: go build -o gokin-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/gokin
+        run: go build -trimpath -o gokin-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/gokin

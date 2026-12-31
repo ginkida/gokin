@@ -50,6 +50,70 @@ type Check struct {
 	Evidence            string
 	Run                 func(context.Context) (tools.ToolResult, error)
 	VerificationSkipped bool
+	target              string
+	variant             string         // tells a retained check from its successor
+	args                map[string]any // dispatched input, which a hook may replace
+	wholeModule         bool           // covers every narrower check with the same key
+	goVet               bool           // its input depends on the files touched
+	requiredRecheck     bool
+	failedRewrite       string      // replacement input of the failure being rechecked
+	applies             func() bool // nil when the target cannot disappear
+}
+
+// checkInput identifies what a check runs. Options which only affect its
+// output or deadline cannot make a weaker check succeed.
+func checkInput(args map[string]any) string {
+	relevant := make(map[string]any, len(args))
+	for name, value := range args {
+		switch name {
+		case "description", "timeout_seconds", "verbose", "coverage":
+			continue
+		}
+		if value != nil && value != "" && value != false {
+			relevant[name] = value
+		}
+	}
+	encoded, err := json.Marshal(relevant)
+	if err != nil {
+		return fmt.Sprint(relevant)
+	}
+	return string(encoded)
+}
+
+// requiring ties a check to its project, which a later edit may remove.
+func (c Check) requiring(dir string, markers ...string) Check {
+	c.applies = projectExists(dir, markers...)
+	return c
+}
+
+func projectExists(dir string, markers ...string) func() bool {
+	var present []string
+	for _, marker := range markers {
+		if path := filepath.Join(dir, marker); fileExists(path) {
+			present = append(present, path)
+		}
+	}
+	return func() bool {
+		return dirExists(dir) && (len(present) == 0 || slices.ContainsFunc(present, fileExists))
+	}
+}
+
+// goTargetExists also requires Go files: the toolchain rejects a package or
+// module without any, although deleting them is a valid change.
+func goTargetExists(target doneGateTestTarget, usable func(string) bool) func() bool {
+	module := projectExists(target.Module, "go.mod")
+	return func() bool { return module() && usable(target.Path) }
+}
+
+func (c Check) key() string {
+	key := c.Name
+	if c.target != "" && c.target != "." {
+		key += "@" + c.target
+	}
+	if c.variant != "" {
+		key += " " + c.variant
+	}
+	return key
 }
 
 type Result struct {
@@ -60,14 +124,19 @@ type Result struct {
 	Error          string
 	PolicyBlock    *tools.PolicyBlock
 	Skipped        bool
+	TimedOut       bool
 	HookStopReason string
 	HookStopKind   string
 	stopErr        error
+	rewritten      string
+	recheck        bool
 }
 
 type doneGateTestTarget struct {
 	Path      string
 	Framework string
+	Module    string // owning Go module
+	Recursive bool   // the whole tree below Path, not one package
 }
 
 type Policy struct {
@@ -123,13 +192,16 @@ func BuildChecks(reg ToolGetter, workDir string, userMessage string, toolsUsed [
 	if verifyTarget, supported := doneGateVerifyCodeTarget(workDir, profile); supported {
 		verifyTool, ok := reg.Get("verify_code")
 		if ok {
+			target := relPathOrDot(workDir, verifyTarget)
+			label := doneGateCheckEvidence("verify_code", "")
+			if target != "." {
+				label += " " + target
+			}
 			checks = append(checks, Check{
 				Name:     "verify_code",
-				Evidence: doneGateCheckEvidence("verify_code", ""),
-				Run: func(ctx context.Context) (tools.ToolResult, error) {
-					return verifyTool.Execute(ctx, map[string]any{"path": verifyTarget})
-				},
-			})
+				target:   target,
+				Evidence: label,
+			}.running(verifyTool, map[string]any{"path": verifyTarget}).requiring(verifyTarget, "go.mod", "Cargo.toml", "package.json", "pyproject.toml", "requirements.txt", "setup.py"))
 			seen["verify_code"] = true
 		}
 	}
@@ -149,23 +221,35 @@ func BuildChecks(reg ToolGetter, workDir string, userMessage string, toolsUsed [
 			for _, tgt := range goVetTargets {
 				rel := relPathOrDot(workDir, tgt.Path)
 				name := "go_vet@" + rel
-				checks = appendUniqueDoneGateCheck(checks, seen, newBashCheckWithDir(
-					bashTool,
-					name,
-					tgt.Path,
-					"go vet .",
-				))
+				command, usable := "go vet .", dirHasGoFiles
+				if tgt.Recursive {
+					command, usable = "go vet ./...", treeHasGoFiles
+				}
+				check := newBashCheckWithDir(bashTool, name, tgt.Path, command)
+				check.applies, check.wholeModule, check.goVet = goTargetExists(tgt, usable), tgt.Recursive, true
+				checks = appendUniqueDoneGateCheck(checks, seen, check)
 			}
 		} else {
 			for _, moduleDir := range profile.GoModules {
 				name := "go_vet@" + relPathOrDot(workDir, moduleDir)
-				command := "go vet ./..."
-				checks = appendUniqueDoneGateCheck(checks, seen, newBashCheckWithDir(
+				command, evidence := "go vet ./...", doneGateCheckEvidence(name, "")
+				hasPackages := treeHasGoFiles(moduleDir)
+				if !hasPackages {
+					// Vet rejects a module without packages, build accepts it.
+					command, evidence = "go build ./...", "go build"
+				}
+				check := newBashCheckWithDir(
 					bashTool,
 					name,
 					moduleDir,
 					command,
-				))
+				).requiring(moduleDir, "go.mod")
+				check.Evidence, check.goVet = evidence, hasPackages
+				if hasPackages {
+					check.applies = goTargetExists(doneGateTestTarget{Path: moduleDir, Module: moduleDir}, treeHasGoFiles)
+					check.wholeModule = true
+				}
+				checks = appendUniqueDoneGateCheck(checks, seen, check)
 			}
 		}
 		for _, moduleDir := range profile.RustModules {
@@ -181,7 +265,7 @@ func BuildChecks(reg ToolGetter, workDir string, userMessage string, toolsUsed [
 				name,
 				moduleDir,
 				command,
-			))
+			).requiring(moduleDir, "Cargo.toml"))
 		}
 		for _, project := range profile.JavaProjects {
 			rel := relPathOrDot(workDir, project.Dir)
@@ -202,7 +286,7 @@ func BuildChecks(reg ToolGetter, workDir string, userMessage string, toolsUsed [
 				name,
 				project.Dir,
 				command,
-			))
+			).requiring(project.Dir, "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew"))
 		}
 		for _, moduleDir := range profile.CMakeProjects {
 			name := "cmake_configure@" + relPathOrDot(workDir, moduleDir)
@@ -217,7 +301,7 @@ func BuildChecks(reg ToolGetter, workDir string, userMessage string, toolsUsed [
 				name,
 				moduleDir,
 				command,
-			))
+			).requiring(moduleDir, "CMakeLists.txt"))
 		}
 		for _, moduleDir := range profile.BazelRoots {
 			// Skip bazel roots untouched this turn (mirrors the Rust/PHP
@@ -233,7 +317,7 @@ func BuildChecks(reg ToolGetter, workDir string, userMessage string, toolsUsed [
 				name,
 				moduleDir,
 				command,
-			))
+			).requiring(moduleDir, "BUILD.bazel", "WORKSPACE.bazel", "MODULE.bazel", "BUILD", "WORKSPACE"))
 		}
 		for _, moduleDir := range profile.MakeProjects {
 			name := "make_dry_run@" + relPathOrDot(workDir, moduleDir)
@@ -243,7 +327,7 @@ func BuildChecks(reg ToolGetter, workDir string, userMessage string, toolsUsed [
 				name,
 				moduleDir,
 				command,
-			)
+			).requiring(moduleDir, "Makefile", "makefile", "GNUmakefile")
 			check.VerificationSkipped = true
 			checks = appendUniqueDoneGateCheck(checks, seen, check)
 		}
@@ -256,38 +340,38 @@ func BuildChecks(reg ToolGetter, workDir string, userMessage string, toolsUsed [
 			rel := relPathOrDot(workDir, project.Dir)
 			if scriptName, _, ok := pickComposerScript(project.Scripts, "lint"); ok {
 				name := "php_lint@" + rel
-				command := "command -v composer >/dev/null 2>&1 || { echo 'composer not found — skipping'; exit 0; }; composer run --no-interaction --quiet " + shellQuote(scriptName)
+				command := requireCmd("composer", "composer run --no-interaction --quiet "+shellQuote(scriptName))
 				checks = appendUniqueDoneGateCheck(checks, seen, newBashCheckWithTimeout(
 					bashTool,
 					name,
 					project.Dir,
 					command,
 					DefaultCheckTimeout,
-				))
+				).requiring(project.Dir, "composer.json"))
 			}
 			if scriptName, _, ok := pickComposerScript(project.Scripts, "static"); ok {
 				name := "php_static@" + rel
-				command := "command -v composer >/dev/null 2>&1 || { echo 'composer not found — skipping'; exit 0; }; composer run --no-interaction --quiet " + shellQuote(scriptName)
+				command := requireCmd("composer", "composer run --no-interaction --quiet "+shellQuote(scriptName))
 				checks = appendUniqueDoneGateCheck(checks, seen, newBashCheckWithTimeout(
 					bashTool,
 					name,
 					project.Dir,
 					command,
 					DefaultCheckTimeout,
-				))
+				).requiring(project.Dir, "composer.json"))
 			}
 			if policy.Mode == "strict" || len(project.Scripts) == 0 {
 				name := "composer_validate@" + rel
 				// Probe composer existence first — skip if not installed (exit 127 is "not found").
 				// Use short timeout: validate is a fast local operation, no network needed.
-				command := "command -v composer >/dev/null 2>&1 || { echo 'composer not found in PATH — skipping'; exit 0; }; composer validate --no-interaction --strict"
+				command := requireCmd("composer", "composer validate --no-interaction --strict")
 				checks = appendUniqueDoneGateCheck(checks, seen, newBashCheckWithTimeout(
 					bashTool,
 					name,
 					project.Dir,
 					command,
 					doneGateValidateCheckTimeout,
-				))
+				).requiring(project.Dir, "composer.json"))
 			}
 		}
 		for _, project := range profile.NodeProjects {
@@ -305,7 +389,7 @@ func BuildChecks(reg ToolGetter, workDir string, userMessage string, toolsUsed [
 					name,
 					project.Dir,
 					command,
-				))
+				).requiring(project.Dir, "package.json"))
 			}
 			if scriptName, _, ok := pickNodeScript(project.Scripts, "typecheck"); ok {
 				name := "node_typecheck@" + relPathOrDot(workDir, project.Dir)
@@ -315,7 +399,7 @@ func BuildChecks(reg ToolGetter, workDir string, userMessage string, toolsUsed [
 					name,
 					project.Dir,
 					command,
-				))
+				).requiring(project.Dir, "package.json"))
 			}
 			if scriptName, scriptBody, ok := pickNodeScript(project.Scripts, "test"); ok && !isNoopNodeTestScript(scriptBody) {
 				name := "node_test@" + relPathOrDot(workDir, project.Dir)
@@ -325,7 +409,7 @@ func BuildChecks(reg ToolGetter, workDir string, userMessage string, toolsUsed [
 					name,
 					project.Dir,
 					command,
-				))
+				).requiring(project.Dir, "package.json"))
 			}
 
 			if policy.Mode == "strict" {
@@ -337,7 +421,7 @@ func BuildChecks(reg ToolGetter, workDir string, userMessage string, toolsUsed [
 						name,
 						project.Dir,
 						command,
-					))
+					).requiring(project.Dir, "package.json"))
 				}
 			}
 		}
@@ -357,7 +441,7 @@ func BuildChecks(reg ToolGetter, workDir string, userMessage string, toolsUsed [
 				name,
 				pythonRoot,
 				command,
-			))
+			).requiring(pythonRoot, "pyproject.toml", "requirements.txt", "setup.py"))
 		}
 
 		// Generic repository health checks (stack-agnostic). Anchored to the
@@ -384,16 +468,16 @@ func BuildChecks(reg ToolGetter, workDir string, userMessage string, toolsUsed [
 		if testsTool, ok := reg.Get("run_tests"); ok {
 			for _, target := range testTargets {
 				name := "run_tests@" + target.Framework + "@" + relPathOrDot(workDir, target.Path)
-				checks = appendUniqueDoneGateCheck(checks, seen, Check{
+				check := Check{
 					Name:     name,
 					Evidence: doneGateCheckEvidence(name, ""),
-					Run: func(ctx context.Context) (tools.ToolResult, error) {
-						return testsTool.Execute(ctx, map[string]any{
-							"path":      target.Path,
-							"framework": target.Framework,
-						})
-					},
-				})
+				}.running(testsTool, map[string]any{"path": target.Path, "framework": target.Framework})
+				if target.Framework == "go" {
+					check.applies = goTargetExists(target, treeHasGoFiles)
+				} else {
+					check = check.requiring(target.Path, "Cargo.toml", "pyproject.toml", "requirements.txt", "setup.py")
+				}
+				checks = appendUniqueDoneGateCheck(checks, seen, check)
 			}
 		}
 	}
@@ -598,13 +682,16 @@ func newBashCheck(bashTool tools.Tool, name, command string) Check {
 	return Check{
 		Name:     name,
 		Evidence: doneGateCheckEvidence(name, command),
-		Run: func(ctx context.Context) (tools.ToolResult, error) {
-			return bashTool.Execute(ctx, map[string]any{
-				"command":     command,
-				"description": "done-gate check: " + name,
-			})
-		},
-	}
+	}.running(bashTool, map[string]any{
+		"command":     command,
+		"description": "done-gate check: " + name,
+	})
+}
+
+func (c Check) running(tool tools.Tool, args map[string]any) Check {
+	c.args = args
+	c.Run = func(ctx context.Context) (tools.ToolResult, error) { return tool.Execute(ctx, args) }
+	return c
 }
 
 func newBashCheckWithDir(bashTool tools.Tool, name, dir, command string) Check {
@@ -644,19 +731,15 @@ func newBashCheckWithTimeout(bashTool tools.Tool, name, dir, command string, tim
 		// the shared bash session's persistent cwd.
 		wrapped = subshellCd(dir, command)
 	}
-	return Check{
-		Name:     name,
-		Evidence: doneGateCheckEvidence(name, wrapped),
-		Run: func(ctx context.Context) (tools.ToolResult, error) {
-			ctx = permission.ContextWithReadOnlyBashWrapper(ctx, wrapped, command)
-			checkCtx, cancel := context.WithTimeout(ctx, timeout)
-			defer cancel()
-			return bashTool.Execute(checkCtx, map[string]any{
-				"command":     wrapped,
-				"description": "done-gate check: " + name,
-			})
-		},
+	check := newBashCheck(bashTool, name, wrapped)
+	run := check.Run
+	check.Run = func(ctx context.Context) (tools.ToolResult, error) {
+		ctx = permission.ContextWithReadOnlyBashWrapper(ctx, wrapped, command)
+		checkCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return run(checkCtx)
 	}
+	return check
 }
 
 func RunChecks(ctx context.Context, checks []Check, checkTimeout time.Duration, onProgress func(current, total int, name string), onEvidence func(evidence string)) []Result {
@@ -672,71 +755,106 @@ func RunChecks(ctx context.Context, checks []Check, checkTimeout time.Duration, 
 		}
 		checkCtx = tools.ContextWithVerificationCheck(checkCtx)
 		result, err := check.Run(checkCtx)
-		timedOut := errors.Is(checkCtx.Err(), context.DeadlineExceeded)
+		timedOut := result.TimedOut || errors.Is(checkCtx.Err(), context.DeadlineExceeded) ||
+			errors.Is(err, context.DeadlineExceeded)
 		cancel()
 		status := "failed"
-		skipped := check.VerificationSkipped || result.VerificationSkipped || result.Success && strings.Contains(result.Content, "not found — skipping")
-		if command, ok := result.HookUpdatedInput["command"].(string); ok && !tools.IsVerificationCommand(command) {
-			skipped = true
+		// A command that ran and failed is a failure whether or not its success
+		// would have proved anything.
+		succeeded := result.Success && err == nil
+		notRun := succeeded && (result.StillRunning() || result.VerificationSkipped || strings.Contains(result.Content, "not found — skipping"))
+		// A hook's replacement may test less than the check it stands for, even
+		// when it is a build or test command itself.
+		rewritten := ""
+		if result.HookUpdatedInput != nil {
+			if input := checkInput(result.HookUpdatedInput); input != checkInput(check.args) {
+				rewritten = input
+			}
+		}
+		skipped := notRun || succeeded && (check.VerificationSkipped || rewritten != "")
+		// The same dry run or rewritten command that failed can clear its own
+		// failure. A different one, or none at all, cannot.
+		if check.requiredRecheck && (notRun || succeeded && rewritten != "" && rewritten != check.failedRewrite) {
+			result.Success = false
+			result.Error = "previously failing check was skipped during verification"
+			if !notRun {
+				result.Error = "previously failing check was replaced by a different one during verification"
+			}
 		}
 		switch {
 		case result.HookStopReason != "" || tools.IsHookStopError(err):
 			status = "not_run"
 		case result.PolicyBlock != nil:
 			status = "denied"
-		case skipped:
+		case skipped && result.Success:
 			status = "not_run"
 		case err == nil && result.Success && !timedOut:
 			status = "passed"
 		}
+		key := check.key()
 		if check.Name == "git_diff_check" || check.Name == "git_unmerged_paths" {
-			tools.RecordHeadlessInspectionCheck(ctx, check.Name, doneGateCheckDisplayName(check), status)
+			tools.RecordHeadlessInspectionCheck(ctx, key, doneGateCheckDisplayName(check), status)
 		} else {
-			tools.RecordHeadlessVerificationCheck(ctx, check.Name, doneGateCheckDisplayName(check), status)
+			tools.RecordHeadlessVerificationCheck(ctx, key, doneGateCheckDisplayName(check), status)
 		}
 		if result.HookStopReason != "" {
-			results = append(results, Result{Name: check.Name, DisplayName: doneGateCheckDisplayName(check),
+			results = append(results, Result{Name: key, DisplayName: doneGateCheckDisplayName(check),
 				Error: result.HookStopReason, HookStopReason: result.HookStopReason, HookStopKind: result.HookStopKind})
 			break
 		}
-		if tools.IsHookStopError(err) {
-			results = append(results, Result{Name: check.Name, DisplayName: doneGateCheckDisplayName(check),
+		if tools.IsHookStopError(err) || tools.IsPermissionStopError(err) {
+			results = append(results, Result{Name: key, DisplayName: doneGateCheckDisplayName(check),
 				Error: err.Error(), stopErr: err})
 			break
 		}
 		if err != nil {
 			errMsg := strings.TrimSpace(err.Error())
-			if timedOut {
+			if timedOut && checkTimeout > 0 {
 				errMsg = fmt.Sprintf("check timed out after %v", checkTimeout)
 			}
 			results = append(results, Result{
-				Name:        check.Name,
+				Name:        key,
 				DisplayName: doneGateCheckDisplayName(check),
 				Success:     false,
 				Error:       errMsg,
+				TimedOut:    timedOut,
+				PolicyBlock: result.PolicyBlock,
+				rewritten:   rewritten,
+				recheck:     check.requiredRecheck,
 			})
 			continue
 		}
 		content := strings.TrimSpace(result.Content)
 		errContent := strings.TrimSpace(result.Error)
 		if timedOut {
+			if errContent == "" {
+				errContent = "check timed out"
+				if checkTimeout > 0 {
+					errContent = fmt.Sprintf("check timed out after %v", checkTimeout)
+				}
+			}
 			results = append(results, Result{
-				Name:        check.Name,
+				Name:        key,
 				DisplayName: doneGateCheckDisplayName(check),
 				Success:     false,
 				Content:     content,
-				Error:       fmt.Sprintf("check timed out after %v", checkTimeout),
+				Error:       errContent,
+				TimedOut:    true,
+				rewritten:   rewritten,
+				recheck:     check.requiredRecheck,
 			})
 			continue
 		}
 		results = append(results, Result{
-			Name:        check.Name,
+			Name:        key,
 			DisplayName: doneGateCheckDisplayName(check),
 			Success:     result.Success,
 			Content:     content,
 			Error:       errContent,
 			PolicyBlock: result.PolicyBlock,
 			Skipped:     skipped,
+			rewritten:   rewritten,
+			recheck:     check.requiredRecheck,
 		})
 		if result.Success && !skipped {
 			if onEvidence != nil {
@@ -761,7 +879,8 @@ func StoppedError(results []Result) error {
 }
 
 // AllFailuresDenied distinguishes unavailable verification from broken code,
-// including interactive calls which have no headless permission state.
+// including interactive calls which have no headless permission state. It does
+// not excuse a check which failed before its recheck was denied.
 func AllFailuresDenied(results []Result) bool {
 	denied := false
 	for _, result := range results {
@@ -769,7 +888,7 @@ func AllFailuresDenied(results []Result) bool {
 			continue
 		}
 		block := result.PolicyBlock
-		if result.HookStopReason != "" || block == nil || block.Terminal ||
+		if result.recheck || result.HookStopReason != "" || block == nil || block.Terminal ||
 			(block.Kind != tools.PolicyBlockPermission && block.Kind != tools.PolicyBlockPlan) {
 			return false
 		}
@@ -804,7 +923,7 @@ func FormatFailedSummary(results []Result, limit int) string {
 			continue
 		}
 		name := ResultDisplayName(r)
-		if detail := compactDoneGateFailureDetail(r); detail != "" {
+		if detail := r.FailureDetail(); detail != "" {
 			items = append(items, fmt.Sprintf("%s (%s)", name, detail))
 		} else {
 			items = append(items, name)
@@ -897,6 +1016,13 @@ func IsMutationTool(toolName string) bool {
 	default:
 		return false
 	}
+}
+
+// ConfirmsMutation also recognizes an SSH download into workDir, which reports
+// the file it wrote. Other declared writes, like memory notes, are not code.
+func ConfirmsMutation(workDir, toolName string, result tools.ToolResult) bool {
+	return IsMutationTool(toolName) ||
+		toolName == "ssh" && len(NormalizeTouchedPaths(workDir, tools.WrittenPathsFromResult(result))) > 0
 }
 
 func ExtractTouchedPaths(args map[string]any) []string {
@@ -1360,6 +1486,9 @@ func runCommandWithTimeout(timeout time.Duration, name string, args ...string) (
 	cmd := exec.CommandContext(ctx, name, args...)
 	if name == "git" {
 		cmd = gitexec.CommandContext(ctx, args...)
+		if err := gitexec.SecureUnattended(ctx, cmd); err != nil {
+			return "", err
+		}
 	}
 	// Even local git probes can invoke helpers. Ensure a timeout cannot leave
 	// descendants holding locks or inherited pipes after the completion gate
@@ -1706,31 +1835,28 @@ func doneGateRunTestsTargets(profile Profile) []doneGateTestTarget {
 	}
 
 	targets := make([]doneGateTestTarget, 0, maxTargets)
-	appendTarget := func(path string, framework string) {
-		if len(targets) >= maxTargets || strings.TrimSpace(path) == "" {
+	appendTarget := func(target doneGateTestTarget) {
+		if len(targets) >= maxTargets || strings.TrimSpace(target.Path) == "" {
 			return
 		}
 		for _, existing := range targets {
-			if existing.Path == path && existing.Framework == framework {
+			if existing.Path == target.Path && existing.Framework == target.Framework {
 				return
 			}
 		}
-		targets = append(targets, doneGateTestTarget{
-			Path:      path,
-			Framework: framework,
-		})
+		targets = append(targets, target)
 	}
 	appendTargets := func(paths []string, framework string) {
 		for _, dir := range paths {
 			if len(targets) >= maxTargets {
 				return
 			}
-			appendTarget(dir, framework)
+			appendTarget(doneGateTestTarget{Path: dir, Framework: framework})
 		}
 	}
 
 	for _, target := range doneGateGoTestTargets(profile, maxTargets) {
-		appendTarget(target.Path, target.Framework)
+		appendTarget(target)
 	}
 	appendTargets(profile.RustModules, "cargo")
 	if profile.PythonTestsLikely {
@@ -1744,71 +1870,111 @@ func doneGateGoTestTargets(profile Profile, maxTargets int) []doneGateTestTarget
 	if maxTargets <= 0 || len(profile.GoModules) == 0 {
 		return nil
 	}
-	workDir := strings.TrimSpace(profile.WorkDir)
-	if workDir == "" {
-		return doneGateFrameworkTargets(profile.GoModules, "go", maxTargets)
-	}
-
-	var targets []doneGateTestTarget
-	add := func(path string) {
-		if len(targets) >= maxTargets || strings.TrimSpace(path) == "" {
-			return
+	// run_tests covers the whole tree below its path.
+	targets, emptied := touchedGoPackages(profile, treeHasGoFiles)
+	// The module-wide vet type-checks importers of a removed package, so its
+	// possibly slow full test run is only for a module with no other target.
+	for _, module := range emptied {
+		if !slices.ContainsFunc(targets, func(t doneGateTestTarget) bool { return t.Module == module.Path }) {
+			targets = append(targets, module)
 		}
-		path = filepath.Clean(path)
-		for _, existing := range targets {
-			if existing.Path == path {
-				return
+	}
+	if len(targets) == 0 {
+		for _, moduleDir := range profile.GoModules {
+			if treeHasGoFiles(moduleDir) {
+				targets = append(targets, doneGateTestTarget{Path: moduleDir, Framework: "go", Module: moduleDir})
 			}
 		}
-		targets = append(targets, doneGateTestTarget{Path: path, Framework: "go"})
 	}
+	return targets[:min(len(targets), maxTargets)]
+}
 
+// touchedGoPackages returns the touched package directories which are still
+// usable and, separately, the modules where a touched directory no longer is:
+// the caller checks those as a whole instead of a deleted package. A module
+// file affects every package, so its target is recursive.
+func touchedGoPackages(profile Profile, usable func(string) bool) (packages, emptied []doneGateTestTarget) {
+	workDir := strings.TrimSpace(profile.WorkDir)
+	if workDir == "" {
+		return nil, nil
+	}
+	seen := make(map[string]bool)
 	for _, touched := range profile.TouchedPaths {
 		if !doneGateTouchedPathSuggestsGoTest(touched) {
 			continue
 		}
-		absTouched := strings.TrimSpace(touched)
-		if absTouched == "" {
+		abs := strings.TrimSpace(touched)
+		if !filepath.IsAbs(abs) {
+			abs = filepath.Join(workDir, filepath.FromSlash(abs))
+		}
+		abs = filepath.Clean(abs)
+
+		module := ""
+		for _, dir := range profile.GoModules {
+			dir = filepath.Clean(dir)
+			if len(dir) > len(module) && pathWithinDir(dir, abs) {
+				module = dir
+			}
+		}
+		if module == "" {
 			continue
 		}
-		if !filepath.IsAbs(absTouched) {
-			absTouched = filepath.Join(workDir, filepath.FromSlash(absTouched))
+		dir := filepath.Dir(abs)
+		base := strings.ToLower(filepath.Base(abs))
+		moduleFile := base == "go.mod" || base == "go.sum"
+		if moduleFile {
+			dir = module
 		}
-		absTouched = filepath.Clean(absTouched)
-
-		for _, moduleDir := range profile.GoModules {
-			moduleDir = filepath.Clean(moduleDir)
-			if !pathWithinDir(moduleDir, absTouched) {
-				continue
+		if seen[dir] {
+			if i := slices.IndexFunc(packages, func(t doneGateTestTarget) bool { return t.Path == dir }); i >= 0 && moduleFile {
+				packages[i].Recursive = true
 			}
-			targetDir := filepath.Dir(absTouched)
-			base := strings.ToLower(filepath.Base(absTouched))
-			if base == "go.mod" || base == "go.sum" {
-				targetDir = moduleDir
-			}
-			add(targetDir)
-			break
+			continue
+		}
+		seen[dir] = true
+		if usable(dir) {
+			packages = append(packages, doneGateTestTarget{Path: dir, Framework: "go", Module: module, Recursive: moduleFile})
+		} else if treeHasGoFiles(module) &&
+			!slices.ContainsFunc(emptied, func(t doneGateTestTarget) bool { return t.Path == module }) {
+			emptied = append(emptied, doneGateTestTarget{Path: module, Framework: "go", Module: module, Recursive: true})
 		}
 	}
-
-	if len(targets) > 0 {
-		return targets
-	}
-	return doneGateFrameworkTargets(profile.GoModules, "go", maxTargets)
+	return packages, emptied
 }
 
-func doneGateFrameworkTargets(paths []string, framework string, maxTargets int) []doneGateTestTarget {
-	targets := make([]doneGateTestTarget, 0, maxTargets)
-	for _, path := range paths {
-		if len(targets) >= maxTargets {
-			break
+func dirHasGoFiles(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	return err == nil && slices.ContainsFunc(entries, isGoSource)
+}
+
+// treeHasGoFiles follows the ./... pattern: it stops at nested modules and
+// ignores the directories which the go command ignores.
+func treeHasGoFiles(root string) bool {
+	found := false
+	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
 		}
-		if strings.TrimSpace(path) == "" {
-			continue
+		if !entry.IsDir() {
+			if isGoSource(entry) {
+				found = true
+				return filepath.SkipAll
+			}
+			return nil
 		}
-		targets = append(targets, doneGateTestTarget{Path: path, Framework: framework})
-	}
-	return targets
+		name := entry.Name()
+		if path != root && (name == "vendor" || name == "testdata" || strings.HasPrefix(name, ".") ||
+			strings.HasPrefix(name, "_") || fileExists(filepath.Join(path, "go.mod"))) {
+			return filepath.SkipDir
+		}
+		return nil
+	})
+	return found
+}
+
+func isGoSource(entry fs.DirEntry) bool {
+	name := entry.Name()
+	return !entry.IsDir() && filepath.Ext(name) == ".go" && !strings.HasPrefix(name, ".") && !strings.HasPrefix(name, "_")
 }
 
 func doneGateTouchedPathSuggestsGoTest(path string) bool {
@@ -1846,58 +2012,34 @@ func moduleHasTouchedFile(moduleDir, workDir string, touchedPaths []string) bool
 }
 
 // doneGateGoVetTargets returns the directories that should receive
-// `go vet .` based on the files touched this turn. Mirrors
-// doneGateGoTestTargets — walks TouchedPaths, finds directory of each
-// *.go file, dedupes, caps at maxTargets. Falls back to empty list
-// (caller does module-wide vet) if nothing Go-like was touched.
+// `go vet .` based on the files touched this turn, capped at maxTargets, or
+// `go vet ./...` for a module that lost a touched package or changed its
+// go.mod: every importer must still compile. Those come first, as the limit
+// must not leave only packages. Falls back to an empty list (caller does
+// module-wide vet) if nothing Go-like was touched.
 func doneGateGoVetTargets(profile Profile, maxTargets int) []doneGateTestTarget {
-	if maxTargets <= 0 || len(profile.GoModules) == 0 || len(profile.TouchedPaths) == 0 {
+	if maxTargets <= 0 || len(profile.GoModules) == 0 {
 		return nil
 	}
-	workDir := strings.TrimSpace(profile.WorkDir)
-	if workDir == "" {
+	packages, targets := touchedGoPackages(profile, dirHasGoFiles)
+	slices.SortStableFunc(packages, func(a, b doneGateTestTarget) int {
+		switch {
+		case a.Recursive == b.Recursive:
+			return 0
+		case a.Recursive:
+			return -1
+		}
+		return 1
+	})
+	for _, pkg := range packages {
+		if !slices.ContainsFunc(targets, func(t doneGateTestTarget) bool { return t.Path == pkg.Path }) {
+			targets = append(targets, pkg)
+		}
+	}
+	if len(targets) == 0 {
 		return nil
 	}
-
-	var targets []doneGateTestTarget
-	seen := make(map[string]bool)
-	for _, touched := range profile.TouchedPaths {
-		if !doneGateTouchedPathSuggestsGoTest(touched) {
-			continue
-		}
-		abs := strings.TrimSpace(touched)
-		if abs == "" {
-			continue
-		}
-		if !filepath.IsAbs(abs) {
-			abs = filepath.Join(workDir, filepath.FromSlash(abs))
-		}
-		abs = filepath.Clean(abs)
-
-		for _, moduleDir := range profile.GoModules {
-			moduleDir = filepath.Clean(moduleDir)
-			if !pathWithinDir(moduleDir, abs) {
-				continue
-			}
-			// `go vet .` runs for the package in the current directory.
-			// For go.mod / go.sum changes, vet the whole module.
-			targetDir := filepath.Dir(abs)
-			base := strings.ToLower(filepath.Base(abs))
-			if base == "go.mod" || base == "go.sum" {
-				targetDir = moduleDir
-			}
-			if seen[targetDir] {
-				break
-			}
-			seen[targetDir] = true
-			targets = append(targets, doneGateTestTarget{Path: targetDir, Framework: "go"})
-			if len(targets) >= maxTargets {
-				return targets
-			}
-			break
-		}
-	}
-	return targets
+	return targets[:min(len(targets), maxTargets)]
 }
 
 func pathWithinDir(dir, path string) bool {
@@ -1986,8 +2128,7 @@ func doneGateCheckDisplayName(check Check) string {
 	if label == "" {
 		return "verification"
 	}
-	label = strings.ReplaceAll(label, "_", " ")
-	return label
+	return displayLabel(label)
 }
 
 func ResultDisplayName(result Result) string {
@@ -1998,6 +2139,11 @@ func ResultDisplayName(result Result) string {
 	if label == "" {
 		return "verification"
 	}
+	return displayLabel(label)
+}
+
+func displayLabel(label string) string {
+	label = strings.Join(strings.Fields(cleanDiagnostic(label)), " ")
 	return strings.ReplaceAll(label, "_", " ")
 }
 
@@ -2042,59 +2188,4 @@ func looksLikeCodingTask(msg string) bool {
 		}
 	}
 	return false
-}
-
-func BuildFixPrompt(userMessage string, failed []Result, attempt, max int) string {
-	var sb strings.Builder
-	sb.WriteString("The hard done-gate failed. Autonomously fix the code until checks pass.\n")
-	fmt.Fprintf(&sb, "Auto-fix attempt %d/%d.\n\n", attempt, max)
-	sb.WriteString("Original user task:\n")
-	sb.WriteString(userMessage)
-	sb.WriteString("\n\nFailed checks:\n")
-	for _, r := range failed {
-		fmt.Fprintf(&sb, "- %s failed.\n", ResultDisplayName(r))
-		if r.Error != "" {
-			sb.WriteString("  Error: ")
-			sb.WriteString(truncateDoneGateText(r.Error))
-			sb.WriteString("\n")
-		}
-		if r.Content != "" {
-			sb.WriteString("  Output: ")
-			sb.WriteString(truncateDoneGateText(r.Content))
-			sb.WriteString("\n")
-		}
-	}
-	sb.WriteString("\nRules:\n")
-	sb.WriteString("- Apply minimal deterministic fixes.\n")
-	sb.WriteString("- Do not ask the user for input.\n")
-	sb.WriteString("- After fixing, stop with a short summary of changes.\n")
-	return sb.String()
-}
-
-func truncateDoneGateText(s string) string {
-	s = strings.TrimSpace(s)
-	runes := []rune(s)
-	if len(runes) <= doneGateOutputLimit {
-		return s
-	}
-	return string(runes[:doneGateOutputLimit]) + "..."
-}
-
-func compactDoneGateFailureDetail(r Result) string {
-	raw := strings.TrimSpace(r.Error)
-	if raw == "" {
-		raw = strings.TrimSpace(r.Content)
-	}
-	if raw == "" {
-		return ""
-	}
-
-	raw = strings.Join(strings.Fields(raw), " ")
-	if raw == "" {
-		return ""
-	}
-	if runes := []rune(raw); len(runes) > 280 {
-		return string(runes[:280]) + "..."
-	}
-	return raw
 }

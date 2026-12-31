@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"gokin/internal/tools"
 )
 
 func TestPolicyEngine_New_CreatesAllBreakers(t *testing.T) {
@@ -65,6 +67,19 @@ func TestPolicyEngine_ExecuteRequest_PropagatesError(t *testing.T) {
 	err := p.ExecuteRequest(context.Background(), func() error { return want })
 	if !errors.Is(err, want) {
 		t.Errorf("err = %v, want wrap of %v", err, want)
+	}
+}
+
+func TestPolicyEngine_LocalStopsDoNotDisableProvider(t *testing.T) {
+	p := NewPolicyEngine()
+	for range 6 {
+		err := p.ExecuteRequest(t.Context(), func() error { return tools.ErrStrictPermissionDenied })
+		if !errors.Is(err, tools.ErrStrictPermissionDenied) {
+			t.Fatalf("wrong stop error: %v", err)
+		}
+	}
+	if err := p.ExecuteRequest(t.Context(), func() error { return nil }); err != nil {
+		t.Fatalf("provider unavailable after local denials: %v", err)
 	}
 }
 

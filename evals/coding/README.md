@@ -12,6 +12,62 @@ The manifest is intentionally provider-neutral. Each scenario describes:
 
 Use these cases when comparing model/provider changes, prompt changes, routing changes, or tool-policy changes.
 
+## Compare with Claude Code
+
+Run each agent against the same fixture set and trial count. Each run uses a
+fresh workspace. The Claude Code adapter uses its existing authentication,
+permits file edits and standard test commands, and takes an optional turn cap
+and estimated USD cap as positional arguments.
+
+```sh
+go build -o /tmp/gokin ./cmd/gokin
+
+/tmp/gokin eval run --scenario go_bugfix_targeted_test --repeat 3 \
+  --provider claude-code --model haiku \
+  --agent-command "sh '$(pwd)/evals/coding/scripts/run-claude-headless.sh' 20 0.15" \
+  --output .gokin/evals/claude-outcomes.jsonl
+
+GOKIN_BIN=/tmp/gokin /tmp/gokin eval run --scenario go_bugfix_targeted_test --repeat 3 \
+  --provider glm --model glm-5.3 \
+  --agent-command "sh '$(pwd)/evals/coding/scripts/run-gokin-headless.sh'" \
+  --output .gokin/evals/gokin-outcomes.jsonl
+
+/tmp/gokin eval compare-outcomes --scenario go_bugfix_targeted_test \
+  --baseline .gokin/evals/claude-outcomes.jsonl --input .gokin/evals/gokin-outcomes.jsonl \
+  --require-no-regressions
+```
+
+The command requires one profile per input and complete paired trials for the
+selected scenarios. It checks current fixture and scenario fingerprints,
+independent verification commands, specified answers, required edits, and
+protected files. Agent process failures such as authentication errors make the
+comparison unavailable. Use `--json` to record the outcomes for every pair.
+The comparison evaluates task outcomes using the recorded configurations and
+does not measure tool telemetry, permissions parity, or statistical
+equivalence. Keep CLI versions and settings alongside live results.
+
+## Real repository fixture
+
+The `real-repo.json` manifest includes a historical Gokin bug whose fix touches
+the shared headless receipt and its documentation. The preparation script
+exports the pinned pre-fix commit from the local Git history, then overlays the
+regression test from the fixing commit. It uses committed files and leaves
+the current checkout untouched.
+
+```sh
+fixtures=$(mktemp -d)
+sh evals/coding/scripts/prepare-real-repo.sh "$fixtures"
+go run ./cmd/gokin eval validate --manifest evals/coding/real-repo.json --fixtures "$fixtures"
+```
+
+Use `--manifest evals/coding/real-repo.json --fixtures "$fixtures"` for both
+agent runs and for `compare-outcomes`. Replace `go_bugfix_targeted_test` in the
+commands above with `gokin_headless_denial_receipt`. The result requires a
+change to `internal/app/headless.go` and `README.md`, a passing independent
+test, and unchanged verification fixtures.
+
+## Run Gokin evals
+
 Run a dry smoke pass:
 
 ```sh
@@ -177,6 +233,11 @@ write there; model-visible bash/REPL environments and subsequent verification
 commands do not receive it. Workspace `.gokin/execution_journal.jsonl` files
 are ignored by scoring, and reports aggregate efficiency only from results
 marked `trusted_runtime`.
+The runner captures `changed_files` when the agent exits, before verification
+commands run. Rows with `metadata.change_snapshot=post_agent` use this
+checkpoint for required edits, protected files and workspace invariants.
+Regenerate older acceptance artifacts to compare file-change metrics measured
+under the same rules.
 Result JSONL ingestion is also fail-closed: each record is bounded to 16 MiB,
 unknown fields, duplicate keys at any depth, trailing JSON values, invalid
 status/engine/trial provenance, impossible scores, and negative telemetry

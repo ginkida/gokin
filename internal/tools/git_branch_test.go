@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -134,6 +136,9 @@ func TestGitBranchTool_Execute_List(t *testing.T) {
 	if !result.Success {
 		t.Errorf("Execute() result.Success = false: %s", result.Error)
 	}
+	if !strings.HasPrefix(result.Content, "Branches (0), current: ") {
+		t.Errorf("empty branch list = %q", result.Content)
+	}
 }
 
 func TestGitBranchTool_Execute_CreateBranch(t *testing.T) {
@@ -230,6 +235,69 @@ func TestGitBranchTool_Execute_SwitchBranch(t *testing.T) {
 	}
 	if !result.Success {
 		t.Errorf("Execute() result.Success = false: %s", result.Error)
+	}
+}
+
+func TestGitBranchTool_Execute_SwitchRefAndPreserveDirtyPath(t *testing.T) {
+	workDir := newGitCommitTestRepo(t)
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = workDir
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %q: %v\n%s", args, err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(workDir, path), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const file = "draft.txt"
+	const draft = "uncommitted draft"
+	write(file, "initial")
+	git("add", "--", file)
+	git("commit", "-m", "Initial files")
+	ref := git("rev-parse", "--short", "HEAD")
+	git("remote", "add", "origin", filepath.Join(workDir, "unused-remote.git"))
+	git("update-ref", "refs/remotes/origin/review", "HEAD")
+
+	tool := NewGitBranchTool(workDir)
+	invoke := func(args map[string]any) ToolResult {
+		t.Helper()
+		result, err := tool.Execute(t.Context(), args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	write(file, draft)
+	for _, force := range []bool{false, true} {
+		if result := invoke(map[string]any{"action": "switch", "name": file, "force": force}); result.Success {
+			t.Fatalf("switch accepted a file path with force=%t: %+v", force, result)
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(workDir, file)); err != nil || string(data) != draft {
+		t.Fatalf("working copy after failed switch = %q, %v", data, err)
+	}
+	if result := invoke(map[string]any{"action": "switch", "name": "review"}); !result.Success ||
+		git("rev-parse", "--abbrev-ref", "@{upstream}") != "origin/review" {
+		t.Fatalf("switch did not establish the remote tracking branch: %+v", result)
+	}
+	wantHead := "HEAD detached at " + ref
+	if result := invoke(map[string]any{"action": "switch", "name": ref}); !result.Success || result.Content != wantHead {
+		t.Fatalf("switch to commit = %+v, want %q", result, wantHead)
+	}
+	if result := invoke(map[string]any{"action": "current"}); !result.Success || result.Content != wantHead {
+		t.Fatalf("current detached HEAD = %+v, want %q", result, wantHead)
+	}
+	if result := invoke(map[string]any{"action": "list", "all": true}); !result.Success ||
+		!strings.HasPrefix(result.Content, "Branches (3), current: "+wantHead+"\n") ||
+		!strings.Contains(result.Content, "origin/review "+ref) {
+		t.Fatalf("branches with detached HEAD = %+v", result)
 	}
 }
 

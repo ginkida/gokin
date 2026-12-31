@@ -1,7 +1,6 @@
 package client
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -14,22 +13,7 @@ import (
 func newDeepSeekProviderError(status int, retryAfter time.Duration, errType, message string) error {
 	lower := strings.ToLower(errType + " " + message)
 	if status == 0 {
-		switch strings.ToLower(errType) {
-		case "authentication_error":
-			status = http.StatusUnauthorized
-		case "permission_error":
-			status = http.StatusForbidden
-		case "insufficient_balance", "insufficient_balance_error":
-			status = http.StatusPaymentRequired
-		case "invalid_request_error":
-			status = http.StatusBadRequest
-		case "rate_limit_error":
-			status = http.StatusTooManyRequests
-		case "overloaded_error":
-			status = http.StatusServiceUnavailable
-		default:
-			status = http.StatusInternalServerError
-		}
+		status = messagesErrorStatus(errType)
 	}
 	terminal := func(code, hint string) error {
 		return &TerminalProviderError{Code: code, Status: status, Message: terminalProviderMessage(hint, message)}
@@ -49,21 +33,6 @@ func newDeepSeekProviderError(status int, retryAfter time.Duration, errType, mes
 }
 
 func newDeepSeekHTTPError(status int, retryAfter time.Duration, body []byte) error {
-	var payload struct {
-		Error struct {
-			Type    string          `json:"type"`
-			Message string          `json:"message"`
-			Code    json.RawMessage `json:"code"`
-		} `json:"error"`
-	}
-	_ = json.Unmarshal(body, &payload)
-	message := payload.Error.Message
-	if message == "" {
-		message = strings.TrimSpace(string(body))
-	}
-	errType := payload.Error.Type
-	if errType == "" && len(payload.Error.Code) > 0 {
-		errType = string(payload.Error.Code)
-	}
+	errType, message := parseMessagesError(body)
 	return newDeepSeekProviderError(status, retryAfter, errType, message)
 }

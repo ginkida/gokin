@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"bufio"
 	"os"
 	"path/filepath"
 	"strings"
@@ -99,21 +100,10 @@ func TestBuildSetupChoices_Ollama(t *testing.T) {
 // ignores GOKIN_API_KEY (we don't know which provider it belongs to) and
 // falls through to the interactive picker.
 func TestDetectEnvAPIKeys_LegacyGOKIN_APIKEY_Ignored(t *testing.T) {
-	// Clear every provider env var, then set ONLY the legacy one.
-	allKeyVars := []string{
-		"GOKIN_API_KEY",
-		"GOKIN_GLM_KEY", "GLM_API_KEY",
-		"GOKIN_DEEPSEEK_KEY", "DEEPSEEK_API_KEY",
-		"GOKIN_GLM_KEY", "GLM_API_KEY",
-		"GOKIN_DEEPSEEK_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY",
-		"GOKIN_OLLAMA_KEY", "OLLAMA_API_KEY",
-	}
-	for _, k := range allKeyVars {
-		t.Setenv(k, "")
-	}
+	clearSetupKeys(t)
 	t.Setenv("GOKIN_API_KEY", "test-key-123")
 
-	envVar, backend, key := detectEnvAPIKeys()
+	envVar, backend, key := detectEnvAPIKeys("")
 
 	if envVar != "" || backend != "" || key != "" {
 		t.Errorf("GOKIN_API_KEY alone must not be auto-claimed by any provider — got envVar=%q backend=%q key=%q", envVar, backend, key)
@@ -122,38 +112,11 @@ func TestDetectEnvAPIKeys_LegacyGOKIN_APIKEY_Ignored(t *testing.T) {
 
 // TestDetectEnvAPIKeys_ProviderSpecific verifies provider-specific env vars
 func TestDetectEnvAPIKeys_ProviderSpecific(t *testing.T) {
-	// Clear ALL provider env vars to avoid interference, then set only GLM
-	allKeyVars := []string{
-		"GOKIN_API_KEY",
-		"GOKIN_GEMINI_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
-		"GOKIN_ANTHROPIC_KEY", "ANTHROPIC_API_KEY",
-		"GOKIN_GLM_KEY", "GLM_API_KEY",
-		"GOKIN_DEEPSEEK_KEY", "DEEPSEEK_API_KEY",
-		"GOKIN_GLM_KEY", "GLM_API_KEY",
-		"GOKIN_DEEPSEEK_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY",
-		"GOKIN_OLLAMA_KEY", "OLLAMA_API_KEY",
-	}
-	originals := make(map[string]string, len(allKeyVars))
-	for _, k := range allKeyVars {
-		originals[k] = os.Getenv(k)
-	}
-	defer func() {
-		for k, v := range originals {
-			if v != "" {
-				os.Setenv(k, v)
-			} else {
-				os.Unsetenv(k)
-			}
-		}
-	}()
-	for _, k := range allKeyVars {
-		os.Unsetenv(k)
-	}
-
+	clearSetupKeys(t)
 	// Set only GLM
-	os.Setenv("GOKIN_GLM_KEY", "glm-test-key")
+	t.Setenv("GOKIN_GLM_KEY", "glm-test-key")
 
-	envVar, backend, key := detectEnvAPIKeys()
+	envVar, backend, key := detectEnvAPIKeys("")
 
 	if envVar != "GOKIN_GLM_KEY" {
 		t.Errorf("envVar = %q, want %q", envVar, "GOKIN_GLM_KEY")
@@ -168,38 +131,8 @@ func TestDetectEnvAPIKeys_ProviderSpecific(t *testing.T) {
 
 // TestDetectEnvAPIKeys_NoneFound verifies empty result when no keys present
 func TestDetectEnvAPIKeys_NoneFound(t *testing.T) {
-	// All env vars that detectEnvAPIKeys checks (legacy + all providers from registry)
-	allKeyVars := []string{
-		"GOKIN_API_KEY",
-		"GOKIN_GEMINI_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
-		"GOKIN_ANTHROPIC_KEY", "ANTHROPIC_API_KEY",
-		"GOKIN_GLM_KEY", "GLM_API_KEY",
-		"GOKIN_DEEPSEEK_KEY", "DEEPSEEK_API_KEY",
-		"GOKIN_GLM_KEY", "GLM_API_KEY",
-		"GOKIN_DEEPSEEK_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY",
-		"GOKIN_OLLAMA_KEY", "OLLAMA_API_KEY",
-	}
-
-	// Save and clear all
-	originals := make(map[string]string, len(allKeyVars))
-	for _, k := range allKeyVars {
-		originals[k] = os.Getenv(k)
-	}
-	defer func() {
-		for k, v := range originals {
-			if v != "" {
-				os.Setenv(k, v)
-			} else {
-				os.Unsetenv(k)
-			}
-		}
-	}()
-
-	for _, k := range allKeyVars {
-		os.Unsetenv(k)
-	}
-
-	envVar, backend, key := detectEnvAPIKeys()
+	clearSetupKeys(t)
+	envVar, backend, key := detectEnvAPIKeys("")
 
 	if envVar != "" {
 		t.Errorf("envVar = %q, want empty", envVar)
@@ -449,5 +382,206 @@ func TestValidateAPIKeyReal(t *testing.T) {
 				t.Logf("warning: %s validation succeeded with fake key", provider)
 			}
 		})
+	}
+}
+
+func clearSetupKeys(t *testing.T) {
+	t.Helper()
+	t.Setenv("GOKIN_API_KEY", "")
+	for _, p := range config.Providers {
+		for _, env := range p.EnvVars {
+			t.Setenv(env, "")
+		}
+	}
+}
+
+func TestHostedModelPicker(t *testing.T) {
+	withTempConfigDir(t)
+	for _, tc := range []struct{ provider, input, want string }{
+		{"kimi", "bad\n0\n4\n2\n", "k3.1-pro"},
+		{"kimi", "K3.1-Pro-Highspeed\n", "k3.1-pro-highspeed"},
+		{"kimi", "\n", config.DefaultKimiModel},
+		{"glm", "glm-5.4\n", "glm-5.4"},
+		{"deepseek", "deepseek-v4-pro\n", "deepseek-v4-pro"},
+	} {
+		var prompt strings.Builder
+		model, err := chooseHostedModel(bufio.NewReader(strings.NewReader(tc.input)), &prompt, config.GetProvider(tc.provider), "")
+		if err != nil || model != tc.want || strings.Contains(prompt.String(), "Legacy") {
+			t.Errorf("picked %q, %v for %q, want %q. Prompt: %s", model, err, tc.input, tc.want, prompt.String())
+		}
+		if tc.provider == "kimi" && (!strings.Contains(prompt.String(), "Plus up to 256K") || !strings.Contains(prompt.String(), "2x quota")) {
+			t.Errorf("missing plan advice: %s", prompt.String())
+		}
+	}
+}
+
+func TestKimiSetupPreservesChoiceAndEnvironmentCredential(t *testing.T) {
+	withTempConfigDir(t)
+	withStdinTerminal(t, false)
+	clearSetupKeys(t)
+	t.Setenv("GOKIN_SKIP_VALIDATION", "1")
+	t.Setenv("MOONSHOT_API_KEY", "developer-platform-key")
+	if env, _, _ := detectEnvAPIKeys(""); env != "" {
+		t.Fatal("developer platform key was used for Kimi Code")
+	}
+	if err := setupAPIKey(bufio.NewReader(strings.NewReader("saved-key-for-test\n2\n")), "kimi", ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOKIN_KIMI_KEY", "private-env-only-key")
+	if err := runSetupWizard(bufio.NewReader(strings.NewReader("y\n\n")), "", ""); err != nil {
+		t.Fatal(err)
+	}
+	raw := readConfigYAML(t)
+	if raw["api"].(map[string]any)["kimi_key"] != "saved-key-for-test" || raw["model"].(map[string]any)["name"] != config.KimiProModel {
+		t.Fatal("setup replaced a stored credential or reset the Kimi model")
+	}
+}
+
+func TestSetupWizardForExactKimiModel(t *testing.T) {
+	withTempConfigDir(t)
+	withStdinTerminal(t, false)
+	clearSetupKeys(t)
+	t.Setenv("GOKIN_SKIP_VALIDATION", "1")
+	t.Setenv("GOKIN_GLM_KEY", "other-provider-credential")
+	t.Setenv("GOKIN_KIMI_KEY", "private-env-key")
+	if err := runSetupWizard(bufio.NewReader(strings.NewReader("y\n")), "", "k3.1-pro"); err != nil {
+		t.Fatal(err)
+	}
+	raw := readConfigYAML(t)
+	api, model := raw["api"].(map[string]any), raw["model"].(map[string]any)
+	if api["active_provider"] != "kimi" || model["name"] != "k3.1-pro" || api["kimi_key"] != nil || api["glm_key"] != nil {
+		t.Fatal("setup saved unrelated credentials or the wrong provider")
+	}
+	if err := runSetupWizard(bufio.NewReader(strings.NewReader("")), "glm", "k3.1-pro"); err == nil || !strings.Contains(err.Error(), "gokin models") {
+		t.Errorf("foreign model was not rejected before setup: %v", err)
+	}
+}
+
+func TestWizardProviderMenuFitsAndAcceptsProviderNames(t *testing.T) {
+	withTempConfigDir(t)
+	withStdinTerminal(t, false)
+	clearSetupKeys(t)
+	t.Setenv("NO_COLOR", "1")
+	t.Setenv("GOKIN_SKIP_VALIDATION", "1")
+	const secret = "test-synthetic-credential"
+	var err error
+	output := captureStdout(t, func() {
+		input := bufio.NewReader(strings.NewReader("KIMI\n" + secret + "\n2\n"))
+		err = runSetupWizard(input, "", "")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	menu, _, found := strings.Cut(output, "Provider (1-")
+	if !found || strings.Count(menu, "\n") >= 24 || strings.ContainsAny(output, "\033\r") ||
+		strings.Contains(output, secret) {
+		t.Fatal("provider menu does not fit, leaked a credential or printed raw terminal controls")
+	}
+	for _, name := range []string{"GLM", "DeepSeek", "Kimi Code", "Ollama"} {
+		if !strings.Contains(menu, name) {
+			t.Errorf("missing %s in provider menu", name)
+		}
+	}
+	model := readConfigYAML(t)["model"].(map[string]any)
+	if model["name"] != config.KimiProModel || model["provider"] != "kimi" {
+		t.Fatal("provider name and model number did not select Kimi Pro")
+	}
+}
+
+func TestWizardExactOllamaModelIsPreservedAcrossServerChanges(t *testing.T) {
+	withTempConfigDir(t)
+	withStdinTerminal(t, false)
+	clearSetupKeys(t)
+	path, err := saveOllamaConfig("", "old", "http://127.0.0.1:8888")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := updateRawConfig(path, func(raw map[string]any) {
+		ensureMap(raw, "model")["custom_base_url"] = "http://127.0.0.1:9999"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ input, tag, endpoint string }{
+		{"local\nhttp://127.0.0.1:8765\n", "k3.1-pro", "http://127.0.0.1:8765"},
+		{"cloud\nsynthetic-test-key\n", "local/qwen3:14b", "https://ollama.com"},
+	} {
+		if err := runSetupWizard(bufio.NewReader(strings.NewReader(tc.input)), "ollama", tc.tag); err != nil {
+			t.Fatal(err)
+		}
+		raw := readConfigYAML(t)
+		model, api := raw["model"].(map[string]any), raw["api"].(map[string]any)
+		if model["name"] != tc.tag || model["provider"] != "ollama" ||
+			model["custom_base_url"] != nil || api["ollama_base_url"] != tc.endpoint {
+			t.Fatal("wizard ignored the explicit provider, tag or server")
+		}
+	}
+}
+
+func TestWizardOffersInstalledOllamaTags(t *testing.T) {
+	installed := []string{"deepseek-r1:8b", "team/coder:latest"}
+	for _, tc := range []struct{ input, want string }{
+		{"\n", installed[0]}, {"2\n", installed[1]}, {"other:7b\n", "other:7b"},
+	} {
+		got, err := chooseOllamaModel(bufio.NewReader(strings.NewReader(tc.input)), "", installed)
+		if err != nil || tc.want != got {
+			t.Errorf("selected %q, %v, want %q", got, err, tc.want)
+		}
+	}
+}
+
+func TestSetupKeepsLegacyKeyWithItsProviderWhenSectionsDisagree(t *testing.T) {
+	for _, tc := range []struct{ name, raw, owner string }{
+		{"api section owns the key", "api: {active_provider: glm, api_key: owned}\nmodel: {provider: ollama, name: 'local:latest'}\n", "glm"},
+		{"preset", "api: {active_provider: deepseek, api_key: owned}\nmodel: {preset: ollama}\n", "deepseek"},
+		{"built-in backend is not a choice", "api: {backend: glm, api_key: owned}\nmodel: {provider: deepseek}\n", "deepseek"},
+		{"existing label", "api: {active_provider: ollama, legacy_key_provider: glm, api_key: owned}\nmodel: {provider: ollama}\n", "glm"},
+	} {
+		for _, target := range []string{"ollama", "glm", "deepseek"} {
+			t.Run(tc.name+"/"+target, func(t *testing.T) {
+				dir := t.TempDir()
+				t.Setenv("HOME", dir)
+				t.Setenv("XDG_CONFIG_HOME", dir)
+				t.Setenv("GOKIN_SKIP_KEY_VALIDATION", "true")
+				for _, env := range []string{"GOKIN_API_KEY", "GOKIN_MODEL", "GOKIN_BACKEND"} {
+					t.Setenv(env, "")
+				}
+				for _, p := range config.Providers {
+					for _, env := range p.EnvVars {
+						t.Setenv(env, "")
+					}
+				}
+				t.Chdir(dir)
+				path := config.GetConfigPath()
+				if err := config.WriteConfigFile(path, []byte(tc.raw)); err != nil {
+					t.Fatal(err)
+				}
+				if target == "ollama" {
+					if _, err := saveOllamaConfig("", "local:latest", ""); err != nil {
+						t.Fatal(err)
+					}
+				} else if _, err := saveProviderConfig(target, "new-key", ""); err != nil {
+					t.Fatal(err)
+				}
+				cfg, err := config.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := config.NormalizeConfig(cfg); err != nil {
+					t.Fatal(err)
+				}
+				if cfg.Model.Provider != target {
+					t.Fatalf("provider = %q", cfg.Model.Provider)
+				}
+				for _, p := range []string{"glm", "deepseek"} {
+					want := ""
+					if p == tc.owner {
+						want = "owned"
+					}
+					if got := cfg.API.LegacyKeyFor(p); got != want {
+						t.Fatalf("%s received %q, want %q", p, got, want)
+					}
+				}
+			})
+		}
 	}
 }

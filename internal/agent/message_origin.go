@@ -6,6 +6,7 @@ import (
 
 	"gokin/internal/client"
 	"gokin/internal/hooks"
+	"gokin/internal/tools"
 )
 
 // agentMessageOrigin ties an SDK conversation to the original launch call.
@@ -17,7 +18,11 @@ type agentMessageOrigin struct {
 }
 
 func (a *Agent) withMessageOrigin(ctx context.Context, info hooks.RuntimeInfo) context.Context {
-	origin := agentMessageOrigin{SessionID: info.SessionID, ToolUseID: info.ToolUseID, ParentAgent: client.ObservedAgentID(ctx)}
+	toolUseID, _, _ := tools.SDKTaskInvocation(ctx)
+	if toolUseID == "" {
+		toolUseID = info.ToolUseID
+	}
+	origin := agentMessageOrigin{SessionID: info.SessionID, ToolUseID: toolUseID, ParentAgent: client.ObservedAgentID(ctx)}
 	a.stateMu.Lock()
 	if origin.SessionID != "" && a.messageOrigin.SessionID == origin.SessionID && a.messageOrigin.ToolUseID != "" {
 		origin = a.messageOrigin
@@ -25,7 +30,8 @@ func (a *Agent) withMessageOrigin(ctx context.Context, info hooks.RuntimeInfo) c
 		a.messageOrigin = origin
 	}
 	a.stateMu.Unlock()
-	return client.ContextWithMessageParent(ctx, a.ID, origin.ToolUseID, origin.ParentAgent)
+	ctx = client.ContextWithMessageParent(ctx, a.ID, origin.ToolUseID, origin.ParentAgent)
+	return client.ContextWithSubagentRetries(ctx, toolUseID, hooks.ClaudeAgentType(string(a.Type)))
 }
 
 func (a *Agent) retainInterruptedResponse(ctx context.Context, response *client.Response, output *strings.Builder) {

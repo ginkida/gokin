@@ -92,7 +92,7 @@ try {
     yield user('Request background resume.');
     await inputDone;
   }
-  const stream = query({ prompt: prompts(), options: { cwd, env, pathToClaudeCodeExecutable: binary,
+  const stream = query({ prompt: prompts(), options: { cwd, env, pathToClaudeCodeExecutable: binary, forwardSubagentText: true,
     allowedTools: ['Task', 'Agent', 'Read'],
     agents: { worker: { description: 'Fixture worker', prompt: 'Follow the assigned fixture prompt', tools: ['Read'] } },
     extraArgs: { config, 'base-url': `http://127.0.0.1:${server.address().port}`, 'no-plugins': null,
@@ -179,7 +179,7 @@ try {
   assert.equal(continued.parent_tool_use_id, 'stop-first');
   const saved = JSON.parse(execFileSync(binary, ['sessions', 'messages', results[0].session_id, '--delegated'],
     { cwd, env, encoding: 'utf8' }));
-  assert.deepEqual(saved.map(frame => frame.uuid), assistant.map(frame => frame.uuid));
+  assert.deepEqual(saved.filter(frame => frame.type === 'assistant').map(frame => frame.uuid), assistant.map(frame => frame.uuid));
   console.log(JSON.stringify({ stopTaskScoped: true, liveSet: true, reinitializeSnapshot: true,
     runIDOnResume: true, rootContinued: true, savedFrames: saved.length }));
 } finally {

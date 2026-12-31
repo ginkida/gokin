@@ -3,10 +3,12 @@ package app
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"gokin/internal/agent"
+	"gokin/internal/client"
 	"gokin/internal/config"
 	"gokin/internal/logging"
 	"gokin/internal/permission"
@@ -439,12 +441,27 @@ func (a *App) handlePlanProgressUpdate(progress *plan.ProgressUpdate) {
 	})
 }
 
+// handleOllamaList keeps server discovery off the Bubble Tea event loop.
+// Server errors can contain endpoint details. Only pass the outcome to the UI.
+func (a *App) handleOllamaList(requestID string) {
+	a.safeGo("ollama-list", func() {
+		// GetConfig returns a snapshot. For an explicit preview select Ollama
+		// only on that copy, dropping the active provider's gateway and key.
+		cfg := a.GetConfig()
+		if cfg != nil && cfg.ModelProvider() != "ollama" {
+			cfg.SelectProvider(config.GetProvider("ollama"))
+		}
+		tags, err := client.InstalledOllamaModels(a.ctx, cfg)
+		a.safeSendToProgram(ui.OllamaModelsMsg{RequestID: requestID, Tags: tags, Failed: err != nil})
+	})
+}
+
 // handleModelSelect is called by the TUI when the user selects a model. Client
 // reconstruction may perform network/provider setup, so it must not block the
 // Bubble Tea event loop that owns rendering and keyboard input.
-func (a *App) handleModelSelect(requestID, modelID string) {
+func (a *App) handleModelSelect(requestID, provider, modelID string) {
 	a.safeGo("model-selector-apply", func() {
-		result := a.applyModelSelection(modelID)
+		result := a.applyModelSelection(provider, modelID)
 		result.RequestID = requestID
 		a.safeSendToProgram(result)
 	})
@@ -453,7 +470,7 @@ func (a *App) handleModelSelect(requestID, modelID string) {
 // applyModelSelection transactionally switches models and returns the
 // authoritative active model. The selector stays on the old model until this
 // result arrives, so a failed client rebuild can never be presented as success.
-func (a *App) applyModelSelection(modelID string) ui.ModelSelectResultMsg {
+func (a *App) applyModelSelection(expectedProvider, modelID string) ui.ModelSelectResultMsg {
 	modelID = strings.TrimSpace(modelID)
 	result := ui.ModelSelectResultMsg{RequestedID: modelID}
 	if modelID == "" {
@@ -470,12 +487,34 @@ func (a *App) applyModelSelection(modelID string) ui.ModelSelectResultMsg {
 		return result
 	}
 
+	// This callback only applies same-provider picks. A stale entry from a
+	// previous menu must never switch providers without the session boundary
+	// used by /model and /provider.
+	provider := runtimeProviderForConfig(previous)
+	result.ModelID = previous.Model.Name
+	result.Message = "Model list changed. Reopen /model to select again, current model kept."
+	if provider != expectedProvider {
+		return result
+	}
+	if modelID != previous.Model.Name {
+		if provider == "ollama" {
+			// The tag could have disappeared, or the server changed since the
+			// picker opened. Check the snapshot's endpoint before committing it.
+			tags, err := client.InstalledOllamaModels(a.ctx, previous)
+			if err != nil {
+				result.Message = "Couldn’t reach Ollama to verify the selection · current model kept"
+				return result
+			}
+			if !slices.Contains(tags, modelID) {
+				return result
+			}
+		} else if info, ok := client.GetModelInfo(modelID); !ok || info.Provider != provider {
+			return result
+		}
+	}
 	candidate := previous.Clone()
-	candidate.Model.Name = modelID
-	candidate.Model.Provider = config.DetectProvider(modelID)
-	// Clear any stale model.preset so the explicit selection isn't reverted by
-	// MigrateConfig/NormalizeConfig on the ApplyConfig below.
-	candidate.Model.Preset = ""
+	candidate.Model.SelectName(modelID)
+	candidate.Model.Provider = provider
 
 	// Apply MaxOutputTokens from preset for new provider
 	if preset, ok := config.ModelPresets[candidate.Model.Provider]; ok {

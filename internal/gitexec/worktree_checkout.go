@@ -73,6 +73,9 @@ func RunWorktreeGit(ctx context.Context, dir string, args ...string) (string, er
 	cmd := CommandContext(ctx, args...)
 	cmd.Dir = dir
 	cmd.Env = PlanEnvironment()
+	if err := SecureUnattended(ctx, cmd); err != nil {
+		return "", err
+	}
 	return worktreeGitOutput(cmd)
 }
 

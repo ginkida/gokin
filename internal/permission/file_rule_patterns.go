@@ -80,16 +80,23 @@ func relativeFileRulesMatch(rules []FileToolRule, tool string, args map[string]a
 }
 
 func relativeFileRuleTargetMatches(rules []FileToolRule, target, root string) bool {
-	relative, err := filepath.Rel(root, target)
+	relative, err := filepath.Rel(foldPermissionPath(root), foldPermissionPath(target))
 	if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 		return false
 	}
 	relative = filepath.ToSlash(relative)
+	// An exclusion lifts a restriction, so like an allow it needs the exact path.
+	exact, _ := filepath.Rel(root, target)
+	exact = filepath.ToSlash(exact)
 	var targetIsDir *bool
-	for candidate := relative; candidate != "." && candidate != "/"; candidate = path.Dir(candidate) {
+	for candidate := relative; candidate != "." && candidate != "/"; candidate, exact = path.Dir(candidate), path.Dir(exact) {
 		restricted := false
 		for _, rule := range rules {
-			if matched, _ := doublestar.Match(rule.relative, candidate); matched {
+			pattern, name := foldPermissionPath(rule.relative), candidate
+			if rule.exclude {
+				pattern, name = rule.relative, exact
+			}
+			if matched, _ := doublestar.Match(pattern, name); matched {
 				if rule.directoryOnly && candidate == relative {
 					if targetIsDir == nil {
 						info, err := os.Stat(target)
@@ -113,7 +120,7 @@ func relativeFileRuleTargetMatches(rules []FileToolRule, target, root string) bo
 // Keep the existing conservative check for operations whose result or effect
 // may reach a restricted descendant of the supplied path.
 func relativeFileRuleCouldReachDescendant(rules []FileToolRule, target, root string) bool {
-	if target != root && !permissionPathWithin(target, root) {
+	if target != root && !permissionPathWithin(foldPermissionPath(target), foldPermissionPath(root)) {
 		return false
 	}
 	for _, rule := range rules {

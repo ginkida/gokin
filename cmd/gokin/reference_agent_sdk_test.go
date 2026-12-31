@@ -49,18 +49,24 @@ func TestOfficialAgentSDKTextCompatibility(t *testing.T) {
 		}
 		t.Logf("%s", out)
 	})
-	t.Run("delegated-transcript", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, node, filepath.Join("testdata", "reference_agent_sdk_delegated_transcript.mjs"))
-		cmd.Env = append(os.Environ(), "GOKIN_AGENT_SDK_REFERENCE="+root, "GOKIN_REFERENCE_BINARY="+binary)
-		out, err := cmd.CombinedOutput()
-		rejectOfficialSDKChildRace(t, out)
-		if err != nil {
-			t.Fatalf("official SDK delegated transcript: %v\n%s", err, out)
+	for _, mode := range []string{"forward", "default"} {
+		name := "delegated-transcript"
+		if mode == "default" {
+			name += "-default"
 		}
-		t.Logf("%s", out)
-	})
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, node, filepath.Join("testdata", "reference_agent_sdk_delegated_transcript.mjs"), mode)
+			cmd.Env = append(os.Environ(), "GOKIN_AGENT_SDK_REFERENCE="+root, "GOKIN_REFERENCE_BINARY="+binary)
+			out, err := cmd.CombinedOutput()
+			rejectOfficialSDKChildRace(t, out)
+			if err != nil {
+				t.Fatalf("official SDK delegated transcript: %v\n%s", err, out)
+			}
+			t.Logf("%s", out)
+		})
+	}
 	t.Run("aborted-transcript", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Second)
 		defer cancel()

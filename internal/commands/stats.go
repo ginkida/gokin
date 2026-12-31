@@ -59,7 +59,7 @@ func (c *StatsCommand) Execute(ctx context.Context, args []string, app AppInterf
 		fmt.Fprintf(&sb, "  Cache Created:    %s\n", formatNumber(int64(tokenStats.CacheCreationInputTokens)))
 	}
 	if tokenStats.InputTokens > 0 {
-		uncached := max(tokenStats.InputTokens-tokenStats.CacheReadInputTokens, 0)
+		uncached := max(tokenStats.InputTokens-tokenStats.CacheReadInputTokens-tokenStats.CacheCreationInputTokens, 0)
 		fmt.Fprintf(&sb, "  Uncached Input:   %s\n", formatNumber(int64(uncached)))
 		fmt.Fprintf(&sb, "  Prompt Cache Hit: %.1f%%\n",
 			100*float64(tokenStats.CacheReadInputTokens)/float64(tokenStats.InputTokens))
@@ -73,16 +73,8 @@ func (c *StatsCommand) Execute(ctx context.Context, args []string, app AppInterf
 	}
 	fmt.Fprintf(&sb, "  Total Tokens:     %s\n", formatNumber(int64(tokenStats.TotalTokens)))
 
-	// Calculate cost using per-model pricing from TokenCounter
-	totalCost := tokenStats.EstimatedCost
 	contextManager := app.GetContextManager()
-	if !tokenStats.CostTracked && contextManager != nil {
-		tc := contextManager.GetTokenCounter()
-		if tc != nil {
-			totalCost = tc.CalculateCostWithCache(tokenStats.InputTokens, tokenStats.OutputTokens, tokenStats.CacheReadInputTokens)
-		}
-	}
-	fmt.Fprintf(&sb, "  Est. Cost:       %s\n\n", appcontext.FormatCost(totalCost))
+	fmt.Fprintf(&sb, "  Est. Cost:       %s\n\n", sessionCostLabel(tokenStats, app))
 
 	// Model Info
 	sb.WriteString("Model\n")
@@ -92,9 +84,6 @@ func (c *StatsCommand) Execute(ctx context.Context, args []string, app AppInterf
 
 	// Context Info
 	sb.WriteString("Context\n")
-	if contextManager == nil {
-		contextManager = app.GetContextManager()
-	}
 	if contextManager != nil {
 		metrics := contextManager.GetMetrics()
 		summary := metrics.GetSummary()
@@ -322,4 +311,26 @@ func formatAuditLogLocation(cfg *config.Config) string {
 	fmt.Fprintf(&sb, "  Session files:   %d (kept %d days)\n", sessions, cfg.Audit.RetentionDays)
 	sb.WriteString("  Not readable from inside gokin — the files are JSON.\n\n")
 	return sb.String()
+}
+
+// A subscription quota has no published fixed per-token USD equivalent.
+// Do not reprice a mixed session at the last model's rate.
+func sessionCostLabel(stats TokenStats, app AppInterface) string {
+	if stats.CostIncomplete {
+		if stats.EstimatedCost > 0 {
+			return appcontext.FormatCost(stats.EstimatedCost) + " (partial)"
+		}
+		return "unavailable"
+	}
+	if stats.CostTracked {
+		return appcontext.FormatCost(stats.EstimatedCost)
+	}
+	if cm := app.GetContextManager(); cm != nil {
+		if tc := cm.GetTokenCounter(); tc != nil {
+			if cost, ok := tc.UsageCost(stats.InputTokens, stats.OutputTokens, stats.CacheReadInputTokens); ok {
+				return appcontext.FormatCost(cost)
+			}
+		}
+	}
+	return "unavailable"
 }

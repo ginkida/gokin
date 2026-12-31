@@ -99,10 +99,9 @@ func (a *App) accumulateScopedAgentResultUsage(result *agent.AgentResult) {
 	if a.totalCacheReadTokens > a.totalInputTokens {
 		a.totalInputTokens = a.totalCacheReadTokens
 	}
-	if costTracked {
-		a.totalEstimatedCost += cost
-		a.costTracked = true
-	}
+	a.totalEstimatedCost += cost
+	a.costIncomplete = a.costIncomplete || !costTracked
+	a.costTracked = costTracked && !a.costIncomplete
 
 	if a.headlessRunActive && a.headlessAgentUsageScopeOwner == a.headlessTerminal &&
 		!result.InvocationScope.IsZero() &&
@@ -112,8 +111,8 @@ func (a *App) accumulateScopedAgentResultUsage(result *agent.AgentResult) {
 		a.headlessInvocationUsage.CacheReadInputTokens += cacheRead
 		a.headlessInvocationUsage.TotalTokens =
 			a.headlessInvocationUsage.InputTokens + a.headlessInvocationUsage.OutputTokens
+		a.headlessInvocationCost.EstimatedUSD += cost
 		if costTracked {
-			a.headlessInvocationCost.EstimatedUSD += cost
 			a.headlessInvocationCost.Tracked = true
 		} else {
 			// This invocation contains usage for which no provider/model price is
@@ -132,21 +131,16 @@ func (a *App) agentResultCost(result *agent.AgentResult, input, output, cacheRea
 	}
 
 	provider := strings.ToLower(strings.TrimSpace(result.Provider))
-	var counter *appcontext.TokenCounter
-	switch {
-	case provider == "ollama":
-		counter = appcontext.NewTokenCounter(nil, result.Model, nil)
-	case strings.TrimSpace(result.Model) != "":
-		counter = appcontext.NewTokenCounter(nil, result.Model, nil)
-	case a != nil && a.contextManager != nil:
-		counter = a.contextManager.GetTokenCounter()
+	if result.CostIncomplete {
+		return max(result.EstimatedCost, 0), false
 	}
-	if counter == nil {
-		return 0, false
+	if provider != "" || strings.TrimSpace(result.Model) != "" {
+		return appcontext.UsageCost(provider, result.Model, input, output, cacheRead)
 	}
-	cost := counter.CalculateCostWithCache(input, output, cacheRead)
-	if provider == "ollama" {
-		cost = 0
+	if a != nil && a.contextManager != nil {
+		if counter := a.contextManager.GetTokenCounter(); counter != nil {
+			return counter.UsageCost(input, output, cacheRead)
+		}
 	}
-	return max(cost, 0), true
+	return 0, false
 }

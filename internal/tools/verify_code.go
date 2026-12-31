@@ -167,7 +167,8 @@ func (t *VerifyCodeTool) Execute(ctx context.Context, args map[string]any) (Tool
 		// compile-style "Verification failed" would send the model chasing a
 		// phantom build error. Match evals/runner.go's direct ctx.Err() check.
 		if verifyCtx.Err() == context.DeadlineExceeded {
-			return NewErrorResult(fmt.Sprintf("Verification timed out after %v (%s) — code may still be fine; the check ran out of its time budget", DefaultVerifyCodeTimeout, checkName)), nil
+			return newTimeoutResult(fmt.Sprintf("Verification timed out after %v (%s) — "+
+				"the check ran out of its time budget", DefaultVerifyCodeTimeout, checkName)), nil
 		}
 		if verifyCtx.Err() == context.Canceled {
 			return NewErrorResult(fmt.Sprintf("Verification cancelled before completion (%s)", checkName)), nil

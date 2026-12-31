@@ -2,8 +2,23 @@ package format
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
+
+// RelatedFilesHeader separates a file's numbered lines from optional sibling previews.
+const RelatedFilesHeader = "\n\n--- Related files in this package ---\n"
+
+// HasDistinctOutput avoids echoing the same diagnostics twice when a
+// verifier includes its complete output at the end of the error message.
+func HasDistinctOutput(message, output string) bool {
+	message, output = strings.TrimSpace(message), strings.TrimSpace(output)
+	if output == "" || message == output {
+		return false
+	}
+	prefix, found := strings.CutSuffix(message, output)
+	return !found || !strings.HasSuffix(prefix, "\n")
+}
 
 // Duration formats a duration in a human-readable way.
 func Duration(d time.Duration) string {

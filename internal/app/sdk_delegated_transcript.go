@@ -14,6 +14,7 @@ import (
 // Wait before the CLI releases the session writer and runs SessionEnd hooks.
 func (a *App) CloseSDKBackgroundTasks(ctx context.Context, stream *HeadlessStreamState) (err error) {
 	if stream != nil {
+		stream.background.trace.Phase("background_tasks_close")
 		defer func() {
 			err = errors.Join(err, stream.taskReports.failure())
 			if transcriptErr := stream.delegated.finish(false); transcriptErr != nil {

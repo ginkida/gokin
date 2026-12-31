@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -28,8 +29,13 @@ func TestProjectConfigCannotSelfAuthorizeTrustedWorkspace(t *testing.T) {
 		t.Fatalf("project changed user trust ledger: got %#v, want %#v",
 			cfg.Hooks.TrustedWorkspaces, want)
 	}
+	if cfg.Hooks.Enabled {
+		t.Fatal("an untrusted project enabled hooks")
+	}
+	cfg.Hooks.TrustedWorkspaces = []string{project}
+	loadProjectConfig(cfg)
 	if !cfg.Hooks.Enabled {
-		t.Fatal("ordinary project hook configuration was not merged")
+		t.Fatal("hook configuration of a trusted project was not merged")
 	}
 }
 
@@ -52,5 +58,53 @@ func TestProjectConfigCannotCreateTrustFromEmptyUserLedger(t *testing.T) {
 	loadProjectConfig(cfg)
 	if len(cfg.Hooks.TrustedWorkspaces) != 0 {
 		t.Fatalf("project self-authorized trust: %#v", cfg.Hooks.TrustedWorkspaces)
+	}
+}
+
+func TestCanonicalWorkspace_Empty(t *testing.T) {
+	got, err := canonicalWorkspace("")
+	if err != nil || got != "" {
+		t.Fatalf("canonicalWorkspace('') = (%q, %v), want ('', nil)", got, err)
+	}
+}
+
+func TestCanonicalWorkspace_Whitespace(t *testing.T) {
+	got, err := canonicalWorkspace("   ")
+	if err != nil || got != "" {
+		t.Fatalf("canonicalWorkspace('   ') = (%q, %v), want ('', nil)", got, err)
+	}
+}
+
+func TestCanonicalWorkspace_RelativePath(t *testing.T) {
+	got, err := canonicalWorkspace(".")
+	if err != nil {
+		t.Fatalf("canonicalWorkspace('.') error: %v", err)
+	}
+	if got == "" || !filepath.IsAbs(got) {
+		t.Fatalf("expected absolute path, got %q", got)
+	}
+}
+
+func TestCanonicalWorkspace_Tilde(t *testing.T) {
+	got, err := canonicalWorkspace("~/test")
+	if err != nil {
+		t.Fatalf("canonicalWorkspace('~/test') error: %v", err)
+	}
+	if got == "" {
+		t.Fatal("expected non-empty path for ~/test")
+	}
+	// Should not contain ~
+	if strings.Contains(got, "~") {
+		t.Fatalf("tilde should be expanded, got %q", got)
+	}
+}
+
+func TestCanonicalWorkspace_TildeOnly(t *testing.T) {
+	got, err := canonicalWorkspace("~")
+	if err != nil {
+		t.Fatalf("canonicalWorkspace('~') error: %v", err)
+	}
+	if got == "" {
+		t.Fatal("expected non-empty path for ~")
 	}
 }

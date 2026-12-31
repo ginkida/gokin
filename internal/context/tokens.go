@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ var DefaultModelLimits = map[string]TokenLimits{
 	// context window (Z.AI, Jun 2026); glm-5.1 and earlier 5.x stay at
 	// 200K. Output caps are 128K across the 5.x line; older GLM families
 	// differ per model.
+	"glm-5.4": {MaxInputTokens: 1000000, MaxOutputTokens: 131072},
 	"glm-5.3": {
 		MaxInputTokens:  1000000,
 		MaxOutputTokens: 131072,
@@ -90,10 +92,11 @@ var DefaultPricing = map[string]ModelPricing{
 	// in v0.78.30. CalculateCost would never look these up since model
 	// names don't reach this map for removed providers.
 
-	// Z.AI pay-as-you-go USD prices, verified 2026-10-08.
+	// Z.AI pay-as-you-go USD prices, https://docs.z.ai/guides/overview/pricing.
 	// Coding Plan subscription charges are separate from these estimates.
 	// Z.AI bills cache hits at roughly one fifth of normal input. Keep the
 	// cached rates explicit so /cost reflects provider-reported cache reads.
+	"glm-5.4":        {InputCostPer1M: 1.40, CachedInputCostPer1M: 0.26, OutputCostPer1M: 4.40},
 	"glm-5.3":        {InputCostPer1M: 1.40, CachedInputCostPer1M: 0.26, OutputCostPer1M: 4.40},
 	"glm-5.3-flash":  {InputCostPer1M: 0.15, CachedInputCostPer1M: 0.03, OutputCostPer1M: 0.50},
 	"glm-5.3-flashx": {InputCostPer1M: 0.37, CachedInputCostPer1M: 0.075, OutputCostPer1M: 1.25},
@@ -145,41 +148,22 @@ type cacheEntry struct {
 
 // TokenCounter handles token counting for context management.
 type TokenCounter struct {
-	client                   client.Client
-	model                    string
-	provider                 string
-	limits                   TokenLimits
-	maxInputTokensOverride   int
-	warningThresholdOverride float64
-	mu                       sync.RWMutex
-	cache                    map[string]*list.Element // content hash -> list element
-	lruList                  *list.List               // LRU list (front = most recent)
-	maxCache                 int
+	client   client.Client
+	model    string
+	provider string
+	limits   TokenLimits
+	settings config.ContextConfig
+	mu       sync.RWMutex
+	cache    map[string]*list.Element // content hash -> list element
+	lruList  *list.List               // LRU list (front = most recent)
+	maxCache int
 }
 
 // NewTokenCounter creates a new token counter.
 func NewTokenCounter(c client.Client, model string, cfg *config.ContextConfig) *TokenCounter {
-	limits := getModelLimits(model)
-
-	// Apply config overrides
-	if cfg != nil {
-		if cfg.MaxInputTokens > 0 {
-			limits.MaxInputTokens = cfg.MaxInputTokens
-		}
-		if cfg.WarningThreshold > 0 {
-			limits.WarningThreshold = cfg.WarningThreshold
-		}
-	}
-
-	// Default warning threshold if not set
-	if limits.WarningThreshold == 0 {
-		limits.WarningThreshold = 0.8
-	}
-
 	counter := &TokenCounter{
 		client:   c,
 		model:    model,
-		limits:   limits,
 		cache:    make(map[string]*list.Element),
 		lruList:  list.New(),
 		maxCache: 1000,
@@ -187,10 +171,7 @@ func NewTokenCounter(c client.Client, model string, cfg *config.ContextConfig) *
 	if identified, ok := c.(client.ProviderIdentity); ok {
 		counter.provider = strings.ToLower(strings.TrimSpace(identified.GetProvider()))
 	}
-	if cfg != nil {
-		counter.maxInputTokensOverride = cfg.MaxInputTokens
-		counter.warningThresholdOverride = cfg.WarningThreshold
-	}
+	counter.SetConfig(cfg)
 	return counter
 }
 
@@ -208,32 +189,51 @@ func (t *TokenCounter) SetClient(c client.Client) {
 	if c != nil {
 		t.model = c.GetModel()
 	}
-	t.limits = getModelLimits(t.model)
+	t.limits = GetProviderModelLimits(t.provider, t.model)
 	t.applyOverridesLocked()
 	t.cache = make(map[string]*list.Element)
 	t.lruList.Init()
+}
+
+// FollowServedModel refreshes the limits when the client now answers with
+// another model, for example after a fallback provider with a smaller window
+// took over. Counts cached for the previous model are dropped.
+func (t *TokenCounter) FollowServedModel() {
+	t.mu.RLock()
+	c, provider, model := t.client, t.provider, t.model
+	t.mu.RUnlock()
+	if c == nil {
+		return
+	}
+	served := ""
+	if identified, ok := c.(client.ProviderIdentity); ok {
+		served = strings.ToLower(strings.TrimSpace(identified.GetProvider()))
+	}
+	name := c.GetModel()
+	if name != "" && (served != provider || name != model) {
+		t.SetClient(c)
+	}
 }
 
 // SetConfig updates token-limit overrides without rebuilding the manager.
 func (t *TokenCounter) SetConfig(cfg *config.ContextConfig) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.maxInputTokensOverride = 0
-	t.warningThresholdOverride = 0
+	t.settings = config.ContextConfig{}
 	if cfg != nil {
-		t.maxInputTokensOverride = cfg.MaxInputTokens
-		t.warningThresholdOverride = cfg.WarningThreshold
+		t.settings = *cfg
+		t.settings.ModelWindows = maps.Clone(cfg.ModelWindows)
 	}
-	t.limits = getModelLimits(t.model)
+	t.limits = GetProviderModelLimits(t.provider, t.model)
 	t.applyOverridesLocked()
 }
 
 func (t *TokenCounter) applyOverridesLocked() {
-	if t.maxInputTokensOverride > 0 {
-		t.limits.MaxInputTokens = t.maxInputTokensOverride
+	if window := t.settings.InputWindow(t.provider, t.model); window > 0 {
+		t.limits.MaxInputTokens = window
 	}
-	if t.warningThresholdOverride > 0 {
-		t.limits.WarningThreshold = t.warningThresholdOverride
+	if t.settings.WarningThreshold > 0 {
+		t.limits.WarningThreshold = t.settings.WarningThreshold
 	}
 	if t.limits.WarningThreshold == 0 {
 		t.limits.WarningThreshold = 0.8
@@ -243,6 +243,26 @@ func (t *TokenCounter) applyOverridesLocked() {
 // GetModelLimits returns limits for a model, with fallback defaults.
 func GetModelLimits(model string) TokenLimits {
 	return getModelLimits(model)
+}
+
+// GetProviderModelLimits resolves model metadata before user overrides.
+// An Ollama alias may have the exact same name as a hosted model. Use local
+// profiles or the generic estimate, never a hosted plan's advertised window.
+func GetProviderModelLimits(provider, model string) TokenLimits {
+	if !strings.EqualFold(provider, "ollama") {
+		return getModelLimits(model)
+	}
+	limits := getModelLimits("")
+	limits.MaxOutputTokens = int(config.ModelPresets["ollama"].MaxOutputTokens)
+	profile := client.GetModelProfile(model)
+	switch profile.Family {
+	case "unknown", "glm", "deepseek", "kimi":
+		return limits
+	}
+	if profile.ContextWindow > 0 {
+		limits.MaxInputTokens = profile.ContextWindow
+	}
+	return limits
 }
 
 // getModelLimits returns limits for a model, with fallback defaults.
@@ -256,6 +276,11 @@ func getModelLimits(model string) TokenLimits {
 	// Exact match first
 	if limits, ok := DefaultModelLimits[model]; ok {
 		return limits
+	}
+	// K3 is too short for substring matching. Use the same ID boundaries
+	// and plan-dependent maximum windows as the CLI model profiles.
+	if profile := client.GetModelProfile(model); profile.Family == "kimi" {
+		return TokenLimits{MaxInputTokens: profile.ContextWindow, MaxOutputTokens: 65536}
 	}
 	// Fuzzy match: check if model name contains a known base name.
 	// Iterate keys longest-first so the most specific entry wins.
@@ -425,10 +450,35 @@ func (t *TokenCounter) CalculateCostWithCache(inputTokens, outputTokens, cacheRe
 	model := t.model
 	provider := t.provider
 	t.mu.RUnlock()
-	if provider == "ollama" {
+	if provider == "ollama" || provider == "kimi" || provider == "" && config.DetectKnownProviderFromModel(model) == "kimi" {
 		return 0
 	}
-	pricing := getPricing(model)
+	return calculateCost(getPricing(model), inputTokens, outputTokens, cacheReadTokens)
+}
+
+// UsageCost reports only a known tariff. Kimi Code consumes subscription quota,
+// which has no fixed USD/token conversion. Local Ollama is a known zero.
+func UsageCost(provider, model string, input, output, cacheRead int) (float64, bool) {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "ollama":
+		return 0, true
+	case "kimi":
+		return 0, false
+	}
+	if !HasKnownPricing(model) {
+		return 0, false
+	}
+	return calculateCost(getPricing(model), input, output, cacheRead), true
+}
+
+func (t *TokenCounter) UsageCost(input, output, cacheRead int) (float64, bool) {
+	t.mu.RLock()
+	provider, model := t.provider, t.model
+	t.mu.RUnlock()
+	return UsageCost(provider, model, input, output, cacheRead)
+}
+
+func calculateCost(pricing ModelPricing, inputTokens, outputTokens, cacheReadTokens int) float64 {
 	cacheReadTokens = min(max(cacheReadTokens, 0), max(inputTokens, 0))
 	uncachedInputTokens := max(inputTokens-cacheReadTokens, 0)
 	cachedRate := pricing.CachedInputCostPer1M
@@ -740,9 +790,15 @@ func EstimateTokensWithType(text string, contentType ContentType) int {
 func EstimateContentsTokens(contents []*genai.Content) int {
 	total := 0
 	for _, content := range contents {
+		if content == nil {
+			continue
+		}
 		// Role overhead
 		total += 4
 		for _, part := range content.Parts {
+			if part == nil {
+				continue
+			}
 			if part.Text != "" {
 				total += EstimateTokens(part.Text)
 			}

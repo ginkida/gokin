@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"strings"
 
+	"gokin/internal/gitexec"
 	"gokin/internal/security"
 
 	"google.golang.org/genai"
@@ -130,6 +131,9 @@ func (t *GitLogTool) Execute(ctx context.Context, args map[string]any) (ToolResu
 
 	cmd := newProcessGroupCommand(ctx, "git", cmdArgs...)
 	cmd.Dir = t.workDir
+	if err := gitexec.SecureUnattended(ctx, cmd); err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
 
 	output, err := cmd.Output()
 	if err != nil {

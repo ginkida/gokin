@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"unicode"
 
 	"gokin/internal/securefs"
 )
@@ -251,6 +252,12 @@ func (v *PathValidator) ValidateDir(path string) (string, error) {
 	return absPath, nil
 }
 
+// Contains reports whether an absolute, resolved path is inside the allowed
+// directories. Walkers use it for link targets they resolved themselves.
+func (v *PathValidator) Contains(resolved string) bool {
+	return v.isAllowed(resolved)
+}
+
 // isAllowed checks if the path is within allowed directories.
 func (v *PathValidator) isAllowed(absPath string) bool {
 	// If no restrictions, allow all (use with caution)
@@ -285,8 +292,9 @@ func pathWithin(target, base string) bool {
 		return false
 	}
 
-	// If relative path starts with "..", target is outside base
-	if strings.HasPrefix(rel, "..") {
+	// A leading ".." component leaves base; a name such as "..key" does not, and
+	// must not slip past a deny list built on this check.
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return false
 	}
 
@@ -341,21 +349,38 @@ func (v *PathValidator) checkSymlink(path string) error {
 	return nil
 }
 
+// isGitDirName reports whether a path component names the .git entry on any
+// filesystem gokin may run on. macOS and Windows open .GIT as .git, HFS+ also
+// ignores zero-width characters, and Windows drops trailing dots and spaces and
+// answers to the short name git~1. EvalSymlinks normalizes none of this on macOS.
+func isGitDirName(component string) bool {
+	component = strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, component)
+	if stream := strings.IndexByte(component, ':'); stream >= 0 {
+		component = component[:stream] // NTFS stream: .git::$INDEX_ALLOCATION
+	}
+	component = strings.TrimRight(component, ". ")
+	return strings.EqualFold(component, ".git") || strings.EqualFold(component, "git~1")
+}
+
 // IsBlockedWritePath returns an error if the resolved path points to a location
 // that must never be written to by tools. The .git/ directory contains hooks,
 // config, and attributes that can execute arbitrary code on git operations.
 func IsBlockedWritePath(path string) error {
 	cleanPath := filepath.Clean(path)
-	sep := string(filepath.Separator)
-	gitComponent := sep + ".git" + sep
-	gitSuffix := sep + ".git"
 	// Block paths inside .git/ (hooks, config, attributes — all can execute code)
 	// and the .git entry itself (in worktrees it's a file with gitdir: redirect
 	// that can point to a directory with malicious hooks).
-	if strings.Contains(cleanPath, gitComponent) || strings.HasSuffix(cleanPath, gitSuffix) {
-		return fmt.Errorf("writing to .git/ directory is blocked for security reasons")
+	for component := range strings.SplitSeq(filepath.ToSlash(cleanPath), "/") {
+		if isGitDirName(component) {
+			return fmt.Errorf("writing to .git/ directory is blocked for security reasons")
+		}
 	}
-	if dir, err := securefs.WorktreeOwnerStorageDir(); err == nil && pathWithin(cleanPath, dir) {
+	if dir, err := securefs.WorktreeOwnerStorageDir(); err == nil && pathWithin(denyPathKey(cleanPath), denyPathKey(dir)) {
 		return fmt.Errorf("writing to the worktree owner store is blocked")
 	}
 	return nil
@@ -369,16 +394,17 @@ func IsBlockedWritePath(path string) error {
 // Writes still require the normal per-tool permissions and IsBlockedWritePath.
 func IsGrantableDir(resolvedDir string) error {
 	clean := filepath.Clean(resolvedDir)
+	key := denyPathKey(clean)
 
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		for _, canonicalHome := range resolveSecretPaths([]string{home}) {
-			if pathWithin(canonicalHome, clean) {
+			if pathWithin(denyPathKey(canonicalHome), key) {
 				return fmt.Errorf("refusing to grant your home directory (or a parent of it); grant the specific subdirectory, or copy the file into the workspace")
 			}
 		}
 	}
 	// Filesystem / volume root is too broad to ever grant.
-	if clean == string(filepath.Separator) || clean == filepath.VolumeName(clean)+string(filepath.Separator) {
+	if key == string(filepath.Separator) || clean == filepath.VolumeName(clean)+string(filepath.Separator) {
 		return fmt.Errorf("refusing to grant access to the filesystem root")
 	}
 
@@ -390,7 +416,7 @@ func IsGrantableDir(resolvedDir string) error {
 	// OS system directories.
 	systemDirs := []string{"/etc", "/sys", "/proc", "/dev", "/boot", "/var/run"}
 	for _, d := range systemDirs {
-		if withinBlockedDir(clean, d) {
+		if withinBlockedDir(key, d) {
 			return fmt.Errorf("refusing to grant access to system directory %s", d)
 		}
 	}

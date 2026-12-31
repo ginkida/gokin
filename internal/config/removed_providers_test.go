@@ -14,17 +14,13 @@ import (
 
 func TestRemovedProviderMigration(t *testing.T) {
 	for _, raw := range []string{
-		"api: {active_provider: kimi}",
+		"api: {active_provider: minimax}",
 		"api: {backend: minimax}",
-		"model: {provider: kimi}",
-		"model: {name: k3}",
-		"model: {name: moonshot-v1-128k}",
+		"model: {provider: minimax}",
 		"api: {active_provider: ' MINIMAX '}",
-		"model: {name: kimi-for-coding-highspeed}",
 		"model: {name: MiniMax-M2.7}",
-		"api: {kimi_key: old-key}",
 		"api: {minimax_key: old-key}",
-		"model: {preset: kimi}",
+		"model: {preset: minimax}",
 	} {
 		t.Run(raw, func(t *testing.T) {
 			cfg := DefaultConfig()
@@ -51,10 +47,10 @@ func TestRemovedProviderMigrationLoadAndWarning(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	path := filepath.Join(dir, "config.yaml")
 	raw := `api:
-  active_provider: kimi
+  active_provider: minimax
   backend: minimax
   api_key: never-send-this-to-glm
-  kimi_key: discarded
+  kimi_key: preserved-kimi-key
   minimax_key: discarded
   glm_key: valid-glm-key
   retry:
@@ -62,9 +58,9 @@ func TestRemovedProviderMigrationLoadAndWarning(t *testing.T) {
       kimi: {http_timeout: 10s}
       minimax: {stream_idle_timeout: 30s}
 model:
-  provider: kimi
-  name: k3
-  preset: kimi
+  provider: minimax
+  name: MiniMax-M2.7
+  preset: minimax
   custom_base_url: https://removed.example/anthropic
   fallback_providers: [kimi, minimax, deepseek]
 unknown_future_key: accepted
@@ -86,21 +82,21 @@ unknown_future_key: accepted
 	if cfg.API.APIKey != "" || cfg.Model.CustomBaseURL != "" || cfg.API.GLMKey != "valid-glm-key" {
 		t.Fatal("removed endpoint/key retained or GLM key lost")
 	}
-	if len(cfg.API.Retry.Providers) != 0 || !reflect.DeepEqual(cfg.Model.FallbackProviders, []string{"deepseek"}) {
+	if len(cfg.API.Retry.Providers) != 1 || cfg.API.Retry.Providers["kimi"].HTTPTimeout == 0 || !reflect.DeepEqual(cfg.Model.FallbackProviders, []string{"kimi", "deepseek"}) {
 		t.Fatal("removed retry/fallback configuration retained")
 	}
 	if err := yaml.Unmarshal([]byte("model: {provider: minimax}"), cfg); err != nil {
 		t.Fatal(err)
 	}
 	MigrateConfig(cfg)
-	if strings.Count(output.String(), "providers were removed") != 1 {
+	if strings.Count(output.String(), "MiniMax was removed") != 1 {
 		t.Fatalf("want one warning, got %s", &output)
 	}
 	serialized, err := yaml.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(serialized), "kimi") || strings.Contains(string(serialized), "minimax") {
+	if !strings.Contains(string(serialized), "preserved-kimi-key") || strings.Contains(string(serialized), "minimax") {
 		t.Fatalf("removed settings saved again: %s", serialized)
 	}
 }
@@ -133,7 +129,7 @@ func TestRemovedProviderAuxiliarySettingsKeepOllama(t *testing.T) {
 	cfg.API.OllamaKey = "remote-ollama-key"
 	cfg.Model.Provider, cfg.Model.Name = "ollama", "llama3.2"
 	cfg.Model.CustomBaseURL = "http://127.0.0.1:11434"
-	cfg.Model.FallbackProviders = []string{"kimi", "deepseek"}
+	cfg.Model.FallbackProviders = []string{"minimax", "kimi", "deepseek"}
 	cfg.API.Retry.Providers = map[string]ProviderRetryConfig{"minimax": {}}
 	MigrateConfig(cfg)
 	if err := NormalizeConfig(cfg); err != nil {
@@ -142,7 +138,7 @@ func TestRemovedProviderAuxiliarySettingsKeepOllama(t *testing.T) {
 	if cfg.API.GetActiveProvider() != "ollama" || cfg.Model.Provider != "ollama" || cfg.Model.Name != "llama3.2" || cfg.Model.CustomBaseURL != "http://127.0.0.1:11434" || cfg.API.OllamaKey != "remote-ollama-key" {
 		t.Fatalf("obsolete auxiliary settings changed Ollama: provider=%q model=%+v", cfg.API.GetActiveProvider(), cfg.Model)
 	}
-	if !reflect.DeepEqual(cfg.Model.FallbackProviders, []string{"deepseek"}) || len(cfg.API.Retry.Providers) != 0 {
+	if !reflect.DeepEqual(cfg.Model.FallbackProviders, []string{"kimi", "deepseek"}) || len(cfg.API.Retry.Providers) != 0 {
 		t.Fatal("removed auxiliary settings retained")
 	}
 }

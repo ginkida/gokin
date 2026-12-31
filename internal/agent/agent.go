@@ -25,6 +25,7 @@ import (
 	"gokin/internal/memory"
 	"gokin/internal/permission"
 	"gokin/internal/pinned"
+	"gokin/internal/security"
 	"gokin/internal/skills"
 	"gokin/internal/tools"
 	"gokin/internal/toolschema"
@@ -228,6 +229,9 @@ type Agent struct {
 	usageCacheReadTokens int
 	usageEstimatedCost   float64
 	usageCostTracked     bool
+	usageCostIncomplete  bool
+	runToolUses          int
+	runLastTool          string
 
 	// pendingSteers holds steering messages (e.g. MetaAgent stuck-interventions)
 	// queued from another goroutine, drained into history at the top of each loop
@@ -334,6 +338,8 @@ func (a *Agent) GetContextHealth() ContextHealth {
 	a.stateMu.RUnlock()
 
 	if counter != nil {
+		counter.FollowServedModel()
+		h.MaxTokens = counter.GetLimits().MaxInputTokens
 		// This used to run on context.Background(): no deadline and no
 		// cancellation, on a path that fires from the live rate-limit response
 		// callback. Nothing else bounded it — the shared HTTP client carries no
@@ -485,7 +491,7 @@ func NewAgent(agentType AgentType, c client.Client, baseRegistry tools.ToolRegis
 
 	// Initialize context management tools if config provided
 	if ctxCfg != nil {
-		agent.tokenCounter = ctxmgr.NewTokenCounter(agent.client, agent.Model, ctxCfg)
+		agent.tokenCounter = ctxmgr.NewTokenCounter(agent.client, servedModelName(agent.client, agent.Model), ctxCfg)
 		agent.summarizer = ctxmgr.NewSummarizer(agent.client)
 		agent.compactor = ctxmgr.NewResultCompactor(ctxCfg.ToolResultMaxChars)
 	}
@@ -696,7 +702,7 @@ func NewAgentWithDynamicType(dynType *DynamicAgentType, c client.Client, baseReg
 
 	// Initialize context management
 	if ctxCfg != nil {
-		agent.tokenCounter = ctxmgr.NewTokenCounter(agent.client, agent.Model, ctxCfg)
+		agent.tokenCounter = ctxmgr.NewTokenCounter(agent.client, servedModelName(agent.client, agent.Model), ctxCfg)
 		agent.summarizer = ctxmgr.NewSummarizer(agent.client)
 		agent.compactor = ctxmgr.NewResultCompactor(ctxCfg.ToolResultMaxChars)
 	}
@@ -1459,11 +1465,35 @@ func resolveAgentModelName(c client.Client, name string) (string, error) {
 	if strings.EqualFold(strings.TrimSpace(name), "haiku") {
 		return client.ResolveSmallFastModel(c)
 	}
-	model := mapModelName(name)
-	if model == "" {
-		model = c.GetModel()
+	if name == "" {
+		return c.GetModel(), nil
 	}
-	return model, nil
+	if identity, ok := c.(client.ProviderIdentity); ok {
+		provider := identity.GetProvider()
+		switch provider {
+		case "ollama":
+			// No portable mapping exists from a tier to an installed local tag.
+			switch strings.ToLower(name) {
+			case "flash", "fast", "pro", "strong", "sonnet", "opus":
+				return c.GetModel(), nil
+			}
+			return name, nil
+		case "deepseek", "kimi":
+			return config.ResolveModelAlias(provider, c.GetModel(), name)
+		}
+	}
+	return mapModelName(name), nil
+}
+
+// servedModelName is the model that will answer. The requested name may be
+// empty (inherit) or a tier alias, and neither has context limits of its own.
+func servedModelName(c client.Client, requested string) string {
+	if c != nil {
+		if name := c.GetModel(); name != "" {
+			return name
+		}
+	}
+	return requested
 }
 
 // generateAgentID creates a unique identifier for an agent.
@@ -1615,6 +1645,11 @@ func (a *Agent) Run(ctx context.Context, prompt string) (*AgentResult, error) {
 		ctx = client.ContextWithMessageObserver(ctx, nil)
 	} else {
 		ctx = a.withMessageOrigin(ctx, info)
+		if _, _, batch := tools.SDKTaskInvocation(ctx); batch {
+			var finishBatch func()
+			ctx, finishBatch = client.BeginMessageBatch(ctx)
+			defer finishBatch()
+		}
 		if ctx.Value(backgroundTaskObserverKey{}) != nil {
 			reports := &backgroundReportInbox{}
 			ctx = context.WithValue(ctx, backgroundReportInboxKey{}, reports)
@@ -1694,7 +1729,8 @@ func (a *Agent) Run(ctx context.Context, prompt string) (*AgentResult, error) {
 	a.usageOutputTokens = 0
 	a.usageCacheReadTokens = 0
 	a.usageEstimatedCost = 0
-	a.usageCostTracked = false
+	a.usageCostTracked, a.usageCostIncomplete = false, false
+	a.runToolUses, a.runLastTool = 0, ""
 	a.runPolicyBlock = nil
 	hasHistory := len(a.history) > 0
 	if a.originalPrompt == "" {
@@ -1746,7 +1782,7 @@ func (a *Agent) Run(ctx context.Context, prompt string) (*AgentResult, error) {
 		if len(a.history) == 0 {
 			a.history = []*genai.Content{
 				genai.NewContentFromText(systemPrompt, genai.RoleUser),
-				genai.NewContentFromText("I understand. I'll help with the task using only my allowed tools.", genai.RoleModel),
+				genai.NewContentFromText(client.AgentSystemPromptAck, genai.RoleModel),
 			}
 		}
 		a.stateMu.Unlock()
@@ -1814,7 +1850,7 @@ func (a *Agent) Run(ctx context.Context, prompt string) (*AgentResult, error) {
 		result.OutputTokens = a.usageOutputTokens
 		result.CacheReadInputTokens = a.usageCacheReadTokens
 		result.EstimatedCost = a.usageEstimatedCost
-		result.CostTracked = a.usageCostTracked
+		result.CostTracked, result.CostIncomplete = a.usageCostTracked, a.usageCostIncomplete
 		a.stateMu.Unlock()
 		result.MutatingToolCalls = a.MutatingToolCount()
 		result.StatefulToolAttempts = a.StatefulToolAttemptCount()
@@ -1854,7 +1890,7 @@ func (a *Agent) Run(ctx context.Context, prompt string) (*AgentResult, error) {
 	result.OutputTokens = a.usageOutputTokens
 	result.CacheReadInputTokens = a.usageCacheReadTokens
 	result.EstimatedCost = a.usageEstimatedCost
-	result.CostTracked = a.usageCostTracked
+	result.CostTracked, result.CostIncomplete = a.usageCostTracked, a.usageCostIncomplete
 	a.stateMu.Unlock()
 	result.MutatingToolCalls = a.MutatingToolCount()
 	result.StatefulToolAttempts = a.StatefulToolAttemptCount()
@@ -3150,6 +3186,9 @@ func (a *Agent) executeLoop(ctx context.Context, prompt string, output *strings.
 	a.stateMu.Lock()
 	a.history = append(a.history, userContent)
 	a.stateMu.Unlock()
+	if _, submitted, _ := tools.SDKTaskInvocation(ctx); submitted != "" {
+		client.ObserveSubagentPrompt(ctx, submitted)
+	}
 
 	// Update progress
 	a.SetProgress(1, a.maxTurns, "Processing request")
@@ -3210,7 +3249,7 @@ func (a *Agent) executeLoop(ctx context.Context, prompt string, output *strings.
 	repeatedPlanRecoveries := 0 // Per-category budget: max 2
 	noProgressRecoveries := 0   // Per-category budget: max 2
 	verifyNudged := false       // verify-before-done nudge fires at most once
-	doneGateFixes := 0
+	var doneGateFixes donegate.RepairState
 	stopHookContinued := false
 	doneGateCheckedAtGen := -1
 	claimCorrectionInjected := false
@@ -3595,12 +3634,13 @@ func (a *Agent) executeLoop(ctx context.Context, prompt string, output *strings.
 					decision.Delay.Round(time.Second)))
 			}
 
-			// Wait with context cancellation support
-			retryTimer := time.NewTimer(decision.Delay)
-			select {
-			case <-retryTimer.C:
-			case <-ctx.Done():
-				retryTimer.Stop()
+			attempt, maxRetries := streamRetries, streamRetryPolicy.MaxRetries
+			if overload {
+				attempt, maxRetries = overloadRetries, overloadRetryPolicy.MaxRetries
+			} else if decision.Partial {
+				attempt, maxRetries = partialStreamRetries, streamRetryPolicy.MaxPartialRetries
+			}
+			if err := client.WaitForRetry(ctx, apiErr, attempt, maxRetries, decision.Delay); err != nil {
 				return a.history, output.String(), ctx.Err()
 			}
 		}
@@ -4516,6 +4556,7 @@ func (a *Agent) checkAndSummarize(ctx context.Context) error {
 	a.stateMu.RUnlock()
 
 	// 2. Fast path: estimate tokens locally to avoid API call when clearly under threshold
+	a.tokenCounter.FollowServedModel()
 	limits := a.tokenCounter.GetLimits()
 	threshold := limits.WarningThreshold
 	if threshold == 0 {
@@ -5545,6 +5586,21 @@ func (a *Agent) executeToolResultSafely(ctx context.Context, call *genai.Functio
 	return result
 }
 
+var toolResultRedactor = sync.OnceValue(security.NewSecretRedactor)
+
+// redactToolResult masks secrets before a result reaches a model, as the
+// foreground executor does. RedactAny turns typed Data into generic maps and may
+// rewrite a path, so bookkeeping has to read the original result first.
+func redactToolResult(result tools.ToolResult) tools.ToolResult {
+	redactor := toolResultRedactor()
+	result.Content = redactor.Redact(result.Content)
+	result.Error = redactor.Redact(result.Error)
+	if result.Data != nil {
+		result.Data = redactor.RedactAny(result.Data)
+	}
+	return result
+}
+
 // Nested hooks and skills have no outer result-finalization step. Ordinary
 // workers retain caller-owned bookkeeping until their whole group joins.
 func (a *Agent) executeNestedToolResultSafely(ctx context.Context, call *genai.FunctionCall) tools.ToolResult {
@@ -5554,7 +5610,7 @@ func (a *Agent) executeNestedToolResultSafely(ctx context.Context, call *genai.F
 		a.recordToolExecution(call.Name, call.Args, result)
 		tools.ObserveHeadlessToolResult(ctx, call, result)
 	}
-	return result
+	return redactToolResult(result)
 }
 
 func (a *Agent) finishToolResultSafely(ctx context.Context, call *genai.FunctionCall, raw tools.ToolResult, elapsed time.Duration) (result toolCallResult) {
@@ -5750,7 +5806,7 @@ func (a *Agent) finishToolWithReflection(ctx context.Context, call *genai.Functi
 		// late completion alter done-gate state, learning, reflection, fix cache,
 		// or delegation state for a subsequent run.
 		return toolCallResult{Response: &genai.FunctionResponse{
-			ID: call.ID, Name: call.Name, Response: result.ToMap(),
+			ID: call.ID, Name: call.Name, Response: redactToolResult(result).ToMap(),
 		}}
 	}
 	result = tools.ApplyHeadlessPermissionResult(ctx, call, result)
@@ -5764,6 +5820,9 @@ func (a *Agent) finishToolWithReflection(ctx context.Context, call *genai.Functi
 	// success and failure so success-rate EMA reflects reality. Debounced
 	// save at the ProjectLearning layer (2s timer) absorbs any I/O cost.
 	a.recordToolForLearning(call, result, elapsed)
+
+	// Reflection, the fix cache and delegation pass the text on to models too.
+	result = redactToolResult(result)
 
 	// On success, feed into fix cache for fix detection
 	if result.Success && a.fixCache != nil {
@@ -5845,6 +5904,7 @@ func (a *Agent) finishToolWithReflection(ctx context.Context, call *genai.Functi
 					logging.Info("auto-fix enriched context", "tool", call.Name, "category", reflection.Category)
 				}
 
+				fixResult = redactToolResult(fixResult)
 				// Compact if needed
 				if a.compactor != nil {
 					fixResult = a.compactor.CompactForType(call.Name, fixResult)
@@ -5918,6 +5978,9 @@ func (a *Agent) finishToolWithReflection(ctx context.Context, call *genai.Functi
 			}
 		}
 	}
+
+	// Reflection and delegation appended text of their own.
+	result.Content = toolResultRedactor().Redact(result.Content)
 
 	// Capture multimodal parts before compaction (compaction only affects text)
 	multimodalData := result.MultimodalParts
@@ -6148,15 +6211,13 @@ revalidateInput:
 		return tools.NewErrorResult("cancelled")
 	}
 
-	// Snapshot callback under stateMu to avoid races with SetOnToolActivity
-	a.stateMu.RLock()
-	onToolActivity := a.onToolActivity
-	a.stateMu.RUnlock()
-
 	// Report tool start to UI
 	if ctx.Err() != nil || !agentToolExecutionActive(ctx) {
 		return tools.NewErrorResult("cancelled")
 	}
+	a.stateMu.RLock()
+	onToolActivity := a.onToolActivity
+	a.stateMu.RUnlock()
 	invokeAgentToolActivity(onToolActivity, a.ID, call.Name, call.Args, "start", false, "")
 
 	// Guarantee "end" event is sent regardless of outcome (panic, error,
@@ -6166,7 +6227,8 @@ revalidateInput:
 		if !agentToolExecutionActive(ctx) {
 			return
 		}
-		success, summary := subAgentToolOutcome(out)
+		shown := tools.ToolResult{Success: out.Success, Content: out.Content, Error: out.Error}
+		success, summary := subAgentToolOutcome(redactToolResult(shown))
 		invokeAgentToolActivity(onToolActivity, a.ID, call.Name, call.Args, "end", success, summary)
 	}()
 
@@ -6220,6 +6282,10 @@ revalidateInput:
 		if rewrittenApproval != nil && !rewrittenApproval.ApprovalCurrent(observedCtx) {
 			return tools.NewPolicyBlockedResult(tools.PolicyBlockPermission, "Updated input approval was revoked before execution"), nil
 		}
+		a.stateMu.Lock()
+		a.runToolUses++
+		a.runLastTool = call.Name
+		a.stateMu.Unlock()
 		return tools.ExecuteWithPermissionScope(observedCtx, tool, call.Args, authorizedPermissionArgs)
 	}, func(result tools.ToolResult, current bool) {
 		if current && agentToolExecutionActive(ctx) && tools.WorkspaceWriteLifetimeActive(ctx) {
@@ -6614,7 +6680,7 @@ func (a *Agent) executeToolAction(ctx context.Context, action *PlannedAction, st
 		Args: action.ToolArgs,
 	}
 
-	result := a.executeTool(ctx, call)
+	result := redactToolResult(a.executeTool(ctx, call))
 
 	status := AgentStatusCompleted
 	errMsg := ""

@@ -277,6 +277,9 @@ func isHex(s string) bool {
 func (p *GitContextProvider) runGit(ctx context.Context, args ...string) (string, error) {
 	cmd := gitexec.CommandContext(ctx, args...)
 	cmd.Dir = p.workDir
+	if err := gitexec.SecureUnattended(ctx, cmd); err != nil {
+		return "", err
+	}
 	output, err := cmd.Output()
 	return string(output), err
 }

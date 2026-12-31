@@ -84,3 +84,46 @@ func (s *Session) AddSDKModelUsage(id, model string, delta SDKModelUsage, elapse
 	usage.Incomplete = usage.Incomplete || delta.CostBasis == "unknown"
 	usage.Models[key] = delta
 }
+
+// SessionUsageReport is a read-only projection of observed model calls. The
+// session input total includes both cache categories, while the SDK per-model
+// inputTokens field excludes them. An old transcript is not a usage ledger.
+type SessionUsageReport struct {
+	SessionID                string                   `json:"session_id"`
+	Recorded                 bool                     `json:"recorded"`
+	InputTokens              int                      `json:"input_tokens"`
+	UncachedInputTokens      int                      `json:"uncached_input_tokens"`
+	CacheReadInputTokens     int                      `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int                      `json:"cache_creation_input_tokens"`
+	OutputTokens             int                      `json:"output_tokens"`
+	TotalTokens              int                      `json:"total_tokens"`
+	CostTracked              bool                     `json:"cost_tracked"`
+	EstimatedUSD             float64                  `json:"estimated_usd"`
+	APIDurationMS            int64                    `json:"api_duration_ms"`
+	DurationMS               int64                    `json:"duration_ms"`
+	Models                   map[string]SDKModelUsage `json:"models"`
+}
+
+func (usage SDKSessionUsage) Report(sessionID string) SessionUsageReport {
+	report := SessionUsageReport{
+		SessionID: sessionID, Recorded: len(usage.Models) > 0,
+		APIDurationMS: usage.APITime.Milliseconds(), DurationMS: usage.DurationMS,
+		CostTracked: len(usage.Models) > 0 && !usage.Incomplete, EstimatedUSD: usage.CostUSD,
+		Models: maps.Clone(usage.Models),
+	}
+	if report.Models == nil {
+		report.Models = make(map[string]SDKModelUsage)
+	}
+	for _, row := range report.Models {
+		report.UncachedInputTokens += row.InputTokens
+		report.CacheReadInputTokens += row.CacheReadInputTokens
+		report.CacheCreationInputTokens += row.CacheCreationInputTokens
+		report.OutputTokens += row.OutputTokens
+		if row.CostBasis == "unknown" {
+			report.CostTracked = false
+		}
+	}
+	report.InputTokens = report.UncachedInputTokens + report.CacheReadInputTokens + report.CacheCreationInputTokens
+	report.TotalTokens = report.InputTokens + report.OutputTokens
+	return report
+}

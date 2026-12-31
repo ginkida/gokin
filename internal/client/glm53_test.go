@@ -15,7 +15,7 @@ import (
 )
 
 func TestGLM53ReasoningOnPromptAndToolContinuation(t *testing.T) {
-	for _, model := range []string{"glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.3-flash[1m]"} {
+	for _, model := range []string{"glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.3-flash[1m]"} {
 		for _, tc := range []struct {
 			name           string
 			budget         int32
@@ -115,7 +115,7 @@ func TestGLM53FactoryEffortAndPoolIdentity(t *testing.T) {
 		if mode == "off" {
 			want = "low"
 		}
-		if got := config.GLMEffortForBudget(ac.config.ThinkingBudget); got != want {
+		if got := config.EffortForBudget(ac.config.ThinkingBudget); got != want {
 			t.Fatalf("%s: effort=%s, want %s", mode, got, want)
 		}
 		_ = c.Close()

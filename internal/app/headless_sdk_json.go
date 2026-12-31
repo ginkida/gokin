@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -25,30 +26,33 @@ import (
 // UI callbacks do not retain call IDs or distinguish model text from notices.
 type sdkJSONPresenter struct {
 	*stdoutPresenter
-	capabilities    []string
-	mu              sync.Mutex
-	encoder         *json.Encoder
-	sessionID       string
-	partial         bool
-	hostState       bool
-	writeErr        error
-	apiDuration     time.Duration
-	rootUsage       map[string]any
-	redactor        *security.SecretRedactor
-	rounds          map[string]*sdkMessageRound
-	pending         map[string]sdkPendingCall
-	pendingOrder    []string
-	lastText        string
-	toolName        func(string) string
-	mcpServers      []mcp.SDKServerStatus
-	agents          []string
-	mainAgent       string
-	outputStyle     string
-	bindMessageUUID func(*genai.Content, string, int)
-	bindAbortedUUID func(*genai.Content, string)
-	delegated       *sdkDelegatedTranscript
-	lineage         conversationLineage
-	taskReport      *SDKTaskReport
+	capabilities        []string
+	mu                  sync.Mutex
+	encoder             *json.Encoder
+	sessionID           string
+	partial             bool
+	forwardSubagentText bool
+	backgroundAgent     func(string) bool
+	hostState           bool
+	writeErr            error
+	apiDuration         time.Duration
+	rootUsage           map[string]any
+	redactor            *security.SecretRedactor
+	rounds              map[string]*sdkMessageRound
+	pending             map[string]sdkPendingCall
+	pendingOrder        []string
+	batchedFrames       map[*client.MessageBatch][]map[string]any
+	lastText            string
+	toolName            func(string) string
+	mcpServers          []mcp.SDKServerStatus
+	agents              []string
+	mainAgent           string
+	outputStyle         string
+	bindMessageUUID     func(*genai.Content, string, int)
+	bindAbortedUUID     func(*genai.Content, string)
+	delegated           *sdkDelegatedTranscript
+	lineage             conversationLineage
+	taskReport          *SDKTaskReport
 }
 
 type sdkUserMessageUUIDKey struct{}
@@ -103,6 +107,9 @@ func (p *sdkJSONPresenter) stampFrame(frame map[string]any) {
 func (p *sdkJSONPresenter) emitTask(frame map[string]any) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if name, ok := frame["last_tool_name"].(string); ok {
+		frame["last_tool_name"] = p.canonicalToolName(name)
+	}
 	p.emit(p.redactor.RedactMap(frame))
 }
 
@@ -163,6 +170,24 @@ func (p *sdkJSONPresenter) Observe(event client.MessageEvent) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	switch event.Kind {
+	case "message_batch_end":
+		frames := p.batchedFrames[event.Batch]
+		delete(p.batchedFrames, event.Batch)
+		for _, frame := range frames {
+			p.writeConversationFrame(nil, frame)
+		}
+	case "tool_heartbeat":
+		p.emit(map[string]any{"type": "tool_progress", "tool_use_id": event.ID,
+			"tool_name": event.ToolName, "parent_tool_use_id": sdkParent(event.ParentToolUseID),
+			"elapsed_time_seconds": int64(event.Duration / time.Second), "heartbeat": true})
+	case "subagent_progress":
+		frame := map[string]any{"type": "tool_progress", "tool_use_id": event.ID, "tool_name": "Agent",
+			"parent_tool_use_id": sdkParent(event.ParentToolUseID), "task_id": event.AgentID,
+			"elapsed_time_seconds": int64(event.Duration / time.Second), "subagent_type": event.SubagentType}
+		if event.SubagentRetry != nil {
+			frame["subagent_retry"] = event.SubagentRetry
+		}
+		p.emit(frame)
 	case "tool_result_metadata":
 		key := event.ParentToolUseID + "\x00" + event.ID
 		if pending, ok := p.pending[key]; ok {
@@ -170,7 +195,7 @@ func (p *sdkJSONPresenter) Observe(event client.MessageEvent) {
 			p.pending[key] = pending
 		}
 	case "start":
-		if !p.partial {
+		if !p.partial || event.AgentID != "" || event.ParentToolUseID != "" {
 			return
 		}
 		p.rounds[event.ID] = &sdkMessageRound{}
@@ -241,7 +266,7 @@ func (p *sdkJSONPresenter) Observe(event client.MessageEvent) {
 			event.Content = &genai.Content{Role: genai.RoleModel, Parts: client.ResponsePartsForHistory(event.Response)}
 			p.content(event)
 		}
-	case "content", "aborted_content":
+	case "content", "aborted_content", "subagent_prompt":
 		p.content(event)
 	}
 }
@@ -253,8 +278,19 @@ func (p *sdkJSONPresenter) content(event client.MessageEvent) {
 	blocks := []any{}
 	var ends []int
 	var text strings.Builder
+	includeThinking := p.forwardSubagentText && event.AgentID != "" && event.Content.Role == genai.RoleModel
+	hasThinking := false
 	for i, part := range event.Content.Parts {
-		if part == nil || part.Thought {
+		if part == nil {
+			continue
+		}
+		if part.Thought {
+			if includeThinking && part.Text != "" {
+				blocks = append(blocks, map[string]any{"type": "thinking", "thinking": p.redactor.Redact(part.Text),
+					"signature": base64.StdEncoding.EncodeToString(part.ThoughtSignature)})
+				ends = append(ends, i+1)
+				hasThinking = true
+			}
 			continue
 		}
 		previousCount := len(blocks)
@@ -313,6 +349,11 @@ func (p *sdkJSONPresenter) content(event client.MessageEvent) {
 			ends = append(ends, i+1)
 		}
 	}
+	if includeThinking && !hasThinking && event.Response != nil && event.Response.Thinking != "" {
+		// Some providers expose unsigned reasoning only on the response.
+		thinking := map[string]any{"type": "thinking", "thinking": p.redactor.Redact(event.Response.Thinking), "signature": ""}
+		blocks = append([]any{thinking}, blocks...)
+	}
 	if len(blocks) == 0 {
 		return
 	}
@@ -344,8 +385,11 @@ func (p *sdkJSONPresenter) emitConversationFrame(event client.MessageEvent, fram
 		frame["agent_id"] = event.AgentID
 	}
 	if p.delegated == nil || event.AgentID == "" ||
-		(event.Kind != "content" && event.Kind != "aborted_content") {
-		p.emit(frame)
+		(event.Kind != "content" && event.Kind != "aborted_content" && event.Kind != "subagent_prompt") {
+		if visible := p.visibleConversationFrame(event, frame); visible != nil {
+			p.stampFrame(visible)
+			p.writeConversationFrame(event.Batch, visible)
+		}
 		return
 	}
 	if p.writeErr != nil {
@@ -358,8 +402,54 @@ func (p *sdkJSONPresenter) emitConversationFrame(event client.MessageEvent, fram
 		delete(frame, "parent_agent_id")
 		return data, err
 	}, func() {
-		p.writeErr = p.encoder.Encode(frame)
+		if visible := p.visibleConversationFrame(event, frame); visible != nil {
+			p.writeConversationFrame(event.Batch, visible)
+		}
 	})
+}
+
+func (p *sdkJSONPresenter) writeConversationFrame(batch *client.MessageBatch, frame map[string]any) {
+	if p.writeErr != nil {
+		return
+	}
+	// A nested agent can emit between the close and the end event. Keep that
+	// frame behind earlier frames until the presenter has flushed the queue.
+	if batch != nil && (!batch.Closed() || p.batchedFrames[batch] != nil) {
+		if p.batchedFrames == nil {
+			p.batchedFrames = make(map[*client.MessageBatch][]map[string]any)
+		}
+		p.batchedFrames[batch] = append(p.batchedFrames[batch], frame)
+		return
+	}
+	p.writeErr = p.encoder.Encode(frame)
+}
+
+// Save the original delegated frame, and filter only the copy sent to the host.
+func (p *sdkJSONPresenter) visibleConversationFrame(event client.MessageEvent, frame map[string]any) map[string]any {
+	if event.AgentID == "" || event.Kind == "subagent_prompt" || p.forwardSubagentText ||
+		(p.backgroundAgent != nil && p.backgroundAgent(event.AgentID)) {
+		return frame
+	}
+	message := frame["message"].(map[string]any)
+	blocks := message["content"].([]any)
+	tools := make([]any, 0, len(blocks))
+	for _, item := range blocks {
+		switch item.(map[string]any)["type"] {
+		case "tool_use", "tool_result":
+			tools = append(tools, item)
+		}
+	}
+	if len(tools) == 0 {
+		return nil
+	}
+	if len(tools) == len(blocks) {
+		return frame
+	}
+	frame = maps.Clone(frame)
+	message = maps.Clone(message)
+	message["content"] = tools
+	frame["message"] = message
+	return frame
 }
 
 func (p *sdkJSONPresenter) bindTranscriptFrame(event client.MessageEvent, id string, endPart int) {
@@ -401,6 +491,22 @@ func (p *sdkJSONPresenter) emitUserContent(event client.MessageEvent, blocks []a
 	if start < len(blocks) {
 		emit(start, len(blocks), nil)
 	}
+}
+
+func (p *sdkJSONPresenter) emitLocalReport(model, text, field string, payload map[string]any) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	text = p.redactor.Redact(text)
+	p.emit(map[string]any{
+		"type": "assistant", "parent_tool_use_id": nil, field: payload,
+		"message": map[string]any{
+			"id": "msg_" + uuid.NewString(), "type": "message", "role": "assistant", "model": model,
+			"content":     []any{map[string]any{"type": "text", "text": text}},
+			"stop_reason": "end_turn", "stop_sequence": nil, "usage": sdkUsage(nil),
+		},
+	})
+	p.lastText = text
+	return text
 }
 
 func (p *sdkJSONPresenter) Result() string {

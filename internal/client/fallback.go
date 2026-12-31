@@ -120,6 +120,83 @@ func (fc *FallbackClient) SendFunctionResponse(ctx context.Context, history []*g
 
 type fallbackSend func(Client) (*StreamingResponse, error)
 
+type fallbackPricingKey struct{}
+
+// ContextWithPricedFallbacks forbids providers without a known tariff for the
+// requests under ctx. HasPricedCandidate tells a caller enforcing a dollar
+// budget that some provider qualifies; the chain itself decides which one.
+func ContextWithPricedFallbacks(ctx context.Context, priced func(provider, model string) bool) context.Context {
+	return context.WithValue(ctx, fallbackPricingKey{}, priced)
+}
+
+// HasPricedCandidate reports whether a dollar budget can cover at least one
+// provider c may use. The current one alone does not decide: health ordering
+// can put a provider without a tariff first, and the chain skips it.
+func HasPricedCandidate(c Client, priced func(provider, model string) bool) bool {
+	if isNilClient(c) || priced == nil {
+		return false
+	}
+	if chain, ok := c.(interface {
+		HasPricedCandidate(func(provider, model string) bool) bool
+	}); ok {
+		return chain.HasPricedCandidate(priced)
+	}
+	return priced(observedProvider(c), c.GetModel())
+}
+
+// HasPricedCandidate applies the same per-candidate rule as sending does.
+func (fc *FallbackClient) HasPricedCandidate(priced func(provider, model string) bool) bool {
+	for i := range fc.clients {
+		if priced(fc.candidateIdentity(i)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (fc *FallbackClient) candidateIdentity(index int) (provider, model string) {
+	provider = fc.providerAt(index)
+	if provider == "" {
+		provider = observedProvider(fc.clients[index])
+	}
+	return provider, fc.clients[index].GetModel()
+}
+
+// unpricedClient names a candidate the caller's dollar budget cannot cover.
+// An empty result means the candidate may be used.
+func (fc *FallbackClient) unpricedClient(ctx context.Context, index int) string {
+	priced, _ := ctx.Value(fallbackPricingKey{}).(func(provider, model string) bool)
+	if priced == nil {
+		return ""
+	}
+	provider, model := fc.candidateIdentity(index)
+	if priced(provider, model) {
+		return ""
+	}
+	name := strings.Trim(provider+"/"+model, "/")
+	if name == "" {
+		name = "an unidentified provider"
+	}
+	logging.Warn("provider skipped: its price is unknown and a dollar budget is set",
+		"provider", provider, "model", model)
+	return name
+}
+
+// fallbackChainError keeps the last provider failure matchable and says which
+// providers the dollar budget ruled out.
+func fallbackChainError(lastErr error, unpriced []string) error {
+	switch {
+	case len(unpriced) == 0:
+		return fmt.Errorf("all fallback clients failed, last error: %w", lastErr)
+	case lastErr == nil:
+		return fmt.Errorf("no request was sent: the price of %s is unknown, so the dollar budget cannot be enforced",
+			strings.Join(unpriced, ", "))
+	default:
+		return fmt.Errorf("%w (fallback to %s skipped: its price is unknown, so the dollar budget cannot be enforced)",
+			lastErr, strings.Join(unpriced, ", "))
+	}
+}
+
 // sendWithFallback handles both request-time failures and errors delivered by
 // a provider after the HTTP request has already upgraded to an SSE stream.
 // A stream is only committed once meaningful assistant content has been
@@ -128,9 +205,14 @@ func (fc *FallbackClient) sendWithFallback(ctx context.Context, operation string
 	startIdx := fc.getCurrent()
 	order := fallbackClientOrder(startIdx, len(fc.clients))
 	var lastErr error
+	var unpriced []string
 	for position, i := range order {
 		if ctx.Err() != nil {
 			return nil, ContextErr(ctx)
+		}
+		if name := fc.unpricedClient(ctx, i); name != "" {
+			unpriced = append(unpriced, name)
+			continue
 		}
 		resp, err := send(fc.prepareClient(i))
 		if err == nil && resp == nil {
@@ -149,10 +231,10 @@ func (fc *FallbackClient) sendWithFallback(ctx context.Context, operation string
 		}
 
 		fc.setCurrent(i)
-		return fc.proxyStream(ctx, operation, order, position, resp, send), nil
+		return fc.proxyStream(ctx, operation, order, position, resp, send, unpriced), nil
 	}
-	if lastErr != nil {
-		return nil, fmt.Errorf("all fallback clients failed, last error: %w", lastErr)
+	if lastErr != nil || len(unpriced) > 0 {
+		return nil, fallbackChainError(lastErr, unpriced)
 	}
 	return nil, fmt.Errorf("all fallback clients exhausted")
 }
@@ -214,7 +296,7 @@ func shouldFallbackToNextProvider(err error) bool {
 			return false
 		}
 		switch strings.TrimSpace(terminal.Code) {
-		case "1210", "1211", "1212", "1213", "1214", "1215", "1301", "deepseek_invalid_request":
+		case "1210", "1211", "1212", "1213", "1214", "1215", "1301", "deepseek_invalid_request", "kimi_invalid_request", "kimi_reasoning_replay_missing":
 			return false
 		default:
 			// Auth, account, quota, subscription, and plan failures are local
@@ -269,6 +351,7 @@ func (fc *FallbackClient) proxyStream(
 	startPosition int,
 	first *StreamingResponse,
 	send fallbackSend,
+	unpriced []string,
 ) *StreamingResponse {
 	chunks := make(chan ResponseChunk, 16)
 	done := make(chan struct{})
@@ -306,6 +389,10 @@ func (fc *FallbackClient) proxyStream(
 					emitFallbackError(ctx, chunks, ContextErr(ctx))
 					return
 				}
+				if name := fc.unpricedClient(ctx, index); name != "" {
+					unpriced = append(unpriced, name)
+					continue
+				}
 				candidate, sendErr := send(fc.prepareClient(index))
 				if sendErr == nil && candidate == nil {
 					sendErr = fmt.Errorf("provider returned a nil streaming response")
@@ -329,7 +416,7 @@ func (fc *FallbackClient) proxyStream(
 			}
 
 			if next == nil {
-				emitFallbackError(ctx, chunks, fmt.Errorf("all fallback clients failed, last error: %w", err))
+				emitFallbackError(ctx, chunks, fallbackChainError(err, unpriced))
 				return
 			}
 			stream = next

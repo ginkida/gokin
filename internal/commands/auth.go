@@ -3,8 +3,10 @@ package commands
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
+	"gokin/internal/client"
 	"gokin/internal/config"
 )
 
@@ -37,14 +39,20 @@ func persistCurrentConfig(app AppInterface, fallback *config.Config) error {
 // follows the prefix.
 const LoginKeyMarker = "__loginkey:"
 
-type LoginCommand struct{}
+type LoginCommand struct {
+	// ModelID is supplied by the masked picker only, never parsed from the key.
+	ModelID string
+	// Masked keeps even key fragments out of the interactive transcript.
+	Masked bool
+}
 
 func (c *LoginCommand) Name() string        { return "login" }
 func (c *LoginCommand) Description() string { return "Set API key for a provider" }
 func (c *LoginCommand) Usage() string {
 	return `/login                        - Show current status
-/login glm <api_key>          - Set GLM API key
-/login deepseek <api_key>     - Set DeepSeek API key
+/login glm                    - Enter a GLM key privately
+/login deepseek               - Enter a DeepSeek key privately
+/login kimi                   - Enter a Kimi Code key privately
 `
 }
 func (c *LoginCommand) GetMetadata() CommandMetadata {
@@ -53,8 +61,20 @@ func (c *LoginCommand) GetMetadata() CommandMetadata {
 		Icon:     "key",
 		Priority: 0,
 		HasArgs:  true,
-		ArgHint:  "glm|deepseek <key>",
+		ArgHint:  "[" + strings.Join(config.KeyProviderNames(), "|") + "]",
 	}
+}
+
+// ValidateLoginKey catches paste errors before closing the masked field.
+// Never include the provided value in errors returned to the UI.
+func ValidateLoginKey(key string) error {
+	if lower := strings.ToLower(key); strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return fmt.Errorf("That looks like a URL. Open it and copy just the API key.")
+	}
+	if len(key) < 10 {
+		return fmt.Errorf("Invalid API key format (too short).")
+	}
+	return nil
 }
 
 func (c *LoginCommand) Execute(ctx context.Context, args []string, app AppInterface) (string, error) {
@@ -75,10 +95,10 @@ func (c *LoginCommand) Execute(ctx context.Context, args []string, app AppInterf
 	p := config.GetProvider(provider)
 	if p == nil {
 		var sb strings.Builder
-		fmt.Fprintf(&sb, "Unknown provider: %s\n\nUsage:\n", provider)
+		sb.WriteString("Unknown provider. Use one of these commands to enter a key privately.\n\n")
 		for _, kp := range config.Providers {
 			if !kp.KeyOptional {
-				fmt.Fprintf(&sb, "  /login %s <api_key>    - Set %s API key\n", kp.Name, kp.DisplayName)
+				fmt.Fprintf(&sb, "  /login %s    - Set %s API key\n", kp.Name, kp.DisplayName)
 			}
 		}
 		return sb.String(), nil
@@ -108,7 +128,7 @@ func (c *LoginCommand) Execute(ctx context.Context, args []string, app AppInterf
 		return fmt.Sprintf("Key looks wrong: %d whitespace-separated parts detected.\n\n"+
 			"Real API keys don't contain spaces. Check what you pasted — "+
 			"did you include a comment or accidentally paste twice?\n\n"+
-			"If your key really does contain spaces, quote it: /login %s \"<key>\"",
+			"Use /login %s to enter the key in the masked prompt.",
 			len(args)-1, provider), nil
 	}
 
@@ -118,12 +138,15 @@ func (c *LoginCommand) Execute(ctx context.Context, args []string, app AppInterf
 	// the user gets 401 on first request.
 	apiKey := sanitizePastedKey(args[1])
 
-	// Common paste errors — surface them explicitly so users don't save junk.
-	if strings.HasPrefix(apiKey, "http://") || strings.HasPrefix(apiKey, "https://") {
-		return "That looks like a URL, not an API key. Open the URL in your browser to find the key, then paste just the key.", nil
+	if err := ValidateLoginKey(apiKey); err != nil {
+		return err.Error(), nil
 	}
-	if len(apiKey) < 10 {
-		return "Invalid API key format (too short).", nil
+
+	if c.ModelID != "" {
+		target, ok := client.GetModelInfo(c.ModelID)
+		if !ok || target.Provider != provider {
+			return "", fmt.Errorf("selected model is unavailable for %s", provider)
+		}
 	}
 
 	// Detect provider-switch BEFORE we overwrite cfg.API.ActiveProvider.
@@ -152,12 +175,19 @@ func (c *LoginCommand) Execute(ctx context.Context, args []string, app AppInterf
 	// Set the key for the provider
 	cfg.API.SetProviderKey(provider, apiKey)
 
-	// Set as active provider
-	cfg.API.ActiveProvider = provider
+	// Refreshing credentials must keep a previously chosen model.
+	if cfg.ModelProvider() != provider || cfg.Model.Name == "" {
+		cfg.SelectProvider(p)
+	} else {
+		cfg.ActivateProvider(p)
+	}
 
-	// Set default model for the provider
-	cfg.Model.Provider = provider
-	cfg.Model.Name = p.DefaultModel
+	if c.ModelID != "" {
+		cfg.Model.SelectName(c.ModelID)
+		if preset, ok := config.ModelPresets[provider]; ok {
+			cfg.Model.MaxOutputTokens = preset.MaxOutputTokens
+		}
+	}
 
 	switchNote := ""
 	if providerSwitched {
@@ -196,6 +226,14 @@ Fix that path so it's writable and stable, then run /login again.`,
 			p.DisplayName, prettyHomePath(config.GetConfigPath()), err), nil
 	}
 
+	if c.Masked {
+		message := fmt.Sprintf("✓ %s API key saved · %s", p.DisplayName, cfg.Model.Name)
+		if providerSwitched {
+			message += " · session cleared"
+		}
+		return message, nil
+	}
+
 	return fmt.Sprintf(`✓ %s API key saved (%s)
 
   Active provider: %s
@@ -227,8 +265,8 @@ func (c *LoginCommand) showStatus(cfg *config.Config) string {
 			status = "OAuth (configured)"
 		} else if key := p.GetKey(&cfg.API); key != "" {
 			status = "configured " + maskKey(key)
-		} else if p.UsesLegacyKey && cfg.API.APIKey != "" && activeProvider == p.Name {
-			status = "configured " + maskKey(cfg.API.APIKey)
+		} else if legacy := cfg.API.LegacyKeyFor(p.Name); legacy != "" {
+			status = "configured " + maskKey(legacy)
 		}
 		fmt.Fprintf(&sb, "%s%s: %s\n", marker, p.DisplayName, status)
 		if status == "not configured" && p.SetupKeyURL != "" {
@@ -242,7 +280,7 @@ func (c *LoginCommand) showStatus(cfg *config.Config) string {
 	sb.WriteString("\nCommands:\n")
 	for _, p := range config.Providers {
 		if !p.KeyOptional && !p.HasOAuth {
-			fmt.Fprintf(&sb, "  /login %s <key>%s- Set %s API key\n", p.Name, padSpaces(12-len(p.Name)), p.DisplayName)
+			fmt.Fprintf(&sb, "  /login %s%s- Set %s API key privately\n", p.Name, padSpaces(12-len(p.Name)), p.DisplayName)
 		}
 	}
 	for _, p := range config.Providers {
@@ -321,12 +359,15 @@ func (c *LogoutCommand) Execute(ctx context.Context, args []string, app AppInter
 		// know what's being removed.
 		if !force {
 			var configured []string
+			legacyListed := false
 			for _, p := range config.Providers {
-				if p.GetKey(&cfg.API) != "" {
+				legacy := cfg.API.LegacyKeyFor(p.Name) != ""
+				legacyListed = legacyListed || legacy
+				if legacy || p.GetKey(&cfg.API) != "" {
 					configured = append(configured, p.DisplayName)
 				}
 			}
-			if cfg.API.APIKey != "" && len(configured) == 0 {
+			if cfg.API.APIKey != "" && !legacyListed {
 				configured = append(configured, "(legacy GOKIN_API_KEY)")
 			}
 			if len(configured) == 0 {
@@ -335,15 +376,9 @@ func (c *LogoutCommand) Execute(ctx context.Context, args []string, app AppInter
 			return fmt.Sprintf("/logout all will remove credentials for:\n  - %s\n\nRe-run with `/logout all --force` to confirm.",
 				strings.Join(configured, "\n  - ")), nil
 		}
-		for _, p := range config.Providers {
-			p.SetKey(&cfg.API, "")
-		}
-		cfg.API.APIKey = ""
-	} else if p := config.GetProvider(target); p != nil {
-		p.SetKey(&cfg.API, "")
-		if currentProvider == target {
-			cfg.API.APIKey = ""
-		}
+		cfg.API.ForgetAllKeys()
+	} else if config.GetProvider(target) != nil {
+		cfg.API.ForgetProviderKey(target)
 	} else {
 		return fmt.Sprintf("Unknown provider: %s\n\nUsage: /logout [%s]", target, strings.Join(config.AllProviderNames(), "|")), nil
 	}
@@ -351,7 +386,7 @@ func (c *LogoutCommand) Execute(ctx context.Context, args []string, app AppInter
 	// Collect available providers with keys or OAuth tokens
 	var availableProviders []string
 	for _, p := range config.Providers {
-		if p.GetKey(&cfg.API) != "" {
+		if p.GetKey(&cfg.API) != "" || cfg.API.LegacyKeyFor(p.Name) != "" {
 			availableProviders = append(availableProviders, p.Name)
 		} else if p.HasOAuth && cfg.API.HasOAuthToken(p.Name) {
 			availableProviders = append(availableProviders, p.Name)
@@ -367,11 +402,7 @@ func (c *LogoutCommand) Execute(ctx context.Context, args []string, app AppInter
 	autoSwitchProvider := ""
 	if (target == currentProvider || target == "all") && len(availableProviders) > 0 {
 		autoSwitchProvider = availableProviders[0]
-		cfg.API.ActiveProvider = autoSwitchProvider
-		cfg.Model.Provider = autoSwitchProvider
-		if np := config.GetProvider(autoSwitchProvider); np != nil {
-			cfg.Model.Name = np.DefaultModel
-		}
+		cfg.SelectProvider(config.GetProvider(autoSwitchProvider))
 		var clearErr error
 		if runtime, ok := app.(interface {
 			ClearConversationForSessionEnd(context.Context, string) error
@@ -443,11 +474,11 @@ The removed credential may return next launch. Fix the config path permissions o
 		result.WriteString("No API keys configured.\n\n")
 		result.WriteString("Choose AI provider:\n")
 		for _, lp := range config.Providers {
+			command := "/login"
 			if lp.KeyOptional {
-				fmt.Fprintf(&result, "  /login %s%s- %s\n", lp.Name, padSpaces(12-len(lp.Name)), lp.DisplayName)
-			} else {
-				fmt.Fprintf(&result, "  /login %s <key>%s- %s\n", lp.Name, padSpaces(6-len(lp.Name)), lp.DisplayName)
+				command = "/provider"
 			}
+			fmt.Fprintf(&result, "  %s %s%s- %s\n", command, lp.Name, padSpaces(12-len(lp.Name)), lp.DisplayName)
 		}
 	} else if target == currentProvider || target == "all" {
 		// Active provider was removed, need to switch
@@ -480,6 +511,7 @@ func (c *ProviderCommand) Description() string { return "Switch AI provider" }
 func (c *ProviderCommand) Usage() string {
 	var sb strings.Builder
 	sb.WriteString("/provider            - Show current provider\n")
+	sb.WriteString("/provider ollama <tag> - Verify and select an installed Ollama model\n")
 	for _, p := range config.Providers {
 		fmt.Fprintf(&sb, "/provider %-10s - Switch to %s\n", p.Name, p.DisplayName)
 	}
@@ -519,7 +551,7 @@ func (c *ProviderCommand) Execute(ctx context.Context, args []string, app AppInt
 				status = "OAuth (configured)"
 			} else if key := p.GetKey(&cfg.API); key != "" {
 				status = "✓ ready"
-			} else if p.UsesLegacyKey && cfg.API.APIKey != "" && p.Name == currentProvider {
+			} else if cfg.API.LegacyKeyFor(p.Name) != "" {
 				status = "✓ ready"
 			} else if p.KeyOptional && !p.HasOAuth {
 				status = "available (no key required)"
@@ -547,7 +579,15 @@ func (c *ProviderCommand) Execute(ctx context.Context, args []string, app AppInt
 		return fmt.Sprintf("Unknown provider: %s\n\nAvailable: %s", newProvider, strings.Join(config.ProviderNames(), ", ")), nil
 	}
 
-	if newProvider == currentProvider {
+	var installedTag string
+	if len(args) > 1 {
+		if newProvider != "ollama" || len(args) != 2 || config.ValidateModelSelection("ollama", "", args[1]) != nil {
+			return "Usage: /provider <name> or /provider ollama <installed-tag>", nil
+		}
+		installedTag = args[1]
+	}
+
+	if newProvider == currentProvider && installedTag == "" {
 		// Dead-end "Already using X" surprised users who ran `/provider X`
 		// expecting it to recover from a stuck session (a common mental
 		// model: "switch TO X even though I'm on X, fresh start"). Surface
@@ -556,7 +596,7 @@ func (c *ProviderCommand) Execute(ctx context.Context, args []string, app AppInt
 		return fmt.Sprintf("Already using %s (%s).\n\n"+
 			"  /clear              — reset conversation (keeps config)\n"+
 			"  /provider           — show all providers\n"+
-			"  /login <other> <key> — switch to a different provider",
+			"  /login <other>      — switch to a different provider",
 			newProvider, cfg.Model.Name), nil
 	}
 
@@ -575,10 +615,28 @@ func (c *ProviderCommand) Execute(ctx context.Context, args []string, app AppInt
 		return LoginKeyMarker + newProvider, nil
 	}
 
-	// Switch provider
-	cfg.API.ActiveProvider = newProvider
-	cfg.Model.Provider = newProvider
-	cfg.Model.Name = p.DefaultModel
+	// Recheck the exact local tag before clearing history. A tag can disappear
+	// after browsing, or share its name with a model from a hosted provider.
+	cfg = cfg.Clone()
+	if newProvider != currentProvider {
+		cfg.SelectProvider(p)
+	}
+	if installedTag != "" {
+		tags, err := client.InstalledOllamaModels(ctx, cfg)
+		if err != nil {
+			return "Couldn't reach Ollama to verify the selection. Current conversation kept.", nil
+		}
+		if !slices.Contains(tags, installedTag) {
+			return "Model no longer listed by Ollama. Reopen /model to refresh. Current conversation kept.", nil
+		}
+		cfg.Model.SelectName(installedTag)
+		if newProvider == currentProvider {
+			if err := app.ApplyConfig(cfg); err != nil {
+				return fmt.Sprintf("Failed to switch Ollama model: %v", err), nil
+			}
+			return fmt.Sprintf("Switched to %s on Ollama", installedTag), nil
+		}
+	}
 
 	// Apply MaxOutputTokens from preset if available for the new provider
 	if preset, ok := config.ModelPresets[newProvider]; ok {
@@ -641,8 +699,8 @@ func (c *StatusCommand) Execute(ctx context.Context, args []string, app AppInter
 			status = "OAuth (configured)"
 		} else if key := p.GetKey(&cfg.API); key != "" {
 			status = maskKey(key)
-		} else if p.UsesLegacyKey && cfg.API.APIKey != "" && provider == p.Name {
-			status = maskKey(cfg.API.APIKey)
+		} else if legacy := cfg.API.LegacyKeyFor(p.Name); legacy != "" {
+			status = maskKey(legacy)
 		}
 		fmt.Fprintf(&sb, "  %s: %s\n", p.DisplayName, status)
 	}

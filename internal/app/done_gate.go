@@ -38,6 +38,84 @@ func (a *App) enforceDoneGate(ctx context.Context, userMessage string) bool {
 		return true
 	}
 
+	var repairs donegate.RepairState
+	var results []donegate.Result
+	var stopReason string
+	for {
+		// An auto-fix can touch another package or change build tooling.
+		// Recompute the targets against the current workspace on every pass.
+		checks, ok := a.prepareDoneGateChecks(ctx, userMessage, policy, &repairs)
+		if len(checks) == 0 {
+			return ok
+		}
+		results = donegate.RunChecks(ctx, checks, policy.CheckTimeout,
+			a.reportDoneGateProgress, a.recordResponseVerificationEvidence)
+		// A check that "failed" only because the context was canceled mid-run is
+		// not a real verification failure — don't report it or block on it.
+		if ctx.Err() != nil {
+			return true
+		}
+		a.reportDoneGateResults(results, repairs.Attempts)
+		if err := donegate.StoppedError(results); err != nil {
+			a.reportHeadlessStopFailure(ctx, a.activeHeadlessTerminalToken(), err)
+			return false
+		}
+		if err := tools.PermissionStopError(ctx); err != nil {
+			a.reportHeadlessStopFailure(ctx, a.activeHeadlessTerminalToken(), err)
+			return false
+		}
+
+		// Permission refusal is a verification limitation, not broken code.
+		// Keep completed work and never ask an auto-fix round to bypass policy.
+		if donegate.AllFailuresDenied(results) {
+			a.currentPresenter().Warning("Not verified: permission policy denied completion checks.")
+			return true
+		}
+
+		if donegate.Passed(results) {
+			a.journalEvent("done_gate_passed", map[string]any{
+				"attempt": repairs.Attempts,
+				"checks":  len(results),
+			})
+			return true
+		}
+
+		a.mu.Lock()
+		generation := a.responseMutationCount
+		a.mu.Unlock()
+		failed, reason := repairs.Next(results, generation, policy.AutoFixAttempts)
+		if reason != "" {
+			stopReason = reason
+			break
+		}
+		if err := a.runDoneGateAutoFix(ctx, userMessage, failed, repairs.Attempts, policy.AutoFixAttempts); err != nil {
+			if ctx.Err() == nil && terminalInternalExchangeError(err) {
+				a.reportHeadlessStopFailure(ctx, a.activeHeadlessTerminalToken(), err)
+				return false
+			}
+			logging.Warn("done-gate auto-fix failed", "attempt", repairs.Attempts, "error", err)
+			stopReason = "auto-fix failed before checks passed"
+			break
+		}
+	}
+
+	// If the loop ended because the context was canceled (Esc / deadline during
+	// checks or auto-fix), don't block — the work is done and a cancellation is
+	// not a verification failure.
+	if ctx.Err() != nil {
+		return true
+	}
+
+	reason := "done-gate blocked finalization: " + stopReason
+	if failed := donegate.FormatFailedSummary(results, 3); failed != "" {
+		reason += "\nFailed checks: " + failed
+	}
+	return a.blockDoneGate(reason)
+}
+
+func (a *App) prepareDoneGateChecks(
+	ctx context.Context, userMessage string, policy donegate.Policy, repairs *donegate.RepairState,
+) ([]donegate.Check, bool) {
 	toolsUsed := a.snapshotResponseToolsUsed()
 	workDir := a.workDir
 	var registry donegate.ToolGetter = a.registry
@@ -57,16 +135,16 @@ func (a *App) enforceDoneGate(ctx context.Context, userMessage string) bool {
 	if inactiveWrites {
 		reason := "Verification is unavailable for changes in an inactive checkout."
 		if policy.FailClosed {
-			return a.blockDoneGate(reason)
+			return nil, a.blockDoneGate(reason)
 		}
 		a.currentPresenter().Warning(reason)
-		return true
+		return nil, true
 	}
 	if a.executor != nil {
 		partial = partial || a.executor.WorkspaceWritesPartial()
 	}
 	if !partial && !donegate.ShouldEnforce(userMessage, toolsUsed) && len(a.snapshotResponseTouchedPaths()) == 0 {
-		return true
+		return nil, true
 	}
 
 	var profile donegate.Profile
@@ -76,78 +154,18 @@ func (a *App) enforceDoneGate(ctx context.Context, userMessage string) bool {
 		paths := pathsFromToolWorkspace(a.workDir, a.snapshotResponseTouchedPaths())
 		profile = donegate.DetectProfileWithTouchedPaths(workDir, donegate.NormalizeTouchedPaths(workDir, paths))
 	}
-	checks := donegate.BuildChecks(donegate.WithToolInvoker(ctx, registry, a.executor.InvokeTool, a.executor.PreflightToolPermission), workDir, userMessage, toolsUsed, profile, policy)
+	invoker := donegate.WithToolInvoker(ctx, registry, a.executor.InvokeTool, a.executor.PreflightToolPermission)
+	checks := donegate.BuildChecks(invoker, workDir, userMessage, toolsUsed, profile, policy)
+	checks = repairs.IncludeRechecks(workDir, checks)
 	if len(checks) == 0 {
 		if policy.FailClosed {
-			return a.blockDoneGate("done-gate blocked finalization: no verification checks are available for this project/stack")
+			return nil, a.blockDoneGate(
+				"done-gate blocked finalization: no verification checks are available for this project/stack")
 		}
-		return true
+		return nil, true
 	}
 
-	var results []donegate.Result
-	var autoFixErr error
-	for attempt := 0; attempt <= policy.AutoFixAttempts; attempt++ {
-		results = donegate.RunChecks(ctx, checks, policy.CheckTimeout, a.reportDoneGateProgress, a.recordResponseVerificationEvidence)
-		// A check that "failed" only because the context was canceled mid-run is
-		// not a real verification failure — don't report it or block on it.
-		if ctx.Err() != nil {
-			return true
-		}
-		a.reportDoneGateResults(results, attempt)
-		if err := donegate.StoppedError(results); err != nil {
-			a.reportHeadlessStopFailure(ctx, a.activeHeadlessTerminalToken(), err)
-			return false
-		}
-		if err := tools.PermissionStopError(ctx); err != nil {
-			a.reportHeadlessStopFailure(ctx, a.activeHeadlessTerminalToken(), err)
-			return false
-		}
-
-		// Permission refusal is a verification limitation, not broken code.
-		// Keep completed work and never ask an auto-fix round to bypass policy.
-		if donegate.AllFailuresDenied(results) {
-			a.currentPresenter().Warning("Not verified: permission policy denied completion checks.")
-			return true
-		}
-
-		if donegate.Passed(results) {
-			a.journalEvent("done_gate_passed", map[string]any{
-				"attempt": attempt,
-				"checks":  len(results),
-			})
-			return true
-		}
-
-		if attempt >= policy.AutoFixAttempts {
-			break
-		}
-
-		if err := a.runDoneGateAutoFix(ctx, userMessage, results, attempt+1, policy.AutoFixAttempts); err != nil {
-			if ctx.Err() == nil && terminalInternalExchangeError(err) {
-				a.reportHeadlessStopFailure(ctx, a.activeHeadlessTerminalToken(), err)
-				return false
-			}
-			logging.Warn("done-gate auto-fix failed", "attempt", attempt+1, "error", err)
-			autoFixErr = err
-			break
-		}
-	}
-
-	// If the loop ended because the context was canceled (Esc / deadline during
-	// checks or auto-fix), don't block — the work is done and a cancellation is
-	// not a verification failure.
-	if ctx.Err() != nil {
-		return true
-	}
-
-	reason := "done-gate blocked finalization: required checks are still failing after auto-fix budget"
-	if autoFixErr != nil {
-		reason = "done-gate blocked finalization: auto-fix failed before checks passed"
-	}
-	if failed := donegate.FormatFailedSummary(results, 3); failed != "" {
-		reason += "\nFailed checks: " + failed
-	}
-	return a.blockDoneGate(reason)
+	return checks, true
 }
 
 func (a *App) blockDoneGate(reason string) bool {
@@ -191,14 +209,14 @@ func (a *App) recordResponseTouchedPaths(toolName string, args map[string]any, r
 	if preview, _ := args["dry_run"].(bool); preview && !observed {
 		return
 	}
-	isMutation := donegate.IsMutationTool(toolName)
-	mutated := tools.WrittenPathsFromResult(result)
-	if isMutation {
-		mutated = tools.MutationPathsFromResult(toolName, args, result)
-	}
 	workDir := result.WorkDir()
 	if workDir == "" {
 		workDir = a.workDir
+	}
+	isMutation := donegate.ConfirmsMutation(workDir, toolName, result)
+	mutated := tools.WrittenPathsFromResult(result)
+	if isMutation {
+		mutated = tools.MutationPathsFromResult(toolName, args, result)
 	}
 	mutated = pathsFromToolWorkspace(workDir, mutated)
 	a.mu.Lock()
@@ -318,22 +336,52 @@ func (a *App) reportDoneGateProgress(current, total int, name string) {
 }
 
 func (a *App) reportDoneGateResults(results []donegate.Result, attempt int) {
+	a.safeSendToProgram(ui.StreamTextMsg(formatDoneGateReport(results, attempt)))
+}
+
+func formatDoneGateReport(results []donegate.Result, attempt int) string {
 	var sb strings.Builder
-	passed, failed := donegate.CountResults(results)
+	var passed, failed, skipped, denied int
+	for _, r := range results {
+		switch {
+		case r.PolicyBlock != nil:
+			denied++
+		case !r.Success:
+			failed++
+		case r.Skipped:
+			skipped++
+		default:
+			passed++
+		}
+	}
+	summary := formatDoneGateResultSummary(passed, failed)
+	if skipped > 0 {
+		summary += fmt.Sprintf(", %d skipped", skipped)
+	}
+	if denied > 0 {
+		summary += fmt.Sprintf(", %d denied", denied)
+	}
 	if attempt == 0 {
-		fmt.Fprintf(&sb, "\nQuality gate: %s\n", formatDoneGateResultSummary(passed, failed))
+		fmt.Fprintf(&sb, "\nQuality gate: %s\n", summary)
 	} else {
-		fmt.Fprintf(&sb, "\nQuality gate recheck after auto-fix #%d: %s\n", attempt, formatDoneGateResultSummary(passed, failed))
+		fmt.Fprintf(&sb, "\nQuality gate recheck after auto-fix #%d: %s\n", attempt, summary)
 	}
 
 	for _, r := range results {
 		status := "PASS"
-		if !r.Success {
+		switch {
+		case r.PolicyBlock != nil:
+			status = "DENIED"
+		case r.TimedOut:
+			status = "TIMEOUT"
+		case !r.Success:
 			status = "FAIL"
+		case r.Skipped:
+			status = "SKIP"
 		}
 		fmt.Fprintf(&sb, "- %s: %s\n", donegate.ResultDisplayName(r), status)
-		if !r.Success {
-			if detail := compactDoneGateFailureDetail(r); detail != "" {
+		if !r.Success && r.PolicyBlock == nil {
+			if detail := r.FailureDetail(); detail != "" {
 				sb.WriteString("  -> ")
 				sb.WriteString(detail)
 				sb.WriteString("\n")
@@ -341,7 +389,7 @@ func (a *App) reportDoneGateResults(results []donegate.Result, attempt int) {
 		}
 	}
 
-	a.safeSendToProgram(ui.StreamTextMsg(sb.String()))
+	return sb.String()
 }
 
 func formatDoneGateResultSummary(passed, failed int) string {
@@ -355,13 +403,9 @@ func formatDoneGateResultSummary(passed, failed int) string {
 	}
 }
 
-func (a *App) runDoneGateAutoFix(ctx context.Context, userMessage string, results []donegate.Result, attempt, max int) error {
-	var failed []donegate.Result
-	for _, r := range results {
-		if !r.Success {
-			failed = append(failed, r)
-		}
-	}
+func (a *App) runDoneGateAutoFix(
+	ctx context.Context, userMessage string, failed []donegate.Result, attempt, max int,
+) error {
 	if len(failed) == 0 {
 		return nil
 	}
@@ -412,28 +456,6 @@ func (a *App) runDoneGateAutoFix(ctx context.Context, userMessage string, result
 	a.safeSendToProgram(ui.StreamTextMsg(
 		fmt.Sprintf("   Auto-fix attempt %d complete.\n", attempt)))
 	return nil
-}
-
-// compactDoneGateFailureDetail mirrors the unexported helper of the same
-// name in internal/donegate — kept here because reportDoneGateResults
-// (App-coupled UI rendering) needs it too.
-func compactDoneGateFailureDetail(r donegate.Result) string {
-	raw := strings.TrimSpace(r.Error)
-	if raw == "" {
-		raw = strings.TrimSpace(r.Content)
-	}
-	if raw == "" {
-		return ""
-	}
-
-	raw = strings.Join(strings.Fields(raw), " ")
-	if raw == "" {
-		return ""
-	}
-	if runes := []rune(raw); len(runes) > 280 {
-		return string(runes[:280]) + "..."
-	}
-	return raw
 }
 
 // shouldSkipDoneGateDir and pathDepth mirror the unexported helpers of

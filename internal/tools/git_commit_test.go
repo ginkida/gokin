@@ -77,6 +77,19 @@ func TestGitCommitTool_NewGitCommitTool(t *testing.T) {
 	}
 }
 
+func newGitCommitTestRepo(t *testing.T) string {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("AppData", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	workDir := resolvedTempDir(t)
+	initGitRepo(t, workDir)
+	return workDir
+}
+
 func TestGitCommitTool_Execute_NotAGitRepo(t *testing.T) {
 	tmpDir := resolvedTempDir(t)
 	tool := NewGitCommitTool(tmpDir)
@@ -95,8 +108,7 @@ func TestGitCommitTool_Execute_NotAGitRepo(t *testing.T) {
 }
 
 func TestGitCommitTool_Execute_NoStagedChanges(t *testing.T) {
-	tmpDir := resolvedTempDir(t)
-	initGitRepo(t, tmpDir)
+	tmpDir := newGitCommitTestRepo(t)
 
 	tool := NewGitCommitTool(tmpDir)
 
@@ -115,8 +127,7 @@ func TestGitCommitTool_Execute_NoStagedChanges(t *testing.T) {
 }
 
 func TestGitCommitTool_Execute_Success(t *testing.T) {
-	tmpDir := resolvedTempDir(t)
-	initGitRepo(t, tmpDir)
+	tmpDir := newGitCommitTestRepo(t)
 
 	// Create and stage a file
 	filePath := filepath.Join(tmpDir, "test.txt")
@@ -147,8 +158,7 @@ func TestGitCommitTool_Execute_Success(t *testing.T) {
 }
 
 func TestGitCommitTool_Execute_AllFlag(t *testing.T) {
-	tmpDir := resolvedTempDir(t)
-	initGitRepo(t, tmpDir)
+	tmpDir := newGitCommitTestRepo(t)
 
 	// Create a file
 	filePath := filepath.Join(tmpDir, "test.txt")
@@ -194,8 +204,7 @@ func TestGitCommitTool_Execute_AllFlag(t *testing.T) {
 }
 
 func TestGitCommitTool_Execute_Amend(t *testing.T) {
-	tmpDir := resolvedTempDir(t)
-	initGitRepo(t, tmpDir)
+	tmpDir := newGitCommitTestRepo(t)
 
 	// Create initial commit
 	filePath := filepath.Join(tmpDir, "test.txt")
@@ -228,8 +237,7 @@ func TestGitCommitTool_Execute_Amend(t *testing.T) {
 }
 
 func TestGitCommitTool_Execute_NilArgs(t *testing.T) {
-	tmpDir := resolvedTempDir(t)
-	initGitRepo(t, tmpDir)
+	tmpDir := newGitCommitTestRepo(t)
 
 	tool := NewGitCommitTool(tmpDir)
 

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"gokin/internal/client"
 	"gokin/internal/permission"
 	"gokin/internal/testkit"
 	"gokin/internal/tools"
@@ -88,7 +89,6 @@ func TestConfigureRunPermissionRulesUsesSharedManager(t *testing.T) {
 func TestConfigureToolCapabilityFiltersSchemaAndBlocksHallucinatedTool(t *testing.T) {
 	mock := testkit.NewMockClient().
 		EnqueueToolCall("write", map[string]any{"file_path": "blocked.go"}).
-		EnqueueText("write was unavailable").
 		EnqueueToolCall("write", map[string]any{"file_path": "allowed.go"}).
 		EnqueueText("write completed")
 	writeTool := &appHeadlessScriptedTool{
@@ -118,6 +118,9 @@ func TestConfigureToolCapabilityFiltersSchemaAndBlocksHallucinatedTool(t *testin
 		result.Error.Tool != "write" || result.Error.PolicyKind != "permission" {
 		t.Fatalf("restricted result=%+v err=%v", result, err)
 	}
+	if calls := len(mock.Calls()); calls != 1 {
+		t.Fatalf("capability refusal made %d model requests, want 1", calls)
+	}
 	if writeTool.CallCount() != 0 {
 		t.Fatalf("hallucinated denied tool executed %d times", writeTool.CallCount())
 	}
@@ -134,6 +137,39 @@ func TestConfigureToolCapabilityFiltersSchemaAndBlocksHallucinatedTool(t *testin
 	})
 	if err != nil || second.Status != "success" || writeTool.CallCount() != 1 {
 		t.Fatalf("cleared ceiling result=%+v err=%v calls=%d", second, err, writeTool.CallCount())
+	}
+}
+
+func TestHeadlessCeilingStopsBatchAfterPairingToolResults(t *testing.T) {
+	calls := []*genai.FunctionCall{
+		{ID: "first", Name: "write", Args: map[string]any{"file_path": "restricted"}},
+		{ID: "later", Name: "edit", Args: map[string]any{"file_path": "allowed"}},
+	}
+	mock := testkit.NewMockClient().EnqueueScript(testkit.ResponseScript{Chunks: []client.ResponseChunk{
+		{FunctionCalls: calls}, {Done: true, FinishReason: genai.FinishReasonStop},
+	}})
+	later := &appHeadlessScriptedTool{name: "edit", results: []tools.ToolResult{tools.NewSuccessResult("changed")}}
+	a, _ := newHeadlessPolicyTestApp(t, mock, later)
+	a.registry.MustRegister(&appHeadlessScriptedTool{name: "write"})
+	if err := a.ConfigureToolCapability([]string{"edit"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	result, err := a.RunHeadlessWithOptions(t.Context(), "inspect", HeadlessOptions{
+		Stdout: io.Discard, Stderr: io.Discard, StrictPermissions: true,
+	})
+	if err == nil || result.Status != "policy_blocked" || len(result.PermissionDenials) != 0 ||
+		later.CallCount() != 0 || len(mock.Calls()) != 1 {
+		t.Fatalf("status=%s err=%v edits=%d requests=%d", result.Status, err, later.CallCount(), len(mock.Calls()))
+	}
+	history := a.session.GetHistory()
+	if len(history) < 3 || len(history[len(history)-1].Parts) != len(calls) {
+		t.Fatalf("missing paired results in history of length %d", len(history))
+	}
+	for i, part := range history[len(history)-1].Parts {
+		r := part.FunctionResponse
+		if r == nil || r.ID != calls[i].ID || r.Name != calls[i].Name || r.Response["success"] != false {
+			t.Fatalf("tool result %d: %+v", i, r)
+		}
 	}
 }
 

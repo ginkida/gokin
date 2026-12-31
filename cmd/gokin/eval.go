@@ -24,7 +24,78 @@ func newEvalCmd() *cobra.Command {
 	evalCmd.AddCommand(newEvalDiagnoseCmd())
 	evalCmd.AddCommand(newEvalValidateCmd())
 	evalCmd.AddCommand(newEvalBaselineAuditCmd())
+	evalCmd.AddCommand(newEvalCompareOutcomesCmd())
 	return evalCmd
+}
+
+func newEvalCompareOutcomesCmd() *cobra.Command {
+	var baselinePath, currentPath, manifestPath, fixturesRoot string
+	var scenarioIDs []string
+	var jsonOut, requireNoRegressions bool
+	cmd := &cobra.Command{
+		Use:   "compare-outcomes",
+		Short: "Compare independent task outcomes across two coding agents",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cmd.SilenceUsage = true
+			manifest, err := evals.LoadManifest(manifestPath)
+			if err != nil {
+				return err
+			}
+			baseline, err := evals.ReadResults(baselinePath)
+			if err != nil {
+				return fmt.Errorf("read baseline: %w", err)
+			}
+			current, err := evals.ReadResults(currentPath)
+			if err != nil {
+				return fmt.Errorf("read current: %w", err)
+			}
+			comparison, err := evals.CompareOutcomes(manifest, fixturesRoot, scenarioIDs, baseline, current)
+			if err != nil {
+				return err
+			}
+			regressions := 0
+			for _, pair := range comparison.Pairs {
+				if pair.BaselinePassed && !pair.CurrentPassed {
+					regressions++
+				}
+			}
+			out := cmd.OutOrStdout()
+			if jsonOut {
+				encoder := json.NewEncoder(out)
+				encoder.SetIndent("", "  ")
+				if err := encoder.Encode(comparison); err != nil {
+					return err
+				}
+			} else {
+				fmt.Fprintf(out, "Baseline %s/%s (%s): %d/%d passed\n", comparison.Baseline.Provider, comparison.Baseline.Model,
+					comparison.Baseline.EngineMode, comparison.BaselinePassed, len(comparison.Pairs))
+				fmt.Fprintf(out, "Current %s/%s (%s): %d/%d passed\n", comparison.Current.Provider, comparison.Current.Model,
+					comparison.Current.EngineMode, comparison.CurrentPassed, len(comparison.Pairs))
+				for _, pair := range comparison.Pairs {
+					fmt.Fprintf(out, "  %s trial %d: baseline passed=%t, current passed=%t\n",
+						pair.Scenario, pair.Trial, pair.BaselinePassed, pair.CurrentPassed)
+				}
+			}
+			if requireNoRegressions && comparison.BaselinePassed == 0 {
+				return fmt.Errorf("baseline did not pass any paired trials")
+			}
+			if requireNoRegressions && regressions > 0 {
+				return fmt.Errorf("current regressed on %d paired trial(s)", regressions)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&baselinePath, "baseline", "", "baseline run JSONL")
+	cmd.Flags().StringVar(&currentPath, "input", "", "current run JSONL")
+	cmd.Flags().StringVar(&manifestPath, "manifest", "evals/coding/manifest.json", "eval manifest path")
+	cmd.Flags().StringVar(&fixturesRoot, "fixtures", "evals/coding/fixtures", "fixture root directory")
+	cmd.Flags().StringArrayVar(&scenarioIDs, "scenario", nil, "scope the comparison to these scenario IDs; repeatable")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "print machine-readable JSON")
+	cmd.Flags().BoolVar(&requireNoRegressions, "require-no-regressions", false, "require the current run to pass every trial passed by the baseline")
+	_ = cmd.MarkFlagRequired("baseline")
+	_ = cmd.MarkFlagRequired("input")
+	return cmd
 }
 
 func newEvalBaselineAuditCmd() *cobra.Command {

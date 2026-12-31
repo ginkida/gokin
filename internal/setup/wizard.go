@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -12,9 +13,11 @@ import (
 	"strings"
 	"time"
 
+	"gokin/internal/client"
 	"gokin/internal/config"
 	"gokin/internal/security"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/api"
 	"golang.org/x/term"
 	"gopkg.in/yaml.v3"
@@ -30,27 +33,17 @@ const (
 	colorBold   = "\033[1m"
 )
 
-const (
-	welcomeMessage = `
-%s╔══════════════════════════════════════════════════════════════════════════╗
-║                                                                          ║
-║                            %sWelcome to Gokin!%s                             ║
-║         AI assistant: GLM, DeepSeek & Ollama                           ║
-║                                                                          ║
-╚══════════════════════════════════════════════════════════════════════════╝%s
+const welcomeMessage = "\n  %sGokin%s   %sSetup%s\n"
 
-Gokin helps you work with code:
-  • Read, create, and edit files
-  • Execute terminal commands
-  • Search your project (glob, grep, tree)
-  • Manage Git (commit, log, diff)
-  • And much more!
+// Use the same plain output for redirected setup logs and NO_COLOR terminals.
+func wizardPrintf(pattern string, args ...any) {
+	s := fmt.Sprintf(pattern, args...)
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" || !term.IsTerminal(int(os.Stdout.Fd())) {
+		s = ansi.Strip(s)
+	}
+	fmt.Print(s)
+}
 
-Choose your AI provider to get started.
-`
-)
-
-// Spinner animation frames
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 type setupChoice struct {
@@ -61,65 +54,25 @@ type setupChoice struct {
 
 func buildSetupChoices() []setupChoice {
 	var choices []setupChoice
-
-	// Present choices in user-facing priority order — GLM first (current default),
-	// then the other cloud providers, then Ollama. Registry order stays untouched
-	// for programmatic callers; the wizard is UI-only.
-	ordered := make([]config.ProviderDef, 0, len(config.Providers))
-	priority := []string{"glm", "deepseek", "ollama"}
-	seen := map[string]bool{}
-	for _, name := range priority {
-		if p := config.GetProvider(name); p != nil {
-			ordered = append(ordered, *p)
-			seen[name] = true
-		}
-	}
 	for _, p := range config.Providers {
-		if !seen[p.Name] {
-			ordered = append(ordered, p)
-		}
-	}
-
-	for _, p := range ordered {
+		choice := setupChoice{Action: "api:" + p.Name, Title: p.DisplayName}
+		var detail string
 		switch p.Name {
 		case "glm":
-			choices = append(choices, setupChoice{
-				Action: "api:" + p.Name,
-				Title:  "GLM Coding Plan (recommended)",
-				Lines: []string{
-					"GLM-5.3 via Z.ai — 1M context, always-on reasoning; Flash for images",
-					"Implicit prompt caching (big token savings)",
-					"Budget-friendly (~$3/month)",
-					"Get key at: " + p.SetupKeyURL,
-				},
-			})
+			choice.Title = "GLM Coding Plan (recommended)"
+			detail = "Z.ai · GLM-5.4 and GLM-5.3 Flash"
 		case "deepseek":
-			choices = append(choices, setupChoice{
-				Action: "api:" + p.Name,
-				Title:  "DeepSeek (Cloud)",
-				Lines: []string{
-					"DeepSeek V4 Pro/Flash — top SWE-bench reasoning",
-					"Anthropic-compatible at api.deepseek.com/anthropic",
-					"Extended thinking on V4 & reasoner variants",
-					"Get key at: " + p.SetupKeyURL,
-				},
-			})
-		// `case "anthropic"` removed in v0.84.7. Anthropic native was deleted
-		// from the provider registry in v0.65; the case here never fired
-		// because `ordered` only iterates over real registry entries.
+			detail = "DeepSeek V4 Pro and Flash"
+		case "kimi":
+			choice.Title = "Kimi Code subscription"
+			detail = "K3.2 Flash · K3.1 Pro · K3.1 Pro Highspeed"
 		case "ollama":
-			choices = append(choices, setupChoice{
-				Action: "ollama",
-				Title:  "Ollama (Local)",
-				Lines: []string{
-					"Run LLMs locally, no API key needed",
-					"Privacy-focused, works offline",
-					"Requires: ollama serve",
-				},
-			})
+			choice.Action, choice.Title = p.Name, "Ollama"
+			detail = "Installed models, a custom server or Ollama Cloud"
 		}
+		choice.Lines = []string{detail}
+		choices = append(choices, choice)
 	}
-
 	return choices
 }
 
@@ -130,10 +83,10 @@ func buildSetupChoices() []setupChoice {
 // Gemini was removed in v0.65.0, so that code path is gone — a user with only
 // GOKIN_API_KEY set will fall through to the provider-picker menu, which is
 // the right outcome (we don't know which provider that key belongs to).
-func detectEnvAPIKeys() (string, string, string) {
+func detectEnvAPIKeys(provider string) (string, string, string) {
 	// Check provider-specific env vars via registry
 	for _, p := range config.Providers {
-		if p.KeyOptional {
+		if p.KeyOptional || provider != "" && provider != p.Name {
 			continue
 		}
 		for _, envVar := range p.EnvVars {
@@ -145,17 +98,51 @@ func detectEnvAPIKeys() (string, string, string) {
 	return "", "", ""
 }
 
-// RunSetupWizard runs the enhanced first-time setup wizard.
-func RunSetupWizard() error {
-	// Print colorful welcome message
-	fmt.Printf(welcomeMessage, colorCyan, colorBold, colorCyan, colorReset)
+// RunSetupWizard runs the interactive first-time setup wizard.
+func RunSetupWizard() error { return RunSetupWizardFor("", "") }
 
-	reader := bufio.NewReader(os.Stdin)
+// RunSetupWizardFor honors a CLI selection before looking for credentials.
+// A different provider's key must never preempt the requested setup.
+func RunSetupWizardFor(provider, model string) error {
+	return runSetupWizard(bufio.NewReader(os.Stdin), provider, model)
+}
+
+func runSetupWizard(reader *bufio.Reader, provider, model string) error {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	model = strings.TrimSpace(model)
+	if provider == "" && model != "" {
+		provider = config.DetectKnownProviderFromModel(model)
+	}
+	if provider != "" && config.GetProvider(provider) == nil {
+		return fmt.Errorf("unknown provider %q (supported: %s)", provider, strings.Join(config.ProviderNames(), ", "))
+	}
+	if provider != "ollama" && model != "" {
+		resolved, err := config.ResolveModelAlias(provider, "", model)
+		if err != nil {
+			return err
+		}
+		info, ok := client.GetModelInfo(strings.ToLower(resolved))
+		if !ok || info.Provider != provider {
+			return fmt.Errorf("select a model from gokin models before setup, got %q", model)
+		}
+		model = info.ID
+	}
+	wizardPrintf(welcomeMessage, colorBold, colorReset, colorCyan, colorReset)
+	if model != "" {
+		if err := config.ValidateModelSelection(provider, "", model); err != nil {
+			return err
+		}
+		display, _, _ := strings.Cut(config.GetProvider(provider).DisplayName, " (")
+		wizardPrintf("  %s  ·  %s\n", display, model)
+		if provider == "kimi" && model == config.KimiProModel {
+			kimiPlanHint(os.Stdout)
+		}
+	}
 
 	// Check for existing env var API keys
-	if envVar, backend, apiKey := detectEnvAPIKeys(); envVar != "" {
-		fmt.Printf("\n%s✓ Found %s in environment.%s\n", colorGreen, envVar, colorReset)
-		fmt.Printf("%sUse it for setup? [Y/n]:%s ", colorCyan, colorReset)
+	if envVar, backend, apiKey := detectEnvAPIKeys(provider); envVar != "" {
+		wizardPrintf("\n%s✓ Found %s in environment.%s\n", colorGreen, envVar, colorReset)
+		wizardPrintf("%sUse it for setup? [Y/n]:%s ", colorCyan, colorReset)
 
 		answer, err := reader.ReadString('\n')
 		if err != nil {
@@ -170,8 +157,8 @@ func RunSetupWizard() error {
 			case ve == nil:
 				// ok
 			case ve.Kind == ValidationBadKey:
-				fmt.Printf("\n%s✗ Key validation failed: %s%s\n", colorRed, ve.Error(), colorReset)
-				fmt.Printf("%sContinuing with manual setup...%s\n\n", colorYellow, colorReset)
+				wizardPrintf("\n%s✗ Key validation failed: %s%s\n", colorRed, ve.Error(), colorReset)
+				wizardPrintf("%sContinuing with manual setup...%s\n\n", colorYellow, colorReset)
 				proceed = false
 			default:
 				if !promptSaveDespiteValidation(reader, ve) {
@@ -179,48 +166,64 @@ func RunSetupWizard() error {
 				}
 			}
 			if proceed {
-				configPath, err := saveProviderConfig(backend, apiKey, "")
+				selected, err := chooseHostedModel(reader, os.Stdout, config.GetProvider(backend), model)
 				if err != nil {
 					return err
 				}
-				fmt.Printf("\n%s✓ Configured with %s!%s\n", colorGreen, envVar, colorReset)
-				fmt.Printf("  %sConfig:%s %s\n", colorYellow, colorReset, configPath)
+				configPath, err := config.SaveModelSelection("", backend, selected, nil)
+				if err != nil {
+					return err
+				}
+				wizardPrintf("\n%s✓ Selected %s using %s.%s\n", colorGreen, selected, envVar, colorReset)
+				wizardPrintf("  Keep %s set for future runs. Its value was not saved.\n", envVar)
+				wizardPrintf("  %sConfig:%s %s\n", colorYellow, colorReset, configPath)
 				showNextSteps()
 				return nil
 			}
 		}
 	}
 
+	if provider == "ollama" {
+		return setupOllama(reader, model)
+	}
+	if provider != "" {
+		return setupAPIKey(reader, provider, model)
+	}
 	choices := buildSetupChoices()
-	for {
-		fmt.Printf("\n%sChoose AI provider:%s\n\n", colorYellow, colorReset)
-		for i, ch := range choices {
-			fmt.Printf("  %s[%d]%s %s\n", colorGreen, i+1, colorReset, ch.Title)
-			for _, line := range ch.Lines {
-				fmt.Printf("                       • %s\n", line)
-			}
-			fmt.Println()
+	wizardPrintf("\n  %sChoose a provider%s\n\n", colorBold, colorReset)
+	for i, ch := range choices {
+		wizardPrintf("  %s%d%s   %s%s%s\n", colorCyan, i+1, colorReset, colorBold, ch.Title, colorReset)
+		for _, line := range ch.Lines {
+			wizardPrintf("      %s\n", line)
 		}
-		fmt.Printf("%sEnter your choice (1-%d):%s ", colorCyan, len(choices), colorReset)
-
+		fmt.Println()
+	}
+	for {
+		wizardPrintf("  %sProvider%s (1-%d or name): ", colorCyan, colorReset, len(choices))
 		choice, err := reader.ReadString('\n')
 		if err != nil {
 			return fmt.Errorf("error reading input: %w", err)
 		}
 
-		choice = strings.TrimSpace(choice)
-		idx, parseErr := strconv.Atoi(choice)
-		if parseErr != nil || idx < 1 || idx > len(choices) {
-			fmt.Printf("\n%s⚠ Invalid choice. Please enter a number from 1 to %d.%s\n", colorRed, len(choices), colorReset)
+		choice = strings.ToLower(strings.TrimSpace(choice))
+		idx, err := strconv.Atoi(choice)
+		if err != nil {
+			idx = 1 + slices.IndexFunc(choices, func(c setupChoice) bool {
+				return strings.TrimPrefix(c.Action, "api:") == choice
+			})
+		}
+		if idx < 1 || idx > len(choices) {
+			wizardPrintf("  Choose %s or enter a number from 1 to %d.\n",
+				strings.Join(config.ProviderNames(), ", "), len(choices))
 			continue
 		}
 
 		selected := choices[idx-1]
 		switch {
 		case selected.Action == "ollama":
-			return setupOllama(reader)
+			return setupOllama(reader, "")
 		case strings.HasPrefix(selected.Action, "api:"):
-			return setupAPIKey(reader, strings.TrimPrefix(selected.Action, "api:"))
+			return setupAPIKey(reader, strings.TrimPrefix(selected.Action, "api:"), "")
 		default:
 			return fmt.Errorf("unsupported setup action: %s", selected.Action)
 		}
@@ -283,7 +286,7 @@ func readSecretLine(reader *bufio.Reader) (string, error) {
 	return strings.TrimSpace(string(prefix) + string(keyBytes)), nil
 }
 
-func setupAPIKey(reader *bufio.Reader, backend string) error {
+func setupAPIKey(reader *bufio.Reader, backend, preferred string) error {
 	p := config.GetProvider(backend)
 	if p == nil {
 		return fmt.Errorf("unsupported provider: %s", backend)
@@ -291,10 +294,8 @@ func setupAPIKey(reader *bufio.Reader, backend string) error {
 	keyType := p.DisplayName
 	keyURL := p.SetupKeyURL
 
-	fmt.Printf("\n%s─── %s API Key Setup ───%s\n", colorCyan, keyType, colorReset)
-	fmt.Printf("\n%sGet your key at:%s\n", colorYellow, colorReset)
-	fmt.Printf("  %s%s%s\n\n", colorBold, keyURL, colorReset)
-	fmt.Printf("%sEnter API key:%s ", colorGreen, colorReset)
+	wizardPrintf("\n  %s%s%s   %s\n", colorBold, keyType, colorReset, keyURL)
+	wizardPrintf("  %sAPI key%s (hidden): ", colorCyan, colorReset)
 
 	apiKey, err := readSecretLine(reader)
 	if err != nil {
@@ -310,11 +311,12 @@ func setupAPIKey(reader *bufio.Reader, backend string) error {
 	case ve == nil:
 		// validated
 	case ve.Kind == ValidationBadKey:
-		fmt.Printf("\n%s✗ The %s server rejected this key (HTTP %d).%s\n", colorRed, p.DisplayName, ve.StatusCode, colorReset)
+		wizardPrintf("\n%s✗ The %s server rejected this key (HTTP %d).%s\n",
+			colorRed, p.DisplayName, ve.StatusCode, colorReset)
 		if p.SetupKeyURL != "" {
-			fmt.Printf("  Make sure you copied the full key from %s%s%s\n", colorBold, p.SetupKeyURL, colorReset)
+			wizardPrintf("  Make sure you copied the full key from %s%s%s\n", colorBold, p.SetupKeyURL, colorReset)
 		}
-		fmt.Printf("  Then run %sgokin --setup%s to try again.\n", colorBold, colorReset)
+		wizardPrintf("  Then run %sgokin --setup%s to try again.\n", colorBold, colorReset)
 		return fmt.Errorf("API key validation failed: %w", ve)
 	default:
 		if !promptSaveDespiteValidation(reader, ve) {
@@ -322,24 +324,111 @@ func setupAPIKey(reader *bufio.Reader, backend string) error {
 		}
 	}
 
-	configPath, err := saveProviderConfig(backend, apiKey, p.DefaultModel)
+	model, err := chooseHostedModel(reader, os.Stdout, p, preferred)
+	if err != nil {
+		return err
+	}
+	configPath, err := saveProviderConfig(backend, apiKey, model)
 	if err != nil {
 		return err
 	}
 
-	fmt.Printf("\n%s✓ %s API key saved!%s\n", colorGreen, keyType, colorReset)
-	fmt.Printf("  %sConfig:%s %s\n", colorYellow, colorReset, configPath)
+	wizardPrintf("\n%s✓ %s API key saved!%s\n", colorGreen, keyType, colorReset)
+	wizardPrintf("  %sModel:%s %s\n", colorYellow, colorReset, model)
+	wizardPrintf("  %sConfig:%s %s\n", colorYellow, colorReset, configPath)
 	switch backend {
 	case "glm":
-		fmt.Printf("  %sEndpoint:%s Z.ai Coding Plan\n", colorYellow, colorReset)
+		wizardPrintf("  %sEndpoint:%s Z.ai Coding Plan\n", colorYellow, colorReset)
+	case "kimi":
+		wizardPrintf("  %sEndpoint:%s Kimi Code (%s)\n", colorYellow, colorReset, config.KimiBaseURL)
 	case "deepseek":
-		fmt.Printf("  %sEndpoint:%s DeepSeek (api.deepseek.com/anthropic)\n", colorYellow, colorReset)
+		wizardPrintf("  %sEndpoint:%s DeepSeek (api.deepseek.com/anthropic)\n", colorYellow, colorReset)
 	}
 
 	// Show next steps
 	showNextSteps()
 
 	return nil
+}
+
+func kimiPlanHint(out io.Writer) {
+	fmt.Fprintln(out, "  K3.1 Pro is available on Plus. Pro unlocks 1M and Highspeed.")
+	fmt.Fprintln(out, "  For a 256K limit run gokin models use k3.1-pro --context-window 262144")
+}
+
+// chooseHostedModel uses the same IDs and plan hints as "gokin models".
+// Renewing a key should keep an existing selection, even a legacy model.
+func chooseHostedModel(reader *bufio.Reader, out io.Writer, p *config.ProviderDef, preferred string) (string, error) {
+	if preferred != "" {
+		return preferred, nil
+	}
+	path, err := getConfigPath()
+	if err != nil {
+		return "", err
+	}
+	raw, err := loadRawConfigOrEmpty(path)
+	if err != nil {
+		return "", err
+	}
+	settings := ensureMap(raw, "model")
+	saved, _ := settings["name"].(string)
+	previous, _ := settings["provider"].(string)
+	if previous != "" && previous != "auto" && previous != p.Name {
+		saved = ""
+	}
+	choice := p.DefaultModel
+	var options []string
+	fmt.Fprintf(out, "\nChoose a %s model:\n", p.DisplayName)
+	for _, m := range client.GetModelsForProvider(p.Name) {
+		if m.ID == saved {
+			choice = m.ID
+		} else if m.Legacy {
+			continue
+		}
+		options = append(options, m.ID)
+		fmt.Fprintf(out, "  [%d] %s\n      %s\n", len(options), m.ID, m.Description)
+	}
+	if p.Name == "kimi" {
+		kimiPlanHint(out)
+	}
+	for {
+		fmt.Fprintf(out, "Enter a number or model ID [%s]: ", choice)
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return "", fmt.Errorf("reading model selection: %w", err)
+		}
+		input := strings.ToLower(strings.TrimSpace(line))
+		if input == "" {
+			return choice, nil
+		}
+		if n, err := strconv.Atoi(input); err == nil && n > 0 && n <= len(options) {
+			return options[n-1], nil
+		}
+		if slices.Contains(options, input) {
+			return input, nil
+		}
+		fmt.Fprintln(out, "Choose one of the listed models.")
+	}
+}
+
+// A gateway belongs to its old provider. Never forward a newly entered
+// key to that gateway or let a saved preset undo an explicit selection.
+func prepareProviderSelection(api, model map[string]any, provider string) {
+	config.DiscardRemovedProviderSettings(api, model)
+	value := func(section map[string]any, key string) string { s, _ := section[key].(string); return s }
+	previous := config.Config{
+		API:   config.APIConfig{ActiveProvider: value(api, "active_provider"), Backend: value(api, "backend")},
+		Model: config.ModelConfig{Provider: value(model, "provider"), Name: value(model, "name"), Preset: value(model, "preset")},
+	}
+	// The sections can disagree. The loader gives an unlabelled api_key to the
+	// api section's provider, even when the model section already names this one.
+	if owner := previous.LegacyKeyOwner(); owner != provider && value(api, "api_key") != "" && value(api, "legacy_key_provider") == "" {
+		api["legacy_key_provider"] = owner
+	}
+	if previous.ModelProvider() != provider {
+		delete(model, "custom_base_url")
+	}
+	delete(model, "preset")
 }
 
 // saveProviderConfig persists backend + apiKey + default model without
@@ -370,7 +459,7 @@ func saveProviderConfig(backend, apiKey, modelName string) (string, error) {
 	if err := updateRawConfig(configPath, func(root map[string]any) {
 		api := ensureMap(root, "api")
 		model := ensureMap(root, "model")
-		config.DiscardRemovedProviderSettings(api, model)
+		prepareProviderSelection(api, model, backend)
 		// Write to the provider-specific key field (glm_key / deepseek_key).
 		keyField := backend + "_key"
 		api[keyField] = apiKey
@@ -397,7 +486,7 @@ func saveProviderConfig(backend, apiKey, modelName string) (string, error) {
 // fixed ollama.com URL.
 func saveOllamaConfig(apiKey, modelName, serverURL string) (string, error) {
 	if modelName == "" {
-		modelName = "llama3.2"
+		modelName = config.GetProvider("ollama").DefaultModel
 	}
 
 	configPath, err := getConfigPath()
@@ -408,13 +497,15 @@ func saveOllamaConfig(apiKey, modelName, serverURL string) (string, error) {
 	if err := updateRawConfig(configPath, func(root map[string]any) {
 		api := ensureMap(root, "api")
 		model := ensureMap(root, "model")
-		config.DiscardRemovedProviderSettings(api, model)
+		prepareProviderSelection(api, model, "ollama")
 		api["active_provider"] = "ollama"
 		api["backend"] = "ollama"
 		// Reset ollama-specific fields before applying the current mode. Without
 		// this, a user who ran Cloud setup (writing ollama_key + ollama_base_url=
 		// https://ollama.com) and later re-ran the wizard picking Local with the
 		// default endpoint would end up with stale cloud settings still in place.
+		// An old override also takes priority over the newly chosen server.
+		delete(model, "custom_base_url")
 		delete(api, "ollama_key")
 		delete(api, "ollama_base_url")
 		if apiKey != "" {
@@ -505,98 +596,110 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return config.WriteConfigFile(path, data)
 }
 
-func setupOllama(reader *bufio.Reader) error {
-	fmt.Printf("\n%s─── Ollama Setup ───%s\n", colorCyan, colorReset)
-	fmt.Printf(`
-%sChoose Ollama mode:%s
-
-  %s[1]%s Local        • Run on your machine (requires GPU)
-                   • Free, private, works offline
-
-  %s[2]%s Cloud        • Run on Ollama Cloud (no GPU needed)
-                   • Requires API key from ollama.com
-
-%sEnter your choice (1 or 2):%s `, colorYellow, colorReset, colorGreen, colorReset, colorGreen, colorReset, colorCyan, colorReset)
-
+func setupOllama(reader *bufio.Reader, preferred string) error {
+	wizardPrintf("\n  %sOllama%s\n\n", colorBold, colorReset)
+	wizardPrintf("  %s1%s   Local or custom server\n", colorCyan, colorReset)
+	wizardPrintf("  %s2%s   Ollama Cloud · API key required\n\n", colorCyan, colorReset)
+	wizardPrintf("  %sMode%s [1]: ", colorCyan, colorReset)
 	choice, err := reader.ReadString('\n')
 	if err != nil {
 		return fmt.Errorf("failed to read input: %w", err)
 	}
 
-	choice = strings.TrimSpace(choice)
+	choice = strings.ToLower(strings.TrimSpace(choice))
 
 	switch choice {
-	case "1":
-		return setupOllamaLocal(reader)
-	case "2":
-		return setupOllamaCloud(reader)
+	case "", "1", "local":
+		return setupOllamaLocal(reader, preferred)
+	case "2", "cloud":
+		return setupOllamaCloud(reader, preferred)
 	default:
-		fmt.Printf("\n%s⚠ Invalid choice, defaulting to Local.%s\n", colorYellow, colorReset)
-		return setupOllamaLocal(reader)
+		wizardPrintf("\n%s⚠ Invalid choice, defaulting to Local.%s\n", colorYellow, colorReset)
+		return setupOllamaLocal(reader, preferred)
 	}
 }
 
-func setupOllamaLocal(reader *bufio.Reader) error {
-	fmt.Printf("\n%s─── Ollama Local Setup ───%s\n", colorCyan, colorReset)
-	fmt.Printf("\n%sPrerequisites:%s\n", colorYellow, colorReset)
-	fmt.Printf("  1. Install Ollama: %scurl -fsSL https://ollama.ai/install.sh | sh%s\n", colorBold, colorReset)
-	fmt.Printf("  2. Start server:   %sollama serve%s\n", colorBold, colorReset)
-	fmt.Printf("  3. Pull a model:   %sollama pull llama3.2%s\n\n", colorBold, colorReset)
-
-	// Check for installed models
-	fmt.Printf("%sChecking installed models...%s\n", colorYellow, colorReset)
-
-	models, err := detectInstalledOllamaModels("")
-	if err != nil {
-		fmt.Printf("  %s⚠ Could not connect to Ollama: %s%s\n", colorRed, err, colorReset)
-		fmt.Printf("  %sMake sure Ollama is running: ollama serve%s\n\n", colorYellow, colorReset)
-	} else if len(models) > 0 {
-		fmt.Printf("  %s✓ Found %d installed model(s):%s\n", colorGreen, len(models), colorReset)
-		for i, m := range models {
-			if i < 5 { // Show first 5
-				fmt.Printf("    • %s\n", m)
-			}
+// An explicit --model is authoritative, including tags that look like
+// hosted IDs. In interactive setup offer installed models before a fallback.
+func chooseOllamaModel(reader *bufio.Reader, preferred string, installed []string) (string, error) {
+	if preferred != "" {
+		if err := config.ValidateModelSelection("ollama", "", preferred); err != nil {
+			return "", err
 		}
-		if len(models) > 5 {
-			fmt.Printf("    • ... and %d more\n", len(models)-5)
+		return preferred, nil
+	}
+	choice := config.GetProvider("ollama").DefaultModel
+	if len(installed) > 0 {
+		choice = installed[0]
+		wizardPrintf("\n  %sInstalled locally%s\n", colorBold, colorReset)
+		for i, tag := range installed[:min(9, len(installed))] {
+			wizardPrintf("  %s%d%s   %s\n", colorCyan, i+1, colorReset, tag)
 		}
-		fmt.Println()
+		if len(installed) > 9 {
+			wizardPrintf("  %d more · use an exact tag from ollama list\n", len(installed)-9)
+		}
+		wizardPrintf("\n  Model number or tag [%s]: ", choice)
 	} else {
-		fmt.Printf("  %s⚠ No models installed. Run: ollama pull llama3.2%s\n\n", colorYellow, colorReset)
+		wizardPrintf("  Model tag [%s]: ", choice)
 	}
-
-	fmt.Printf("%sEnter model name (or press Enter for 'llama3.2'):%s ", colorGreen, colorReset)
-
-	modelName, err := reader.ReadString('\n')
+	input, err := reader.ReadString('\n')
 	if err != nil {
-		return fmt.Errorf("failed to read input: %w", err)
+		return "", fmt.Errorf("reading Ollama model: %w", err)
 	}
-
-	modelName = strings.TrimSpace(modelName)
-	if modelName == "" {
-		modelName = "llama3.2"
+	tag := strings.TrimSpace(input)
+	if tag == "" {
+		tag = choice
+	} else if n, err := strconv.Atoi(tag); err == nil && n > 0 && n <= min(9, len(installed)) {
+		tag = installed[n-1]
 	}
+	if err := config.ValidateModelSelection("ollama", "", tag); err != nil {
+		return "", err
+	}
+	return tag, nil
+}
 
-	// Ask for remote URL (optional)
-	fmt.Printf("\n%sOllama server URL (press Enter for local '%s'):%s ", colorGreen, config.DefaultOllamaBaseURL, colorReset)
-
+func setupOllamaLocal(reader *bufio.Reader, preferred string) error {
+	var installed []string
+	if preferred == "" {
+		var err error
+		installed, err = detectInstalledOllamaModels("")
+		if err != nil {
+			wizardPrintf("\n  Local Ollama unavailable. Run ollama serve or specify a server below.\n")
+		} else if len(installed) == 0 {
+			wizardPrintf("\n  No local models yet. Use ollama pull <tag> to install one.\n")
+		}
+	}
+	modelName, err := chooseOllamaModel(reader, preferred, installed)
+	if err != nil {
+		return err
+	}
+	wizardPrintf("  Server URL [%s]: ", config.DefaultOllamaBaseURL)
 	serverURL, err := reader.ReadString('\n')
 	if err != nil {
 		return fmt.Errorf("failed to read input: %w", err)
 	}
 
 	serverURL = strings.TrimSpace(serverURL)
+	var serverHost string
+	if serverURL != "" {
+		endpoint, parseErr := url.Parse(serverURL)
+		if parseErr != nil || endpoint.Hostname() == "" || endpoint.User != nil ||
+			(endpoint.Scheme != "http" && endpoint.Scheme != "https") {
+			return fmt.Errorf("enter an HTTP or HTTPS Ollama server URL without embedded credentials")
+		}
+		serverHost = endpoint.Host
+	}
 
 	configPath, err := saveOllamaConfig("", modelName, serverURL)
 	if err != nil {
 		return err
 	}
 
-	fmt.Printf("\n%s✓ Ollama Local configured!%s\n", colorGreen, colorReset)
-	fmt.Printf("  %sConfig:%s %s\n", colorYellow, colorReset, configPath)
-	fmt.Printf("  %sModel:%s %s\n", colorYellow, colorReset, modelName)
-	if serverURL != "" {
-		fmt.Printf("  %sServer:%s %s\n", colorYellow, colorReset, serverURL)
+	wizardPrintf("\n%s✓ Ollama Local configured!%s\n", colorGreen, colorReset)
+	wizardPrintf("  %sConfig:%s %s\n", colorYellow, colorReset, configPath)
+	wizardPrintf("  %sModel:%s %s\n", colorYellow, colorReset, modelName)
+	if serverHost != "" {
+		wizardPrintf("  %sServer:%s %s\n", colorYellow, colorReset, serverHost)
 	}
 
 	showOllamaLocalNextSteps(modelName)
@@ -604,15 +707,9 @@ func setupOllamaLocal(reader *bufio.Reader) error {
 	return nil
 }
 
-func setupOllamaCloud(reader *bufio.Reader) error {
-	fmt.Printf("\n%s─── Ollama Cloud Setup ───%s\n", colorCyan, colorReset)
-	fmt.Printf("\n%sOllama Cloud runs models on remote servers — no local GPU needed.%s\n", colorYellow, colorReset)
-	fmt.Printf("\n%sGet your API key:%s\n", colorYellow, colorReset)
-	fmt.Printf("  1. Sign in: %sollama signin%s\n", colorBold, colorReset)
-	fmt.Printf("  2. Or get key at: %shttps://ollama.com/settings/keys%s\n\n", colorBold, colorReset)
-
-	fmt.Printf("%sEnter Ollama API key:%s ", colorGreen, colorReset)
-
+func setupOllamaCloud(reader *bufio.Reader, preferred string) error {
+	wizardPrintf("\n  %sOllama Cloud%s   https://ollama.com/settings/keys\n", colorBold, colorReset)
+	wizardPrintf("  Enter API key: ")
 	apiKey, err := readSecretLine(reader)
 	if err != nil {
 		return err
@@ -622,27 +719,19 @@ func setupOllamaCloud(reader *bufio.Reader) error {
 		return fmt.Errorf("invalid API key format (too short)")
 	}
 
-	fmt.Printf("\n%sEnter model name (or press Enter for 'llama3.2'):%s ", colorGreen, colorReset)
-
-	modelName, err := reader.ReadString('\n')
+	modelName, err := chooseOllamaModel(reader, preferred, nil)
 	if err != nil {
-		return fmt.Errorf("failed to read input: %w", err)
+		return err
 	}
-
-	modelName = strings.TrimSpace(modelName)
-	if modelName == "" {
-		modelName = "llama3.2"
-	}
-
 	configPath, err := saveOllamaConfig(apiKey, modelName, "https://ollama.com")
 	if err != nil {
 		return err
 	}
 
-	fmt.Printf("\n%s✓ Ollama Cloud configured!%s\n", colorGreen, colorReset)
-	fmt.Printf("  %sConfig:%s %s\n", colorYellow, colorReset, configPath)
-	fmt.Printf("  %sModel:%s %s\n", colorYellow, colorReset, modelName)
-	fmt.Printf("  %sEndpoint:%s https://ollama.com\n", colorYellow, colorReset)
+	wizardPrintf("\n%s✓ Ollama Cloud configured!%s\n", colorGreen, colorReset)
+	wizardPrintf("  %sConfig:%s %s\n", colorYellow, colorReset, configPath)
+	wizardPrintf("  %sModel:%s %s\n", colorYellow, colorReset, modelName)
+	wizardPrintf("  %sEndpoint:%s https://ollama.com\n", colorYellow, colorReset)
 
 	showOllamaCloudNextSteps()
 
@@ -650,53 +739,28 @@ func setupOllamaCloud(reader *bufio.Reader) error {
 }
 
 func showNextSteps() {
-	fmt.Printf(`
-%s─── Next Steps ───%s
-
-  1. Run %sgokin%s in your project directory
-  2. Run %s/quickstart%s to see practical examples
-  3. Run %s/doctor%s to validate setup and connectivity
-  4. Use %s/help%s to see all commands
-
-%sHappy coding!%s 🚀
-`, colorCyan, colorReset, colorBold, colorReset, colorBold, colorReset, colorBold, colorReset, colorBold, colorReset, colorGreen, colorReset)
+	wizardPrintf("\n  %sNext Steps%s\n", colorBold, colorReset)
+	wizardPrintf("  Open gokin in your project. Use /model to change models.\n")
+	wizardPrintf("  /quickstart  Examples     /doctor  Check setup     /help  Commands\n\n")
 }
 
 func showOllamaLocalNextSteps(modelName string) {
-	fmt.Printf(`
-%s─── Next Steps ───%s
-
-  1. Make sure Ollama is running: %sollama serve%s
-  2. Pull your model if needed:   %sollama pull %s%s
-  3. Run %sgokin%s in your project directory
-  4. Run %s/quickstart%s and %s/doctor%s
-  5. Use %s/help%s to see all commands
-
-%sTip:%s List installed models with: %sollama list%s
-
-%sHappy coding!%s 🚀
-`, colorCyan, colorReset, colorBold, colorReset, colorBold, modelName, colorReset, colorBold, colorReset, colorBold, colorReset, colorBold, colorReset, colorBold, colorReset, colorYellow, colorReset, colorBold, colorReset, colorGreen, colorReset)
+	wizardPrintf("  Start Ollama with ollama serve and check for %s with ollama list.\n", modelName)
+	showNextSteps()
 }
 
 func showOllamaCloudNextSteps() {
-	fmt.Printf(`
-%s─── Next Steps ───%s
-
-  1. Run %sgokin%s in your project directory
-  2. Run %s/quickstart%s to see practical examples
-  3. Run %s/doctor%s to validate setup and connectivity
-  4. Use %s/help%s to see all commands
-
-%sTip:%s No local GPU needed — processing runs on Ollama Cloud!
-
-%sHappy coding!%s 🚀
-`, colorCyan, colorReset, colorBold, colorReset, colorBold, colorReset, colorBold, colorReset, colorBold, colorReset, colorYellow, colorReset, colorGreen, colorReset)
+	wizardPrintf("  Ollama Cloud runs requests on the configured remote service.\n")
+	showNextSteps()
 }
 
-// spin shows a spinner animation while waiting for a task to complete. Once
-// the elapsed wall-clock exceeds 3 seconds it appends an elapsed-time counter
-// so a slow network doesn't feel like a hang.
+// spin waits for validation. Keep control sequences out of piped output.
 func spin(message string, done <-chan bool) {
+	if !term.IsTerminal(int(os.Stdout.Fd())) || os.Getenv("TERM") == "dumb" {
+		fmt.Println(message)
+		<-done
+		return
+	}
 	ticker := time.NewTicker(80 * time.Millisecond)
 	defer ticker.Stop()
 	start := time.Now()
@@ -704,7 +768,7 @@ func spin(message string, done <-chan bool) {
 	lastLineLen := 0
 	clear := func() {
 		if lastLineLen > 0 {
-			fmt.Printf("\r%s\r", strings.Repeat(" ", lastLineLen))
+			wizardPrintf("\r%s\r", strings.Repeat(" ", lastLineLen))
 		}
 	}
 	for {
@@ -722,9 +786,9 @@ func spin(message string, done <-chan bool) {
 				line = fmt.Sprintf("%s %s", frame, message)
 			}
 			if len(line) < lastLineLen {
-				fmt.Printf("\r%s\r", strings.Repeat(" ", lastLineLen))
+				wizardPrintf("\r%s\r", strings.Repeat(" ", lastLineLen))
 			}
-			fmt.Printf("\r%s", line)
+			wizardPrintf("\r%s", line)
 			lastLineLen = len(line)
 			i++
 		}
@@ -772,9 +836,12 @@ func detectInstalledOllamaModels(serverURL string) ([]string, error) {
 
 	models := make([]string, 0, len(resp.Models))
 	for _, m := range resp.Models {
-		models = append(models, m.Name)
+		if config.ValidateModelSelection("ollama", "", m.Name) == nil {
+			models = append(models, m.Name)
+		}
 	}
-	return models, nil
+	slices.Sort(models)
+	return slices.Compact(models), nil
 }
 
 // ValidationKind classifies a key-validation result so the wizard can decide
@@ -919,7 +986,7 @@ func shouldSkipValidation() bool {
 // env var. Returns nil on success or user-opted-skip.
 func runValidation(backend, apiKey string) *ValidationError {
 	if shouldSkipValidation() {
-		fmt.Printf("%s⏭ Skipping validation (GOKIN_SKIP_VALIDATION set).%s\n", colorYellow, colorReset)
+		wizardPrintf("%s⏭ Skipping validation (GOKIN_SKIP_VALIDATION set).%s\n", colorYellow, colorReset)
 		return nil
 	}
 	done := make(chan bool, 1)
@@ -940,9 +1007,9 @@ func runValidation(backend, apiKey string) *ValidationError {
 // promptSaveDespiteValidation asks the user whether to save a key that failed
 // transient validation. Returns true to proceed, false to abort.
 func promptSaveDespiteValidation(reader *bufio.Reader, ve *ValidationError) bool {
-	fmt.Printf("\n%s⚠ Could not verify the key online: %s%s\n", colorYellow, ve.Error(), colorReset)
-	fmt.Printf("  This is usually a network/endpoint hiccup — the key itself may be fine.\n")
-	fmt.Printf("%sSave it anyway and continue? [Y/n]:%s ", colorCyan, colorReset)
+	wizardPrintf("\n%s⚠ Could not verify the key online: %s%s\n", colorYellow, ve.Error(), colorReset)
+	wizardPrintf("  This is usually a network/endpoint hiccup — the key itself may be fine.\n")
+	wizardPrintf("%sSave it anyway and continue? [Y/n]:%s ", colorCyan, colorReset)
 
 	answer, err := reader.ReadString('\n')
 	if err != nil {

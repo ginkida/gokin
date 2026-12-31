@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,7 +20,8 @@ import (
 	"google.golang.org/genai"
 )
 
-func TestSSHDownloadInvalidatesVerificationAndDeclaresWrites(t *testing.T) {
+func newSFTPFixture(t *testing.T, handlers sftp.Handlers) *gokinssh.SSHConfig {
+	t.Helper()
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -30,7 +32,6 @@ func TestSSHDownloadInvalidatesVerificationAndDeclaresWrites(t *testing.T) {
 	}
 	config := &ssh.ServerConfig{NoClientAuth: true}
 	config.AddHostKey(signer)
-	handlers := sftp.InMemHandler()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -68,16 +69,52 @@ func TestSSHDownloadInvalidatesVerificationAndDeclaresWrites(t *testing.T) {
 			}()
 		}
 	}()
-	work := testkit.ResolvedTempDir(t)
-	hosts := filepath.Join(work, "known_hosts")
+	hosts := filepath.Join(t.TempDir(), "known_hosts")
 	if err := os.WriteFile(hosts, []byte(knownhosts.Line([]string{listener.Addr().String()}, signer.PublicKey())+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	return &gokinssh.SSHConfig{Host: "127.0.0.1", Port: port, User: "fixture", Password: "fixture", KnownHostsPath: hosts, Timeout: 5 * time.Second}
+}
+
+type refusingSetstat struct{ sftp.FileCmder }
+
+func (h refusingSetstat) Filecmd(r *sftp.Request) error {
+	if r.Method == "Setstat" {
+		return sftp.ErrSSHFxOpUnsupported
+	}
+	return h.FileCmder.Filecmd(r)
+}
+
+func TestSSHUploadReportsRefusedPermissions(t *testing.T) {
+	handlers := sftp.InMemHandler()
+	handlers.FileCmd = refusingSetstat{handlers.FileCmd}
+	config := newSFTPFixture(t, handlers)
+	tool := NewSSHTool()
+	t.Cleanup(tool.Cleanup)
+	tool.configForCall = func(context.Context, map[string]any) (*gokinssh.SSHConfig, error) {
+		copied := *config
+		return &copied, nil
+	}
+	source := filepath.Join(testkit.ResolvedTempDir(t), "app.txt")
+	if err := os.WriteFile(source, []byte("content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := tool.uploadFile(t.Context(), map[string]any{"host": config.Host, "local_path": source, "remote_path": "/app.txt"})
+	if err != nil || !result.Success || !strings.Contains(result.Content, "uploaded successfully") || !strings.Contains(result.Content, "permissions") {
+		t.Fatalf("upload hid the refused permissions: %+v, %v", result, err)
+	}
+}
+
+func TestSSHDownloadInvalidatesVerificationAndDeclaresWrites(t *testing.T) {
+	config := newSFTPFixture(t, sftp.InMemHandler())
+	port := config.Port
+	work := testkit.ResolvedTempDir(t)
 	tool := NewSSHTool()
 	t.Cleanup(tool.Cleanup)
 	ctx, state := ContextWithHeadlessPermissions(t.Context(), false, "default")
-	port := listener.Addr().(*net.TCPAddr).Port
-	client, err := tool.sessionManager.GetOrCreate(ctx, &gokinssh.SSHConfig{Host: "127.0.0.1", Port: port, User: "fixture", Password: "fixture", KnownHostsPath: hosts, Timeout: 5 * time.Second})
+	first := *config
+	client, err := tool.sessionManager.GetOrCreate(ctx, &first)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +133,8 @@ func TestSSHDownloadInvalidatesVerificationAndDeclaresWrites(t *testing.T) {
 	// This test covers download write evidence with the already authenticated
 	// in-process Go transport. Native OpenSSH has separate integration coverage.
 	tool.configForCall = func(context.Context, map[string]any) (*gokinssh.SSHConfig, error) {
-		return &gokinssh.SSHConfig{Host: "127.0.0.1", Port: port, User: "fixture", Password: "fixture", KnownHostsPath: hosts, Timeout: 5 * time.Second}, nil
+		copied := *config
+		return &copied, nil
 	}
 	result, err := tool.downloadFile(ctx, args)
 	ObserveHeadlessToolResult(ctx, &genai.FunctionCall{Name: "ssh", Args: args}, result)

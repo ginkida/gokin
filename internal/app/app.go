@@ -379,6 +379,7 @@ type App struct {
 	totalCacheReadTokens     int
 	totalEstimatedCost       float64
 	costTracked              bool
+	costIncomplete           bool
 
 	// Response metadata tracking
 	responseStartTime     time.Time
@@ -850,8 +851,8 @@ func (a *App) RunWithInitialPrompt(initialPrompt string) error {
 		a.hooksManager.RunOnStart(a.ctx)
 	}
 
-	// Load input history
-	if !a.config.Bare {
+	// Ephemeral and bare runs keep input history in memory only.
+	if !a.config.Bare && a.config.Session.Enabled {
 		if err := a.tui.LoadInputHistory(); err != nil {
 			logging.Debug("failed to load input history", "error", err)
 		}
@@ -941,25 +942,25 @@ func (a *App) RunWithInitialPrompt(initialPrompt string) error {
 	if sessionRestored && a.contextManager != nil {
 		history := a.session.GetHistory()
 		tokens := appcontext.EstimateContentsTokens(history)
-		limits := appcontext.GetModelLimits(a.config.Model.Name)
+		limits := a.contextManager.GetTokenCounter().GetLimits()
 		if limits.MaxInputTokens > 0 && tokens > int(float64(limits.MaxInputTokens)*0.8) {
 			before := len(history)
-			truncated := a.contextManager.EmergencyTruncate()
-			if truncated > 0 {
+			recovery, err := a.contextManager.RecoverByTruncation(a.ctx)
+			if err != nil {
+				logging.Debug("restored session compaction skipped", "error", err)
+			} else if recovery.Changed {
 				logging.Info("compacted restored session to fit model context",
 					"messages_before", before,
 					"messages_after", len(a.session.GetHistory()),
 					"tokens_estimated", tokens,
 					"model_limit", limits.MaxInputTokens)
-				a.tui.AddSystemMessage(fmt.Sprintf("Compacted session to fit model context (removed %d messages)", truncated))
+				a.tui.AddSystemMessage("Compacted session to fit model context")
 			}
 		}
 	}
 
 	// Set system instruction via native API parameter (not as user message).
 	if sessionRestored {
-		// Restored session: clean up legacy system prompt messages from history
-		a.stripLegacySystemMessages()
 		a.publishSessionConversation()
 	}
 	// Plan mode and run-scoped customization rebuild the current canonical
@@ -1014,7 +1015,6 @@ func (a *App) RunWithInitialPrompt(initialPrompt string) error {
 		a.tui.ShowFirstLaunchWelcome(func() {
 			a.safeGo("persist-onboarding-welcome", a.markOnboardingWelcomeSeen)
 		})
-		a.tui.AddSystemMessage("Type a message to get started, or try a command:\n• /help — see all available commands\n• /doctor — verify your setup\n• /quickstart — guided examples")
 	}
 
 	// Post-upgrade banner: when LastSeenVersion differs from the
@@ -1385,7 +1385,7 @@ func (a *App) handleSubmitWithIntent(message string, explicitUser bool) {
 		if steerMsg, steerable := a.prepareSteerMessage(message); steerable &&
 			a.executor != nil && a.executor.TryQueueUserSteer(steerMsg) {
 			a.journalEvent("request_steered", map[string]any{
-				"message_preview": previewForJournal(message),
+				"message_preview": a.requestJournalPreview(message),
 			})
 			a.safeSendToProgramAsync(ui.StreamTextMsg(
 				"💬 Steered into current turn — the agent will see this on its next step\n"))
@@ -1469,7 +1469,7 @@ func (a *App) acknowledgeQueuedUserMessage(message string, pos int, ok bool) {
 		return
 	}
 	a.journalEvent("request_queued", map[string]any{
-		"message_preview": previewForJournal(message),
+		"message_preview": a.requestJournalPreview(message),
 		"queue_position":  pos,
 	})
 	a.saveRecoverySnapshot()
@@ -1638,7 +1638,7 @@ func (a *App) runAcceptedSubmitWithRecoveryIdentity(
 	}
 	// Journal and recovery AFTER unlock (saveRecoverySnapshot takes a.mu internally)
 	a.journalEvent("request_accept", map[string]any{
-		"message_preview": previewForJournal(message),
+		"message_preview": a.requestJournalPreview(message),
 	})
 	a.saveRecoverySnapshot()
 
@@ -1758,7 +1758,7 @@ func (a *App) handleResubmit(message string) {
 			return
 		}
 		a.journalEvent("request_queued", map[string]any{
-			"message_preview": previewForJournal(message),
+			"message_preview": a.requestJournalPreview(message),
 			"queue_position":  pos,
 			"source":          "programmatic_resubmit",
 		})
@@ -1875,7 +1875,7 @@ func (a *App) handleRecoveryResubmit(message, memoryQuery, recoveryID, recoveryS
 	a.markRecoveryDispatched(recoverySessionID, recoveryID)
 	a.sessionLeaseMu.Unlock()
 	a.journalEvent("request_queued", map[string]any{
-		"message_preview": previewForJournal(message),
+		"message_preview": a.requestJournalPreview(message),
 		"queue_position":  pos,
 		"source":          "side_effect_recovery",
 	})
@@ -1983,10 +1983,11 @@ func (a *App) executeCommandCtx(ctx context.Context, name string, args []string)
 	a.mu.Lock()
 	a.diffBatchDecision = ui.DiffPending
 	a.mu.Unlock()
-	a.journalEvent("command_started", map[string]any{
-		"command": name,
-		"args":    args,
-	})
+	started := map[string]any{"command": name}
+	if name != "login" {
+		started["args"] = args
+	}
+	a.journalEvent("command_started", started)
 
 	// Surface a status hint for commands that make an LLM API call or
 	// similarly slow IO. Without this, /compact (which triggers a summary
@@ -2034,7 +2035,7 @@ func (a *App) executeCommandCtx(ctx context.Context, name string, args []string)
 		// Record for autocomplete frecency — successful commands bubble up in
 		// future suggestions. Failures excluded so typos don't taint ranking.
 		if a.tui != nil {
-			a.tui.RecordRecentCommand(name)
+			a.safeSendToProgram(ui.CommandSucceededMsg{Name: name})
 		}
 		// Handle special command markers
 		if browsePath, ok := strings.CutPrefix(result, "__browse:"); ok {
@@ -2086,6 +2087,8 @@ func (a *App) executeCommandCtx(ctx context.Context, name string, args []string)
 				}
 			}
 			a.processingMu.Unlock()
+		} else if name == "diff" {
+			a.safeSendToProgram(ui.GitDiffMsg(result))
 		} else {
 			// Display command result as assistant message
 			a.safeSendToProgram(ui.StreamTextMsg(result))
@@ -2454,6 +2457,13 @@ func (a *App) toolsForMessage(message string) []*genai.Tool {
 
 func (a *App) toolsForMessageDecision(message string, policyDecision hybrid.Decision) []*genai.Tool {
 	return a.toolsForMessageDecisionWithSDKPlan(message, policyDecision, false, false)
+}
+
+func (a *App) sdkPlanCapabilities(ctx context.Context) (reviewFiles, readShell bool) {
+	if a.permManager.SDKMode() != "plan" {
+		return false, false
+	}
+	return permission.SDKPlanFileReviewAvailable(ctx), permission.SDKPlanShellAvailable(ctx)
 }
 
 func (a *App) toolsForMessageDecisionWithSDKPlan(message string, policyDecision hybrid.Decision, reviewFiles, readShell bool) []*genai.Tool {
@@ -3732,7 +3742,7 @@ func (a *App) clearConversationChecked(boundary func() (int, error)) error {
 	a.totalCacheCreationTokens = 0
 	a.totalCacheReadTokens = 0
 	a.totalEstimatedCost = 0
-	a.costTracked = false
+	a.costTracked, a.costIncomplete = false, false
 	a.mu.Unlock()
 
 	// Clear working memory so stale file/command context from the old
@@ -3904,6 +3914,7 @@ func (a *App) CommitMCPConfigSnapshot(cfg *config.Config) {
 		ShowTokenUsage:      merged.UI.ShowTokenUsage,
 		HintsEnabled:        merged.UI.HintsEnabled,
 		ShowToolCalls:       merged.UI.ShowToolCalls,
+		ModelProvider:       runtimeProviderForConfig(merged),
 		ModelName:           merged.Model.Name,
 		ModelRoundTimeout:   merged.Tools.ModelRoundTimeout,
 	}
@@ -4056,6 +4067,7 @@ func (a *App) CommitCredentialConfigSnapshot(cfg *config.Config) error {
 		ShowTokenUsage:      merged.UI.ShowTokenUsage,
 		HintsEnabled:        merged.UI.HintsEnabled,
 		ShowToolCalls:       merged.UI.ShowToolCalls,
+		ModelProvider:       runtimeProviderForConfig(merged),
 		ModelName:           merged.Model.Name,
 		ModelRoundTimeout:   merged.Tools.ModelRoundTimeout,
 	}
@@ -4149,6 +4161,7 @@ func (a *App) GetTokenStats() commands.TokenStats {
 		TotalTokens:                a.totalInputTokens + a.totalOutputTokens,
 		EstimatedCost:              a.totalEstimatedCost,
 		CostTracked:                a.costTracked,
+		CostIncomplete:             a.costIncomplete,
 	}
 }
 
@@ -4203,6 +4216,7 @@ func (a *App) TogglePermissions() bool {
 	showTokenUsage := a.config.UI.ShowTokenUsage
 	hintsEnabled := a.config.UI.HintsEnabled
 	showToolCalls := a.config.UI.ShowToolCalls
+	modelProvider := runtimeProviderForConfig(a.config)
 	modelName := a.config.Model.Name
 	settingsSnapshot := a.settingToggleSnapshotLocked()
 	configRevision := a.nextConfigRevisionLocked()
@@ -4229,6 +4243,7 @@ func (a *App) TogglePermissions() bool {
 		ShowTokenUsage:      showTokenUsage,
 		HintsEnabled:        hintsEnabled,
 		ShowToolCalls:       showToolCalls,
+		ModelProvider:       modelProvider,
 		ModelName:           modelName,
 	})
 
@@ -4309,6 +4324,7 @@ func (a *App) updatePlanningModeLocked(newEnabled bool) (bool, uint64) {
 	showTokenUsage := a.config.UI.ShowTokenUsage
 	hintsEnabled := a.config.UI.HintsEnabled
 	showToolCalls := a.config.UI.ShowToolCalls
+	modelProvider := runtimeProviderForConfig(a.config)
 	modelName := a.config.Model.Name
 	settingsSnapshot := a.settingToggleSnapshotLocked()
 	configRevision := a.nextConfigRevisionLocked()
@@ -4325,6 +4341,7 @@ func (a *App) updatePlanningModeLocked(newEnabled bool) (bool, uint64) {
 		ShowTokenUsage:      showTokenUsage,
 		HintsEnabled:        hintsEnabled,
 		ShowToolCalls:       showToolCalls,
+		ModelProvider:       modelProvider,
 		ModelName:           modelName,
 	})
 
@@ -4372,6 +4389,7 @@ func (a *App) disablePlanModeAfterApproval() {
 	showTokenUsage := a.config.UI.ShowTokenUsage
 	hintsEnabled := a.config.UI.HintsEnabled
 	showToolCalls := a.config.UI.ShowToolCalls
+	modelProvider := runtimeProviderForConfig(a.config)
 	modelName := a.config.Model.Name
 	client := a.client
 	settingsSnapshot := a.settingToggleSnapshotLocked()
@@ -4415,6 +4433,7 @@ func (a *App) disablePlanModeAfterApproval() {
 		ShowTokenUsage:      showTokenUsage,
 		HintsEnabled:        hintsEnabled,
 		ShowToolCalls:       showToolCalls,
+		ModelProvider:       modelProvider,
 		ModelName:           modelName,
 	})
 }
@@ -4639,6 +4658,7 @@ func (a *App) ToggleSandbox() bool {
 	showTokenUsage := a.config.UI.ShowTokenUsage
 	hintsEnabled := a.config.UI.HintsEnabled
 	showToolCalls := a.config.UI.ShowToolCalls
+	modelProvider := runtimeProviderForConfig(a.config)
 	modelName := a.config.Model.Name
 	settingsSnapshot := a.settingToggleSnapshotLocked()
 	configRevision := a.nextConfigRevisionLocked()
@@ -4659,6 +4679,7 @@ func (a *App) ToggleSandbox() bool {
 		ShowTokenUsage:      showTokenUsage,
 		HintsEnabled:        hintsEnabled,
 		ShowToolCalls:       showToolCalls,
+		ModelProvider:       modelProvider,
 		ModelName:           modelName,
 	})
 
@@ -4837,6 +4858,7 @@ func (a *App) ApplyModelRoundTimeout(cfg *config.Config) (persisted bool, err er
 		ShowTokenUsage:      merged.UI.ShowTokenUsage,
 		HintsEnabled:        merged.UI.HintsEnabled,
 		ShowToolCalls:       merged.UI.ShowToolCalls,
+		ModelProvider:       runtimeProviderForConfig(merged),
 		ModelName:           merged.Model.Name,
 		ModelRoundTimeout:   desired,
 	}
@@ -4908,6 +4930,7 @@ func (a *App) applyUIConfigForSetting(cfg *config.Config, key string) error {
 		ShowTokenUsage:      merged.UI.ShowTokenUsage,
 		HintsEnabled:        merged.UI.HintsEnabled,
 		ShowToolCalls:       merged.UI.ShowToolCalls,
+		ModelProvider:       runtimeProviderForConfig(merged),
 		ModelName:           merged.Model.Name,
 	}
 	tuiModel := a.tui
@@ -5037,6 +5060,7 @@ func (a *App) applyConfig(cfg *config.Config) (uint64, error) {
 		return 0, fmt.Errorf("failed to re-initialize client: %w", err)
 	}
 
+	cfg.CommitPreferenceChanges(a.config)
 	// The candidate is now runtime-valid. Persist and publish it in the same
 	// locked commit order as its revision. Persistence failure is non-fatal for
 	// this session but is surfaced after unlock.
@@ -5289,6 +5313,7 @@ func (a *App) applyConfig(cfg *config.Config) (uint64, error) {
 
 	// 8c. Update UI state (model name, etc.)
 	if a.tui != nil {
+		a.tui.SetProviderModels(runtimeProviderForConfig(a.config), a.config.Model.Name)
 		a.tui.SetCurrentModel(a.config.Model.Name)
 		if a.hasProgram() {
 			a.safeSendToProgramAsync(ui.KeyboardProfileMsg{Profile: a.config.UI.Keybindings})
@@ -5325,6 +5350,7 @@ func (a *App) applyConfig(cfg *config.Config) (uint64, error) {
 		ShowTokenUsage:      a.config.UI.ShowTokenUsage,
 		HintsEnabled:        a.config.UI.HintsEnabled,
 		ShowToolCalls:       a.config.UI.ShowToolCalls,
+		ModelProvider:       runtimeProviderForConfig(a.config),
 		ModelName:           a.config.Model.Name,
 		ModelRoundTimeout:   a.config.Tools.ModelRoundTimeout,
 	}
@@ -5489,7 +5515,7 @@ func (a *App) applySettingToggle(requestID, key string, on bool) ui.SettingToggl
 // re-invoking the login command with the captured key. The key never reaches
 // the model or plaintext scrollback — the command's result masks it. Runs on a
 // worker so the UI goroutine that triggered it isn't blocked by ApplyConfig.
-func (a *App) handleKeyEntrySubmit(requestID, provider, key string) {
+func (a *App) handleKeyEntrySubmit(requestID, provider, key, modelID string) {
 	a.safeGo("login-key-entry-apply", func() {
 		// The masked modal used to execute /login outside the foreground gate.
 		// A provider switch could therefore clear the session while a model/tool
@@ -5541,7 +5567,8 @@ func (a *App) handleKeyEntrySubmit(requestID, provider, key string) {
 
 		ctx, cancel := context.WithTimeout(foregroundCtx, 60*time.Second)
 		defer cancel()
-		result, err := a.commandHandler.Execute(ctx, "login", []string{provider, key}, a)
+		login := commands.LoginCommand{ModelID: modelID, Masked: true}
+		result, err := login.Execute(ctx, []string{provider, key}, a)
 		outcome.Success, outcome.Warning, outcome.Message = keyEntryCommandOutcome(result, err)
 		outcome.Output = result
 	})
@@ -5566,38 +5593,6 @@ func keyEntryCommandOutcome(result string, err error) (success, warning bool, me
 		return true, true, strings.TrimSpace(strings.TrimPrefix(firstLine, "⚠"))
 	default:
 		return false, false, firstLine
-	}
-}
-
-// stripLegacySystemMessages removes old-style system prompt messages from session history.
-// Before Phase 1, system prompt was injected as history[0] (user message) + history[1] (model ack).
-// Now system prompt is passed via API parameter, so these legacy messages waste tokens.
-func (a *App) stripLegacySystemMessages() {
-	history := a.session.GetHistory()
-	if len(history) < 2 {
-		return
-	}
-
-	stripCount := 0
-
-	// Check if first message is a legacy system prompt (user role, long text with system prompt markers)
-	if history[0].Role == string(genai.RoleUser) && len(history[0].Parts) > 0 {
-		text := history[0].Parts[0].Text
-		if len(text) > 500 && (strings.Contains(text, "You are") || strings.Contains(text, "MANDATORY") || strings.Contains(text, "available tools")) {
-			stripCount = 1
-			// Also check for model acknowledgment
-			if len(history) >= 2 && history[1].Role == string(genai.RoleModel) && len(history[1].Parts) > 0 {
-				ackText := history[1].Parts[0].Text
-				if len(ackText) < 200 && (strings.Contains(ackText, "understand") || strings.Contains(ackText, "I'll") || strings.Contains(ackText, "help")) {
-					stripCount = 2
-				}
-			}
-		}
-	}
-
-	if stripCount > 0 {
-		a.session.SetHistory(history[stripCount:])
-		logging.Info("stripped legacy system messages from restored session", "count", stripCount)
 	}
 }
 
@@ -5645,23 +5640,24 @@ func (a *App) buildModelEnhancement() string {
 	}
 	modelName := a.config.Model.Name
 	profile := client.GetModelProfile(modelName)
+	provider := runtimeProviderForConfig(a.config)
 	var enhancement string
 
-	if profile.Family == "glm" {
+	if provider == "glm" && profile.Family == "glm" {
 		enhancement += "\n\n**GLM Execution Policy:** For multi-step work, state a short plan and keep the todo list current. Use the 1M context deliberately: batch independent reads/searches, retain verified facts, and do not repeat a read/grep without a new question. After tool results, briefly synthesize what changed and choose the single next action; never stop immediately after a tool call. Before claiming completion, inspect the resulting diff or files and run the narrowest relevant verification. A tool succeeding is evidence, not completion: finish only when the user's requested behavior is implemented and verified."
 	}
 
-	if profile.Family == "deepseek" {
+	if provider == "deepseek" && profile.Family == "deepseek" {
 		// Keep exploration bounded and verify edits despite the large context window.
 		enhancement += "\n\n**DeepSeek Execution Policy:** Match Claude-Code-style execution: for multi-step work, create a live todo list before editing and keep exactly one item in progress. Plan briefly before tools. 1M context is not a license to re-read — remember what you already loaded. Prefer grep -> targeted read, then edit. After code edits, run the narrowest verification (targeted go test / pytest / cargo check) and cite the result before finalising. Before the final answer, inspect git status or git diff when files changed, and do not claim changes you did not verify. After 3 tool calls: consolidate Established / Unknown / Next before continuing."
 	}
 
-	if strings.Contains(strings.ToLower(modelName), "flash") {
+	if provider != "ollama" && strings.Contains(strings.ToLower(modelName), "flash") {
 		enhancement += "\n\n**Flash Model Note:** Keep responses detailed with specific file:line references despite speed optimizations."
 	}
 
 	// Ollama models: per-model prompting + tool calling fallback
-	if a.config.API.Backend == "ollama" {
+	if provider == "ollama" {
 		// Add per-model prompt enhancement based on model profile
 		enhancement += client.ModelPromptEnhancement(modelName)
 

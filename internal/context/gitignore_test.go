@@ -105,6 +105,9 @@ func TestGitignore_LinkedWorktreeUsesCommonDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+wtGitDir+"\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(wtGitDir, "gitdir"), []byte(filepath.Join(wt, ".git")+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
 
 	EnsureGokinGitignore(wt)
 

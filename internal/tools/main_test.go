@@ -2,6 +2,7 @@ package tools
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -13,6 +14,8 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	os.Setenv("GOKIN_SSH_RUNTIME_DIR", root)
+	// Hosted clients in these tests must not change the user's provider scores.
+	os.Setenv("GOKIN_PROVIDER_HEALTH_FILE", filepath.Join(root, "provider_health.json"))
 	code := m.Run()
 	os.RemoveAll(root)
 	os.Exit(code)

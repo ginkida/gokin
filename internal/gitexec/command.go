@@ -25,5 +25,5 @@ func CommandContext(ctx context.Context, args ...string) *exec.Cmd {
 	if path, ok := ctx.Value(executableKey{}).(string); ok {
 		name = path
 	}
-	return exec.CommandContext(ctx, name, append(safe, args...)...)
+	return exec.CommandContext(ctx, name, append(safe, withoutDiffPrograms(args)...)...)
 }

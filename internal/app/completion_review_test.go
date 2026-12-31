@@ -18,14 +18,16 @@ func TestAppRecordResponseEvidence_TracksReadsSearchesAndVerification(t *testing
 	app.recordResponseEvidence("grep", map[string]any{"pattern": "HandleUser", "glob": "**/*.go"}, tools.ToolResult{Success: true})
 	app.recordResponseEvidence("glob", map[string]any{"pattern": "internal/**/*.go"}, tools.ToolResult{Success: false})
 
-	snapshot := app.snapshotResponseEvidence()
+	ctx := tools.ContextWithTurnVerification(t.Context())
+	tools.RecordHeadlessVerificationCheck(ctx, "check", "go test ./internal/...", "passed")
+	snapshot := app.snapshotResponseEvidence(tools.TurnVerification(ctx))
 	if got, want := snapshot.ReadPaths, []string{"internal/handler.go"}; len(got) != len(want) || got[0] != want[0] {
 		t.Fatalf("ReadPaths = %v, want %v", got, want)
 	}
 	if got := snapshot.Searches; len(got) != 1 || got[0] != `grep "HandleUser" in **/*.go` {
 		t.Fatalf("Searches = %v", got)
 	}
-	if got := snapshot.VerificationCommands; len(got) != 1 || got[0] != "go test ./internal/..." {
+	if got := snapshot.Verification.OutcomeLabels(); len(got) != 1 || got[0] != "go test ./internal/..." {
 		t.Fatalf("VerificationCommands = %v", got)
 	}
 
@@ -35,7 +37,7 @@ func TestAppRecordResponseEvidence_TracksReadsSearchesAndVerification(t *testing
 		"files_read: internal/handler.go",
 		`searches: grep "HandleUser" in **/*.go`,
 		"files_changed_by_tools: internal/handler.go",
-		"verification: go test ./internal/...",
+		"verification: passed · go test ./internal/...",
 	} {
 		if !strings.Contains(formatted, needle) {
 			t.Fatalf("formatted ledger missing %q:\n%s", needle, formatted)

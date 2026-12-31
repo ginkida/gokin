@@ -26,9 +26,10 @@ func TestAgentDoneGateVerificationDenialSkipsAutoFix(t *testing.T) {
 	a.recordToolExecution("edit", map[string]any{"file_path": "m.go"}, tools.NewSuccessResult("edited"))
 	ctx, state := tools.ContextWithHeadlessPermissions(t.Context(), false, "acceptEdits")
 	var output strings.Builder
-	fixes, generation := 0, -1
-	if outcome, err := a.runDoneGateAtBreak(ctx, "Update m.go", &output, &fixes, &generation); err != nil || outcome != agentGateSkipped || fixes != 0 {
-		t.Fatalf("denied verifier started auto-fix: outcome=%d fixes=%d output=%s", outcome, fixes, output.String())
+	fixes, generation := donegate.RepairState{}, -1
+	outcome, err := a.runDoneGateAtBreak(ctx, "Update m.go", &output, &fixes, &generation)
+	if err != nil || outcome != agentGateSkipped || fixes.Attempts != 0 {
+		t.Fatalf("denied verifier started auto-fix: outcome=%d fixes=%d output=%s", outcome, fixes.Attempts, output.String())
 	}
 	if state.Verification().Status != "denied" || len(state.Denials()) != 0 {
 		t.Fatalf("missing receipt: %+v denials=%v", state.Verification(), state.Denials())

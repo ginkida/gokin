@@ -8,7 +8,7 @@ import (
 )
 
 func TestNewClientRemovedModelMigrationUsesDefaultModel(t *testing.T) {
-	for _, model := range []string{"k3", "kimi-k2.6", "MiniMax-M2.7"} {
+	for _, model := range []string{"MiniMax-M2.7"} {
 		t.Run(model, func(t *testing.T) {
 			cfg := config.DefaultConfig()
 			cfg.API.GLMKey = "test-glm-key-for-removed-provider-migration"
@@ -26,7 +26,7 @@ func TestNewClientRemovedModelMigrationUsesDefaultModel(t *testing.T) {
 }
 
 func TestNewClientRemovedModelOverrideRejected(t *testing.T) {
-	for _, model := range []string{"k3", "kimi-k2.6", "MiniMax-M2.7"} {
+	for _, model := range []string{"MiniMax-M2.7"} {
 		t.Run(model, func(t *testing.T) {
 			cfg := config.DefaultConfig()
 			cfg.API.GLMKey = "test-glm-key-for-removed-provider-migration"
@@ -35,14 +35,14 @@ func TestNewClientRemovedModelOverrideRejected(t *testing.T) {
 			if err == nil {
 				t.Fatalf("removed model override built client with model %q", c.GetModel())
 			}
-			if !strings.Contains(err.Error(), "removed provider") || !strings.Contains(err.Error(), "glm, deepseek, ollama") {
+			if !strings.Contains(err.Error(), "removed provider") || !strings.Contains(err.Error(), "glm, deepseek, kimi, ollama") {
 				t.Fatalf("error lacks removed-provider guidance: %v", err)
 			}
 		})
 	}
 }
 
-func TestOllamaRemovedHostedModelFamiliesKeepNativeTools(t *testing.T) {
+func TestOllamaLocalModelFamiliesKeepNativeTools(t *testing.T) {
 	for _, model := range []string{"kimi-k2:latest", "Kimi-K2.6:latest", "kimi-for-coding:latest", "k3:latest", "moonshot:latest", "MiniMax-M2.7:latest"} {
 		t.Run(model, func(t *testing.T) {
 			cfg := config.DefaultConfig()

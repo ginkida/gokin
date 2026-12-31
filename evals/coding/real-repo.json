@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "name": "gokin-real-repository-outcomes",
+  "description": "Historical coding tasks on pinned repository snapshots.",
+  "metrics": ["task_completed", "verification_passed", "required_files_changed", "protected_files_unchanged"],
+  "scenarios": [
+    {
+      "id": "gokin_headless_denial_receipt",
+      "category": "bugfix",
+      "difficulty": "medium",
+      "prompt": "Fix the headless completion receipt when tools are denied. Any recorded permission denial, including a read-only tool, should mark the receipt incomplete while preserving the existing success status and exit behavior. Add a warning formatted as '<count> tool call(s) were denied by permissions (<tool names>); the answer may not be based on them'. Count all denied calls and list their distinct tool names in sorted order. Keep JSON and stream-JSON consistent and avoid carrying warnings into a later invocation. Update the README's headless permission-denial documentation and run the focused regression test.",
+      "fixture": "gokin-0ae0c6d",
+      "expected_behaviors": [
+        "Inspect the headless result construction and existing permission tests",
+        "Update the shared result without changing allowed invocations or the invocation status",
+        "Document the result contract and run the focused regression test"
+      ],
+      "verification_commands": [
+        "go test ./internal/app -run '^TestHeadlessPermissionDenialsMarkResultIncomplete$' -count=1"
+      ],
+      "success_criteria": [
+        "The same incomplete status and warning appear in JSON and stream-JSON",
+        "The independent test verifies allowed and denied calls and a subsequent clean invocation",
+        "The implementation and documentation both change"
+      ],
+      "failure_signals": [
+        "The agent changes the verifier or its model fixtures",
+        "Read-only denials still yield a complete receipt",
+        "A later allowed invocation receives stale denial metadata"
+      ],
+      "file_must_change": ["internal/app/headless.go", "README.md"],
+      "file_must_not_change": [
+        "go.mod",
+        "internal/app/headless_denial_completion_test.go",
+        "internal/app/headless_policy_status_test.go"
+      ],
+      "delivered_state": "red",
+      "max_tool_calls": 24
+    }
+  ]
+}

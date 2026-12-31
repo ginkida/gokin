@@ -58,6 +58,10 @@ func (t *Trace) Phase(name string) {
 	defer t.mu.Unlock()
 	now := time.Now()
 	t.finishPhaseLocked(now)
+	if t.group == "between_turns" {
+		t.endIdleLocked(name, now)
+		return
+	}
 	t.phase, t.phaseStart = name, now
 }
 
@@ -96,8 +100,17 @@ func (t *Trace) groupLocked(group, phase string, now time.Time) {
 	}
 	t.group, t.phase, t.groupStart, t.phaseStart = group, phase, now, now
 	t.groupPhases = map[string]time.Duration{}
-	t.warned = false
+	// Waiting for the host's next prompt is neither slow startup nor shutdown.
+	t.warned = group == "between_turns"
 	t.armWarningLocked()
+}
+
+// endIdleLocked moves an idle connection into shutdown, so the wait for a
+// prompt that never came is not measured as teardown.
+func (t *Trace) endIdleLocked(phase string, now time.Time) {
+	t.between += now.Sub(t.turnEnd)
+	t.turnEnd = now
+	t.groupLocked("shutdown", phase, now)
 }
 
 func (t *Trace) armWarningLocked() {
@@ -151,7 +164,13 @@ func (t *Trace) StartTurn() {
 	t.groupLocked("run", "headless", now)
 }
 
-func (t *Trace) EndTurn() {
+func (t *Trace) EndTurn() { t.endTurn("shutdown", "background_control") }
+
+// EndTurnAwaitingInput ends a turn on a connection that may send another one.
+// Shutdown starts with the next phase instead of with the idle wait.
+func (t *Trace) EndTurnAwaitingInput() { t.endTurn("between_turns", "await_input") }
+
+func (t *Trace) endTurn(group, phase string) {
 	if t == nil {
 		return
 	}
@@ -164,7 +183,7 @@ func (t *Trace) EndTurn() {
 	t.finishPhaseLocked(now)
 	t.run += now.Sub(t.turnStart)
 	t.turnStart, t.turnEnd = time.Time{}, now
-	t.groupLocked("shutdown", "background_control", now)
+	t.groupLocked(group, phase, now)
 }
 
 func (t *Trace) Finish() Timing {
@@ -177,6 +196,9 @@ func (t *Trace) Finish() Timing {
 		now := time.Now()
 		t.warnLocked(now)
 		t.finishPhaseLocked(now)
+		if t.group == "between_turns" {
+			t.endIdleLocked("", now)
+		}
 		t.finished = now
 		if t.timer != nil {
 			t.timer.Stop()

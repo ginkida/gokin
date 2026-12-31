@@ -584,7 +584,7 @@ func TestSetupAPIKey_KeyTooShort(t *testing.T) {
 	t.Setenv("GOKIN_SKIP_VALIDATION", "1")
 
 	r := bufio.NewReader(strings.NewReader("short\n"))
-	err := setupAPIKey(r, "glm")
+	err := setupAPIKey(r, "glm", "")
 	if err == nil {
 		t.Fatal("expected error for short key")
 	}
@@ -595,7 +595,7 @@ func TestSetupAPIKey_UnknownProvider(t *testing.T) {
 	withStdinTerminal(t, false)
 
 	r := bufio.NewReader(strings.NewReader(""))
-	err := setupAPIKey(r, "nonexistent")
+	err := setupAPIKey(r, "nonexistent", "")
 	if err == nil {
 		t.Fatal("expected error for unknown provider")
 	}
@@ -606,8 +606,8 @@ func TestSetupAPIKey_Success(t *testing.T) {
 	withStdinTerminal(t, false)
 	t.Setenv("GOKIN_SKIP_VALIDATION", "1")
 
-	r := bufio.NewReader(strings.NewReader("valid-api-key-1234567890abcdef\n"))
-	err := setupAPIKey(r, "glm")
+	r := bufio.NewReader(strings.NewReader("valid-api-key-1234567890abcdef\n\n"))
+	err := setupAPIKey(r, "glm", "")
 	if err != nil {
 		t.Fatalf("setupAPIKey: %v", err)
 	}
@@ -629,7 +629,7 @@ func TestSetupOllama_InvalidChoice(t *testing.T) {
 	// Invalid choice → defaults to Local → needs model name + URL (3 lines total)
 	input := "invalid\ncustom-model\n\n"
 	r := bufio.NewReader(strings.NewReader(input))
-	err := setupOllama(r)
+	err := setupOllama(r, "")
 	if err != nil {
 		t.Fatalf("setupOllama with invalid choice: %v", err)
 	}
@@ -646,7 +646,7 @@ func TestSetupOllama_Local(t *testing.T) {
 
 	input := "1\ncustom-model\nhttp://localhost:11434\n"
 	r := bufio.NewReader(strings.NewReader(input))
-	err := setupOllama(r)
+	err := setupOllama(r, "")
 	if err != nil {
 		t.Fatalf("setupOllama Local: %v", err)
 	}
@@ -664,7 +664,7 @@ func TestSetupOllama_Cloud(t *testing.T) {
 
 	input := "2\nollama-cloud-key-1234567890\ngemma3\n"
 	r := bufio.NewReader(strings.NewReader(input))
-	err := setupOllama(r)
+	err := setupOllama(r, "")
 	if err != nil {
 		t.Fatalf("setupOllama Cloud: %v", err)
 	}
@@ -682,7 +682,7 @@ func TestSetupOllama_Cloud_ShortKey(t *testing.T) {
 
 	input := "2\nshort\n"
 	r := bufio.NewReader(strings.NewReader(input))
-	err := setupOllama(r)
+	err := setupOllama(r, "")
 	if err == nil {
 		t.Fatal("expected error for short cloud key")
 	}
@@ -695,9 +695,12 @@ func TestSetupOllama_Cloud_ShortKey(t *testing.T) {
 func TestSetupOllamaLocal_DefaultModel(t *testing.T) {
 	withTempConfigDir(t)
 
-	input := "\n\n"
-	r := bufio.NewReader(strings.NewReader(input))
-	err := setupOllamaLocal(r)
+	r := bufio.NewReader(strings.NewReader("\n\n"))
+	tag, err := chooseOllamaModel(r, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = setupOllamaLocal(r, tag)
 	if err != nil {
 		t.Fatalf("setupOllamaLocal: %v", err)
 	}
@@ -715,7 +718,7 @@ func TestSetupOllamaCloud_Success(t *testing.T) {
 
 	input := "ollama-cloud-key-1234567890\nllama3.2\n"
 	r := bufio.NewReader(strings.NewReader(input))
-	err := setupOllamaCloud(r)
+	err := setupOllamaCloud(r, "")
 	if err != nil {
 		t.Fatalf("setupOllamaCloud: %v", err)
 	}
@@ -727,7 +730,7 @@ func TestSetupOllamaCloud_ShortKey(t *testing.T) {
 
 	input := "short\n"
 	r := bufio.NewReader(strings.NewReader(input))
-	err := setupOllamaCloud(r)
+	err := setupOllamaCloud(r, "")
 	if err == nil {
 		t.Fatal("expected error for short key")
 	}

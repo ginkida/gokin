@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -44,13 +45,14 @@ var (
 	// via `-X main.version=$(git describe --tags)` — see .github/workflows/release.yml.
 	// Bump this when merging a sprint worth of changes so `go build` without
 	// ldflags still shows something sensible in /version.
-	version                = "0.104.1"
+	version                = "0.105.0"
 	cfgFile                string
 	model                  string
 	reasoningEffort        string
 	sdkThinkingMode        string
 	sdkThinkingTokens      int32
 	sdkThinkingDisplay     string
+	contextWindow          int
 	provider               string
 	baseURL                string
 	runSetup               bool
@@ -67,6 +69,7 @@ var (
 	printMode              bool
 	verbose                bool
 	includePartialMessages bool
+	forwardSubagentText    bool
 	permissionPromptTool   string
 	awaitSDKInitialize     bool
 	sdkInitializeFieldList string
@@ -119,7 +122,7 @@ var headlessStdinFirstByteTimeout = 3 * time.Second
 // config.DefaultConfig: the claim went stale once already, still naming DeepSeek
 // after the default moved to GLM.
 const rootLongHelp = `Gokin is a CLI tool for AI-assisted coding. Supports GLM
-(default), DeepSeek, and Ollama. It provides an
+(default), DeepSeek, Kimi Code, and Ollama. It provides an
 interactive chat interface with tools for reading, writing, and
 editing files, running commands, and orchestrating multi-agent
 workflows — with zero proxies between you and the provider you
@@ -149,17 +152,19 @@ func newRootCommand() *cobra.Command {
 	// Global flags
 	rootCmd.PersistentFlags().StringVar(&permissionPromptTool, "permission-prompt-tool", "", "SDK permission transport (stdio only)")
 	rootCmd.PersistentFlags().BoolVar(&includePartialMessages, "include-partial-messages", false, "include model stream events in SDK stream-json output")
+	rootCmd.PersistentFlags().BoolVar(&forwardSubagentText, "forward-subagent-text", false, "include foreground subagent text and thinking in SDK stream-json output")
 	rootCmd.PersistentFlags().BoolVar(&verbose, "verbose", false, "emit Claude Agent SDK text envelopes with stream-json output")
 	rootCmd.PersistentFlags().BoolVar(&awaitSDKInitialize, "await-initialize", false, "require an initial SDK control request on stdin")
 	rootCmd.PersistentFlags().StringVar(&sdkInitializeFieldList, "initialize-fields", "", "read settings and/or disallowedTools from the first SDK initialize request")
 	rootCmd.PersistentFlags().StringArrayVar(&sdkMCPConfigSources, "mcp-config", nil, "load SDK MCP servers from a JSON document or file")
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default is $HOME/.config/gokin/config.yaml)")
-	rootCmd.PersistentFlags().StringVar(&model, "model", "", "model to use (default depends on provider)")
-	rootCmd.PersistentFlags().StringVar(&reasoningEffort, "effort", "", "GLM-5.3 reasoning effort for this run: auto, low, high, or max")
+	rootCmd.PersistentFlags().StringVar(&model, "model", "", "model ID for this run (see gokin models)")
+	rootCmd.PersistentFlags().IntVar(&contextWindow, "context-window", 0, "context limit for this run in tokens. With models use, save for this model (0 to reset)")
+	rootCmd.PersistentFlags().StringVar(&reasoningEffort, "effort", "", "reasoning effort for GLM-5.3/5.4 or Kimi K3: auto, low, high, or max")
 	rootCmd.PersistentFlags().StringVar(&sdkThinkingMode, "thinking", "", "SDK launch thinking mode: adaptive or disabled")
 	rootCmd.PersistentFlags().Int32Var(&sdkThinkingTokens, "max-thinking-tokens", 0, "SDK launch thinking budget")
 	rootCmd.PersistentFlags().StringVar(&sdkThinkingDisplay, "thinking-display", "", "SDK thinking display mode (omitted)")
-	rootCmd.PersistentFlags().StringVar(&provider, "provider", "", "provider to use for this run (glm, deepseek, ollama)")
+	rootCmd.PersistentFlags().StringVar(&provider, "provider", "", "provider to use for this run ("+strings.Join(config.ProviderNames(), ", ")+")")
 	rootCmd.PersistentFlags().StringVar(&baseURL, "base-url", "", "custom provider API base URL for this run (in-memory only)")
 	rootCmd.PersistentFlags().BoolVar(&runSetup, "setup", false, "run the setup wizard")
 	rootCmd.PersistentFlags().BoolVarP(&continueLast, "continue", "c", false, "continue the most recent session in this workspace")
@@ -226,6 +231,10 @@ func newRootCommand() *cobra.Command {
 	rootCmd.AddCommand(newDoctorCmd())
 	rootCmd.AddCommand(newMCPCmd())
 	rootCmd.AddCommand(newSessionsCmd())
+	rootCmd.AddCommand(newModelsCmd())
+	_ = rootCmd.RegisterFlagCompletionFunc("provider", cobra.FixedCompletions(config.ProviderNames(), cobra.ShellCompDirectiveNoFileComp))
+	_ = rootCmd.RegisterFlagCompletionFunc("model", completeModelIDs)
+	_ = rootCmd.RegisterFlagCompletionFunc("effort", cobra.FixedCompletions([]string{"auto", "low", "high", "max"}, cobra.ShellCompDirectiveNoFileComp))
 	rootCmd.AddCommand(plugins.NewCommand(func() (plugins.Options, error) {
 		if bare {
 			return plugins.Options{}, fmt.Errorf("plugin management is unavailable in bare mode")
@@ -424,9 +433,15 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 	if err != nil {
 		return err
 	}
+	setupCompleted := false
 	applyLaunchConfig := func(cfg *config.Config) (string, error) {
+		finish := cfg.TrackRunOverrides()
+		defer finish()
 		nativeModel, nativeProvider := cfg.Model.Name, launchModelProvider(cfg)
 		if err := applyRunConfigOverrides(cfg, version, provider, model, baseURL, noSessionPersistence); err != nil {
+			return "", err
+		}
+		if err := config.NormalizeConfig(cfg); err != nil {
 			return "", err
 		}
 		if flagSettings.SandboxEnabled {
@@ -435,8 +450,10 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 			}
 		}
 		active := launchModelProvider(cfg)
-		if selectedProvider := config.GetProvider(active); selectedProvider != nil &&
-			(provider != "" || active != nativeProvider) {
+		if model == "" {
+			nativeModel = cfg.Model.Name
+		} else if selectedProvider := config.GetProvider(active); selectedProvider != nil &&
+			(active != nativeProvider || nativeModel == "" || nativeModel == config.DefaultGLMModel) {
 			nativeModel = selectedProvider.DefaultModel
 		}
 		if !explicitModel && flagSettings.Model != nil {
@@ -444,13 +461,13 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 			if err != nil {
 				return "", fmt.Errorf("settings model: %w", err)
 			}
-			cfg.Model.Name, cfg.Model.Preset = selected, ""
+			cfg.Model.SelectName(selected)
 		}
 		effort := reasoningEffort
 		if !explicitEffort && flagSettings.EffortLevel != nil {
 			effort = *flagSettings.EffortLevel
 		} else if !explicitEffort && !bare && !cfg.Bare && settingSources.Includes(claudesources.User) &&
-			active == "glm" && config.GLMAlwaysOnReasoning(cfg.Model.Name) {
+			config.SupportsReasoningEffort(active, cfg.Model.Name) {
 			if dir, err := hooks.ClaudeUserSettingsDir(); err == nil {
 				effort = claudesources.ReadUserModelEffort(dir, cfg.Model.Name)
 			}
@@ -623,9 +640,10 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 			// clearly" contract.
 			return fmt.Errorf("--setup requires an interactive terminal; it cannot run with --headless")
 		}
-		if err := setup.RunSetupWizard(); err != nil {
+		if err := setup.RunSetupWizardFor(provider, model); err != nil {
 			return err
 		}
+		setupCompleted = true
 		// Continue to start the app after setup
 	}
 
@@ -653,13 +671,21 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 	// Validate configuration - if no API key, run setup wizard automatically
 	if err := cfg.Validate(); err != nil {
 		if errors.Is(err, config.ErrMissingAuth) {
-			if effectiveHeadless {
+			if effectiveHeadless || setupCompleted {
+				if p := config.GetProvider(cfg.ModelProvider()); p != nil && len(p.EnvVars) > 0 {
+					return fmt.Errorf("missing authentication for %s: set %s or run gokin --setup --provider %s", p.DisplayName, p.EnvVars[0], p.Name)
+				}
 				return err
 			}
 			// No API key configured - run setup wizard
-			if err := setup.RunSetupWizard(); err != nil {
+			setupProvider := provider
+			if setupProvider == "" && model == "" && cfg.ModelProvider() != "glm" {
+				setupProvider = cfg.ModelProvider()
+			}
+			if err := setup.RunSetupWizardFor(setupProvider, model); err != nil {
 				return err
 			}
+			setupCompleted = true
 			// Reload config after setup
 			cfg, err = loadConfiguredConfig(cfgFile)
 			if err != nil {
@@ -1107,9 +1133,14 @@ func runApp(cmd *cobra.Command, args []string) (runErr error) {
 	if effectiveHeadless {
 		failureKind = "execution"
 		jsonEnvelopeWritten = isStructuredHeadlessOutput(headlessFormat)
+		forwardText := forwardSubagentText
+		if !cmd.Flags().Changed("forward-subagent-text") {
+			forwardText, _ = strconv.ParseBool(strings.TrimSpace(os.Getenv("CLAUDE_CODE_FORWARD_SUBAGENT_TEXT")))
+		}
 		opts := app.HeadlessOptions{
 			SDKProtocol:            verbose && headlessFormat == app.HeadlessOutputStreamJSON,
 			IncludePartialMessages: includePartialMessages,
+			ForwardSubagentText:    forwardText,
 			Lifecycle:              trace,
 			OutputFormat:           headlessFormat,
 			Stdout:                 os.Stdout,
@@ -1871,10 +1902,7 @@ func loadConfiguredConfig(path string) (*config.Config, error) {
 }
 
 func launchModelProvider(cfg *config.Config) string {
-	if cfg.Model.Provider != "" && cfg.Model.Provider != "auto" {
-		return cfg.Model.Provider
-	}
-	return cfg.API.GetActiveProvider()
+	return cfg.ModelProvider()
 }
 
 func applyRunConfigOverrides(
@@ -1886,6 +1914,10 @@ func applyRunConfigOverrides(
 		return fmt.Errorf("config is nil")
 	}
 	cfg.Version = runtimeVersion
+	if contextWindow < 0 {
+		return fmt.Errorf("--context-window must be a positive token count or 0 for the model default")
+	}
+	cfg.Context.RuntimeWindow = contextWindow
 	if err := applyRuntimeOverrides(cfg, providerName, modelName); err != nil {
 		return err
 	}
@@ -1937,8 +1969,8 @@ func applyRuntimeEffortOverride(cfg *config.Config, effort string) error {
 	if err := config.ValidateReasoningEffort(effort); err != nil {
 		return err
 	}
-	if !config.GLMAlwaysOnReasoning(cfg.Model.Name) {
-		return fmt.Errorf("--effort requires GLM-5.3 or GLM-5.3-Flash (current model: %s)", cfg.Model.Name)
+	if !config.SupportsReasoningEffort(cfg.ModelProvider(), cfg.Model.Name) {
+		return fmt.Errorf("--effort requires an effort-capable model such as GLM-5.4 or Kimi K3.1 Pro (current model: %s)", cfg.Model.Name)
 	}
 	cfg.Model.ReasoningEffort = effort
 	return nil
@@ -2369,42 +2401,48 @@ func applyRuntimeOverrides(cfg *config.Config, providerOverride, modelOverride s
 		if p == nil {
 			return fmt.Errorf("unknown provider %q (supported: %s)", providerOverride, strings.Join(config.ProviderNames(), ", "))
 		}
-		cfg.API.ActiveProvider = providerOverride
-		cfg.API.Backend = providerOverride
-		cfg.Model.Provider = providerOverride
-		if modelOverride == "" && p.DefaultModel != "" {
-			cfg.Model.Name = p.DefaultModel
+		// Background respawns supply --provider to protect the history
+		// boundary. Re-selecting the same backend must keep a saved model.
+		// Ollama owns its local tags, even ones named like a hosted model.
+		named := config.DetectKnownProviderFromModel(cfg.Model.Name)
+		chosen := strings.TrimSpace(cfg.API.ActiveProvider)
+		if chosen == "" && cfg.API.Backend != "glm" { // the older alias; glm is also its default
+			chosen = strings.TrimSpace(cfg.API.Backend)
 		}
+		if modelOverride == "" && cfg.ModelProvider() == p.Name &&
+			(p.Name == "ollama" || cfg.Model.Provider == p.Name || cfg.Model.Preset != "" || named == p.Name ||
+				named == "" && strings.EqualFold(chosen, p.Name)) {
+			cfg.ActivateProvider(p)
+			return nil
+		}
+		cfg.SelectProvider(p)
 	}
 
-	if modelOverride != "" {
-		modelAlias := strings.EqualFold(modelOverride, "haiku")
-		if modelAlias {
-			active := cfg.Model.Provider
-			if active == "" || active == "auto" {
-				active = cfg.API.GetActiveProvider()
-			}
-			current := cfg.Model.Name
-			if providerOverride != "" {
-				current = config.GetProvider(active).DefaultModel
-			}
-			resolved, err := config.SmallFastModel(active, current)
-			if err != nil {
-				return err
-			}
-			modelOverride = resolved
-		}
-		cfg.Model.Name = modelOverride
-		cfg.Model.Preset = ""
-		if providerOverride == "" && !modelAlias {
-			if detected := config.DetectKnownProviderFromModel(modelOverride); detected != "" {
-				cfg.Model.Provider = detected
-				cfg.API.ActiveProvider = detected
-				cfg.API.Backend = detected
-			}
-		}
+	if modelOverride == "" {
+		return nil
 	}
 
+	// Infer a hosted provider from a full ID before changing the model. An
+	// explicit --provider ollama owns its local tags, even "kimi-k2:latest".
+	if providerOverride == "" && !(cfg.ModelProvider() == "ollama" && strings.Contains(modelOverride, ":")) {
+		if detected := config.DetectKnownProviderFromModel(modelOverride); detected != "" {
+			cfg.SelectProvider(config.GetProvider(detected))
+		}
+	}
+	active := cfg.ModelProvider()
+	if err := config.ValidateModelSelection(active, cfg.Model.Name, modelOverride); err != nil {
+		return err
+	}
+	if strings.EqualFold(modelOverride, "haiku") {
+		resolved, err := config.SmallFastModel(active, cfg.Model.Name)
+		if err != nil {
+			return err
+		}
+		modelOverride = resolved
+	} else if active == "kimi" {
+		modelOverride = config.KimiModelAlias(cfg.Model.Name, modelOverride)
+	}
+	cfg.Model.SelectName(modelOverride)
 	return nil
 }
 

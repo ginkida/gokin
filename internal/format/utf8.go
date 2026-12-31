@@ -2,6 +2,32 @@ package format
 
 import "unicode/utf8"
 
+// ClipDiagnostic keeps the opening context and the final assertion or
+// traceback. The marker counts towards the rune limit. Scan only the ends
+// instead of allocating a rune slice proportional to the entire build log.
+func ClipDiagnostic(text string, limit int, marker string) string {
+	if limit <= 0 {
+		return ""
+	}
+	if len(text) <= limit || (len(text)/utf8.UTFMax <= limit && utf8.RuneCountInString(text) <= limit) {
+		return text
+	}
+	if utf8.RuneCountInString(marker) >= limit {
+		marker = "…"
+	}
+	budget := limit - utf8.RuneCountInString(marker)
+	start, end := 0, len(text)
+	for range budget / 3 {
+		_, n := utf8.DecodeRuneInString(text[start:])
+		start += n
+	}
+	for range budget - budget/3 {
+		_, n := utf8.DecodeLastRuneInString(text[:end])
+		end -= n
+	}
+	return text[:start] + marker + text[end:]
+}
+
 // TrimSplitTrailingRune removes ONLY a trailing UTF-8 sequence that a byte-budget
 // cut has split in half. It touches at most utf8.UTFMax-1 bytes and never scans
 // the whole slice.

@@ -9,7 +9,7 @@ import (
 // their directory. It does not inspect content or treat directory names as
 // secrets; callers decide whether a target is a file before applying the floor.
 func ClassifySensitivePath(path string) (sensitive bool, reason string) {
-	name := strings.ToLower(filepath.Base(path))
+	name := foldName(filepath.Base(path))
 	if name == ".env" || strings.HasPrefix(name, ".env.") {
 		for _, suffix := range []string{".example", ".sample", ".template", ".dist", ".defaults"} {
 			if strings.HasSuffix(name, suffix) {

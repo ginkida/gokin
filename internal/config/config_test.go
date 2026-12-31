@@ -139,9 +139,9 @@ func TestGetActiveKey(t *testing.T) {
 			want: "legacy",
 		},
 		{
-			name: "unknown provider falls back to legacy",
+			name: "unknown provider cannot claim a legacy credential",
 			api:  APIConfig{ActiveProvider: "unknown", APIKey: "fallback"},
-			want: "fallback",
+			want: "",
 		},
 	}
 

@@ -22,9 +22,9 @@ func TestRequiresThinkingReplay_ProviderMatrix(t *testing.T) {
 		// Anthropic native — strict.
 		{"anthropic native + thinking", DefaultAnthropicBaseURL, true, true},
 		{"empty url (anthropic default) + thinking", "", true, true},
-		// DeepSeek — strict for assistant tool-call turns: reasoning_content is required.
-
-		// GLM — tolerates.
+		{"Kimi Code international", DefaultKimiBaseURL, true, true},
+		{"Kimi Code China", "https://api.kimi.com/coding", true, true},
+		{"Kimi Code without thinking", DefaultKimiBaseURL, false, false},
 
 		// GLM — tolerates.
 		{"glm + thinking", "https://api.z.ai/api/anthropic", true, false},

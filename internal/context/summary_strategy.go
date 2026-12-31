@@ -2,6 +2,8 @@ package context
 
 import (
 	"context"
+	"slices"
+
 	"google.golang.org/genai"
 )
 
@@ -118,7 +120,7 @@ func CreateSummaryPlanWithContext(
 	}
 
 	// Hard limit check
-	if len(messages) > strategy.MaxHistorySize {
+	if strategy.MaxHistorySize > 0 && len(messages) > strategy.MaxHistorySize {
 		// Need aggressive summarization
 		strategy.RecentMessageCount = strategy.MaxHistorySize / 3
 		if strategy.RecentMessageCount < 5 {
@@ -127,25 +129,17 @@ func CreateSummaryPlanWithContext(
 	}
 
 	// Calculate split points
-	keepStart := strategy.InitialMessageCount
-	keepEnd := strategy.RecentMessageCount
-
-	// Ensure we don't overlap
-	if keepStart+keepEnd >= len(messages) {
-		keepEnd = len(messages) - keepStart - 1
-		if keepEnd < 0 {
-			keepEnd = 0
-		}
-	}
+	keepStart := min(len(messages), max(0, strategy.InitialMessageCount))
+	keepEnd := min(max(0, len(messages)-keepStart-1), max(0, strategy.RecentMessageCount))
 
 	// Adjust boundaries so FunctionCall/FunctionResponse pairs are not split
 	startBoundary := AdjustBoundaryForToolPairs(messages, keepStart)
 	endBoundary := AdjustBoundaryForToolPairs(messages, len(messages)-keepEnd)
 
-	// Safety: if adjustments caused boundaries to overlap or invert, fall back to originals
+	// No safe middle remains if the split lands inside one exchange.
+	// The recovery path can still use its bounded truncation fallback.
 	if startBoundary >= endBoundary {
-		startBoundary = keepStart
-		endBoundary = len(messages) - keepEnd
+		return &SummaryPlan{KeepStart: messages, Reason: "No complete exchange to summarize"}
 	}
 
 	// Build the plan
@@ -212,7 +206,7 @@ func refinePlanWithScoring(
 
 	// Rebuild plan with adjustments
 	refinedPlan := &SummaryPlan{
-		KeepStart:   append(plan.KeepStart, keepFromMiddle...),
+		KeepStart:   slices.Concat(plan.KeepStart, keepFromMiddle),
 		ToSummarize: newToSummarize,
 		KeepEnd:     plan.KeepEnd,
 		Reason:      "Plan refined with importance scoring",
@@ -309,7 +303,7 @@ func ApplySummaryPlan(
 ) []*genai.Content {
 	// If nothing to summarize, return original
 	if len(plan.ToSummarize) == 0 {
-		return append(plan.KeepStart, plan.KeepEnd...)
+		return slices.Concat(plan.KeepStart, plan.KeepEnd)
 	}
 
 	// Build new history: start + summary + end

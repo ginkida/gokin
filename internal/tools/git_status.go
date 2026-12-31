@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
+	"gokin/internal/gitexec"
 	"gokin/internal/security"
 
 	"google.golang.org/genai"
@@ -89,9 +93,12 @@ func (t *GitStatusTool) Execute(ctx context.Context, args map[string]any) (ToolR
 	// structured summary below names every file, so the old second
 	// `git status` subprocess (full human output appended after the
 	// summary) only duplicated content and doubled the cost per call.
-	cmdArgs := []string{"status", "--porcelain", "-b"}
+	cmdArgs := []string{"status", "--porcelain=v1", "-b"}
 	cmd := newProcessGroupCommand(ctx, "git", cmdArgs...)
 	cmd.Dir = absPath
+	if err := gitexec.SecureUnattended(ctx, cmd); err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
 
 	output, err := cmd.Output()
 	if err != nil {
@@ -106,7 +113,7 @@ func (t *GitStatusTool) Execute(ctx context.Context, args map[string]any) (ToolR
 		return NewErrorResult(fmt.Sprintf("git status failed: %s%s", err, detail)), nil
 	}
 
-	rawStatus := strings.TrimSpace(string(output))
+	rawStatus := strings.TrimSuffix(string(output), "\n")
 
 	// First "-b" line carries branch/ahead-behind context: "## main...origin/main [ahead 2]"
 	branch := ""
@@ -121,6 +128,10 @@ func (t *GitStatusTool) Execute(ctx context.Context, args map[string]any) (ToolR
 		}
 	}
 
+	submodules := gitexec.SubmoduleNote(ctx, absPath, "")
+	if len(fileLines) == 0 && submodules != "" {
+		return NewSuccessResult("No changes in this repository itself. " + submodules), nil
+	}
 	if len(fileLines) == 0 {
 		msg := "Nothing to commit, working tree clean."
 		if branch != "" {
@@ -141,12 +152,27 @@ func (t *GitStatusTool) Execute(ctx context.Context, args map[string]any) (ToolR
 			continue
 		}
 		status := line[:2] // XY
-		file := line[3:]
-		// Remove trailing whitespace from filename (rename targets have " -> ")
-		file = strings.TrimSpace(file)
-
-		x := status[0] // index (staging area)
-		y := status[1] // working tree
+		x := status[0]     // index (staging area)
+		y := status[1]     // working tree
+		path, original, err := parseGitStatusPaths(line[3:], gitStatusRename(x) || gitStatusRename(y))
+		if err != nil {
+			return NewErrorResult(fmt.Sprintf("invalid git status path: %v", err)), nil
+		}
+		file := displayGitStatusPath(path)
+		stagedFile, unstagedFile := file, file
+		if original != "" {
+			from := displayGitStatusPath(original)
+			moved := from + " -> " + file
+			if gitStatusRename(x) {
+				stagedFile = moved
+			}
+			if gitStatusRename(y) {
+				unstagedFile = moved
+				if !gitStatusRename(x) {
+					stagedFile = from
+				}
+			}
+		}
 
 		switch {
 		case status == "??":
@@ -154,14 +180,14 @@ func (t *GitStatusTool) Execute(ctx context.Context, args map[string]any) (ToolR
 		case x == 'U' || y == 'U' || status == "AA" || status == "DD":
 			conflicts = append(conflicts, file)
 		case x != ' ' && x != '?':
-			label := statusLabel(x) + " " + file
+			label := statusLabel(x) + " " + stagedFile
 			staged = append(staged, label)
 			if y != ' ' && y != '?' {
 				// File has both staged and unstaged changes
-				unstaged = append(unstaged, statusLabel(y)+" "+file+" (+ unstaged)")
+				unstaged = append(unstaged, statusLabel(y)+" "+unstagedFile+" (+ unstaged)")
 			}
 		case y != ' ' && y != '?':
-			unstaged = append(unstaged, statusLabel(y)+" "+file)
+			unstaged = append(unstaged, statusLabel(y)+" "+unstagedFile)
 		}
 	}
 
@@ -194,6 +220,9 @@ func (t *GitStatusTool) Execute(ctx context.Context, args map[string]any) (ToolR
 
 	// Actionable summary
 	builder.WriteString(actionableGitStatusSummary(staged, unstaged, untracked, conflicts))
+	if submodules != "" {
+		builder.WriteString("\n" + submodules + "\n")
+	}
 
 	// short=true appends the raw porcelain lines for machine-style reading.
 	// The non-short path appends NOTHING extra: the structured summary above
@@ -206,6 +235,51 @@ func (t *GitStatusTool) Execute(ctx context.Context, args map[string]any) (ToolR
 	}
 
 	return NewSuccessResult(builder.String()), nil
+}
+
+func gitStatusRename(code byte) bool {
+	return code == 'R' || code == 'C'
+}
+
+func parseGitStatusPaths(fields string, renamed bool) (path, original string, err error) {
+	if !renamed {
+		path, err := decodeGitStatusPath(fields)
+		return path, "", err
+	}
+	const separator = " -> "
+	split := strings.Index(fields, separator)
+	if strings.HasPrefix(fields, `"`) {
+		// An arrow inside a quoted name is part of that name.
+		source, err := strconv.QuotedPrefix(fields)
+		if err != nil {
+			return "", "", err
+		}
+		split = len(source)
+	}
+	if split < 0 || !strings.HasPrefix(fields[split:], separator) {
+		return "", "", fmt.Errorf("rename or copy is missing a destination")
+	}
+	original, err = decodeGitStatusPath(fields[:split])
+	if err != nil {
+		return "", "", err
+	}
+	path, err = decodeGitStatusPath(fields[split+len(separator):])
+	return path, original, err
+}
+
+func decodeGitStatusPath(path string) (string, error) {
+	if strings.HasPrefix(path, `"`) {
+		return strconv.Unquote(path)
+	}
+	return path, nil
+}
+
+func displayGitStatusPath(path string) string {
+	if !utf8.ValidString(path) || strings.ContainsAny(path, "\\,\"") ||
+		strings.ContainsFunc(path, func(r rune) bool { return unicode.IsSpace(r) || !unicode.IsPrint(r) }) {
+		return strconv.Quote(path)
+	}
+	return path
 }
 
 func statusLabel(code byte) string {

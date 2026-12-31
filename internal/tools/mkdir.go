@@ -108,6 +108,9 @@ func (t *MkdirTool) Execute(ctx context.Context, args map[string]any) (ToolResul
 		return NewErrorResult(fmt.Sprintf("path validation failed: %s", err)), nil
 	}
 	path = validPath
+	if err := security.IsBlockedWritePath(path); err != nil {
+		return NewErrorResult(err.Error()), nil
+	}
 
 	// Parse mode
 	modeVal, err := strconv.ParseUint(modeStr, 8, 32)

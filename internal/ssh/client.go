@@ -2,17 +2,21 @@ package ssh
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/user"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"gokin/internal/fileutil"
 	"gokin/internal/logging"
 
 	"github.com/pkg/sftp"
@@ -388,51 +392,253 @@ func (c *SSHClient) newSFTP(ctx context.Context) (*sftp.Client, func(), error) {
 
 // Upload copies a local file to remote host via SFTP.
 func (c *SSHClient) Upload(ctx context.Context, localPath, remotePath string) error {
+	_, err := c.UploadWithNotice(ctx, localPath, remotePath)
+	return err
+}
+
+// UploadWithNotice is Upload that also reports what the server did not allow
+// for a delivered file (atomic replacement, permissions). Empty when nothing.
+func (c *SSHClient) UploadWithNotice(ctx context.Context, localPath, remotePath string) (string, error) {
 	if err := c.Connect(ctx); err != nil {
-		return err
+		return "", err
 	}
 
 	// Create SFTP client
 	sftpClient, cleanup, err := c.newSFTP(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to create SFTP client: %w", err)
+		return "", fmt.Errorf("failed to create SFTP client: %w", err)
 	}
 	defer cleanup()
 
 	// Open local file
 	localFile, err := os.Open(expandPath(localPath))
 	if err != nil {
-		return fmt.Errorf("failed to open local file: %w", err)
+		return "", fmt.Errorf("failed to open local file: %w", err)
 	}
 	defer localFile.Close()
 
-	// Get local file info for permissions
 	localInfo, err := localFile.Stat()
 	if err != nil {
-		return fmt.Errorf("failed to stat local file: %w", err)
+		return "", fmt.Errorf("failed to stat local file: %w", err)
 	}
-
-	// Create remote file
-	remoteFile, err := sftpClient.Create(remotePath)
+	if !localInfo.Mode().IsRegular() {
+		return "", fmt.Errorf("local upload source must be a regular file")
+	}
+	notice, err := uploadSFTPFile(ctx, sftpClient, remotePath, localFile, localInfo.Size(), localInfo.Mode().Perm())
 	if err != nil {
-		return fmt.Errorf("failed to create remote file: %w", err)
+		return "", err
 	}
-	defer remoteFile.Close()
-
-	// Copy content
-	_, err = io.Copy(remoteFile, localFile)
-	if err != nil {
-		return fmt.Errorf("failed to copy file: %w", err)
-	}
-
-	// Set permissions
-	if err := sftpClient.Chmod(remotePath, localInfo.Mode()); err != nil {
-		logging.Warn("failed to set remote file permissions", "error", err)
-	}
-
 	c.lastUseNano.Store(time.Now().UnixNano())
 	logging.Info("file uploaded", "local", localPath, "remote", remotePath)
+	if notice != "" {
+		logging.Warn("remote upload was limited by the server", "remote", remotePath, "notice", notice)
+	}
+	return notice, nil
+}
+
+const sftpPosixRename = "posix-rename@openssh.com"
+
+const (
+	uploadModeNotice    = "The server did not apply the local file permissions; check the remote file's mode."
+	uploadInPlaceNotice = "The existing remote file was rewritten in place, not replaced atomically, because the server does not allow its owner or permissions to be carried over to a new file."
+)
+
+// errReplaceLosesMetadata means that replacing the existing file would change
+// its owner or mode. It is returned before any source byte is read.
+var errReplaceLosesMetadata = errors.New("server cannot carry over the remote file's owner or permissions")
+
+// uploadSFTPFile publishes size bytes of source at remotePath. The notice
+// reports what the server did not allow for a delivered file.
+func uploadSFTPFile(
+	ctx context.Context, client *sftp.Client, remotePath string, source io.Reader, size int64, perm os.FileMode,
+) (notice string, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	remotePath, existing, err := regularUploadTarget(client, remotePath)
+	if err != nil {
+		return "", fmt.Errorf("inspect remote upload target: %w", err)
+	}
+	// A source that is still growing is sent as a snapshot of its initial size.
+	source = io.LimitReader(source, size)
+	notice, err = replaceSFTPFile(ctx, client, remotePath, existing, source, size, perm)
+	// Compared exactly: joined with a cleanup failure it stays a hard error.
+	if err == errReplaceLosesMetadata {
+		return overwriteSFTPFile(ctx, client, remotePath, source, size, perm)
+	}
+	return notice, err
+}
+
+// overwriteSFTPFile rewrites an existing file through its own inode, keeping
+// its owner, group and hard links.
+func overwriteSFTPFile(
+	ctx context.Context, client *sftp.Client, remotePath string, source io.Reader, size int64, perm os.FileMode,
+) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	file, err := client.OpenFile(remotePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	if err != nil {
+		return "", fmt.Errorf("open existing remote file: %w", err)
+	}
+	notice := uploadInPlaceNotice
+	// Only the owner may change the mode; the content is still deliverable.
+	if err := file.Chmod(perm.Perm()); err != nil {
+		notice += " " + uploadModeNotice
+	}
+	err = copyUpload(file, source, size)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return "", fmt.Errorf("rewrite existing remote file in place (its content may be incomplete): %w", err)
+	}
+	return notice, nil
+}
+
+func copyUpload(file *sftp.File, source io.Reader, size int64) error {
+	// File.ReadFrom treats an unexpected EOF from the source as a normal
+	// end of stream. Copy through Write so that source failures abort upload.
+	written, err := io.Copy(struct{ io.Writer }{file}, source)
+	if err != nil {
+		return err
+	}
+	if written != size {
+		return fmt.Errorf("local file size changed during upload: expected %d bytes, sent %d", size, written)
+	}
 	return nil
+}
+
+func isSFTPUnsupported(err error) bool {
+	var status *sftp.StatusError
+	return errors.As(err, &status) && status.FxCode() == sftp.ErrSSHFxOpUnsupported
+}
+
+// keepUploadOwner gives the staged file the owner and group of the file it
+// is going to replace.
+func keepUploadOwner(client *sftp.Client, file *sftp.File, staged string, existing os.FileInfo) error {
+	info, err := client.Lstat(staged)
+	if err != nil {
+		return fmt.Errorf("inspect temporary remote file: %w", err)
+	}
+	want, wantOK := existing.Sys().(*sftp.FileStat)
+	got, gotOK := info.Sys().(*sftp.FileStat)
+	if !wantOK || !gotOK || (want.UID == got.UID && want.GID == got.GID) {
+		return nil
+	}
+	err = file.Chown(int(want.UID), int(want.GID))
+	if errors.Is(err, os.ErrPermission) || isSFTPUnsupported(err) {
+		return errReplaceLosesMetadata
+	}
+	if err != nil {
+		return fmt.Errorf("keep owner of the existing remote file: %w", err)
+	}
+	return nil
+}
+
+func replaceSFTPFile(
+	ctx context.Context, client *sftp.Client, remotePath string, existing os.FileInfo,
+	source io.Reader, size int64, perm os.FileMode,
+) (notice string, err error) {
+	version, _ := client.HasExtension(sftpPosixRename)
+	if existing != nil && version != "1" {
+		return "", fmt.Errorf("server does not support atomically replacing the existing remote file (%s version 1 required)", sftpPosixRename)
+	}
+	dir, name := path.Split(remotePath)
+	if name == "" {
+		return "", fmt.Errorf("remote upload needs a filename")
+	}
+	staged := dir + ".gokin-upload-" + rand.Text()
+	file, err := client.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return "", fmt.Errorf("create temporary remote file: %w", err)
+	}
+	closed, published := false, false
+	defer func() {
+		if !closed {
+			_ = file.Close()
+		}
+		if !published {
+			if removeErr := client.Remove(staged); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, fmt.Errorf("could not confirm cleanup of temporary remote file %q: %w", staged, removeErr))
+			}
+		}
+	}()
+	if err := file.Chmod(0600); err != nil {
+		if !isSFTPUnsupported(err) {
+			return "", fmt.Errorf("set private permissions on temporary remote file: %w", err)
+		}
+		if existing != nil {
+			return "", errReplaceLosesMetadata
+		}
+		notice = uploadModeNotice
+	}
+	if existing != nil {
+		if err := keepUploadOwner(client, file, staged, existing); err != nil {
+			return "", err
+		}
+	}
+	if err := copyUpload(file, source, size); err != nil {
+		return "", fmt.Errorf("write temporary remote file: %w", err)
+	}
+	// After the owner: chown may clear mode bits.
+	if notice == "" {
+		if err := file.Chmod(perm.Perm()); err != nil {
+			return "", fmt.Errorf("set remote file permissions: %w", err)
+		}
+	}
+	if version, _ := client.HasExtension("fsync@openssh.com"); version == "1" {
+		if err := file.Sync(); err != nil {
+			return "", fmt.Errorf("sync temporary remote file: %w", err)
+		}
+	}
+	err = file.Close()
+	closed = true
+	if err != nil {
+		return "", fmt.Errorf("close temporary remote file: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	rename := client.Rename
+	if version == "1" {
+		rename = client.PosixRename
+	}
+	if err := rename(staged, remotePath); err != nil {
+		var status *sftp.StatusError
+		if errors.As(err, &status) || errors.Is(err, os.ErrPermission) ||
+			errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrExist) {
+			return "", fmt.Errorf("publish remote upload: %w", err)
+		}
+		return "", fmt.Errorf("remote upload replacement was not confirmed; inspect the destination before retrying: %w", err)
+	}
+	published = true
+	return notice, nil
+}
+
+// regularUploadTarget resolves the destination; the info is nil when it does not exist.
+func regularUploadTarget(client *sftp.Client, remotePath string) (string, os.FileInfo, error) {
+	info, err := client.Lstat(remotePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return remotePath, nil, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		remotePath, err = client.RealPath(remotePath)
+		if err != nil {
+			return "", nil, err
+		}
+		info, err = client.Lstat(remotePath)
+		if err != nil {
+			return "", nil, err
+		}
+	}
+	if !info.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("destination must be a regular file")
+	}
+	return remotePath, info, nil
 }
 
 // Download copies a remote file to local host via SFTP.
@@ -448,40 +654,67 @@ func (c *SSHClient) Download(ctx context.Context, remotePath, localPath string) 
 	}
 	defer cleanup()
 
-	// Open remote file
+	localPath = expandPath(localPath)
+	err = downloadSFTPFile(ctx, sftpClient, remotePath, localPath)
+	if err == nil || errors.Is(err, fileutil.ErrAtomicWriteCommitUncertain) {
+		c.lastUseNano.Store(time.Now().UnixNano())
+		logging.Info("file downloaded", "remote", remotePath, "local", localPath)
+	}
+	return err
+}
+
+func downloadSFTPFile(ctx context.Context, sftpClient *sftp.Client, remotePath, localPath string) error {
+	localPath, err := regularDownloadTarget(localPath)
+	if err != nil {
+		return fmt.Errorf("inspect local download target: %w", err)
+	}
 	remoteFile, err := sftpClient.Open(remotePath)
 	if err != nil {
 		return fmt.Errorf("failed to open remote file: %w", err)
 	}
 	defer remoteFile.Close()
 
-	// Get remote file info
 	remoteInfo, err := remoteFile.Stat()
 	if err != nil {
 		return fmt.Errorf("failed to stat remote file: %w", err)
 	}
 
-	// Create local file
-	localFile, err := os.Create(expandPath(localPath))
+	return fileutil.AtomicWriteStream(ctx, localPath, remoteInfo.Mode().Perm(), func(target io.Writer) error {
+		size, err := io.Copy(target, remoteFile)
+		if err != nil {
+			return err
+		}
+		// More bytes than the initial size are fine: active logs grow while
+		// they are read, and /proc files report size 0.
+		if size < remoteInfo.Size() {
+			return fmt.Errorf("remote file size changed during download: expected %d bytes, received %d", remoteInfo.Size(), size)
+		}
+		return nil
+	})
+}
+
+func regularDownloadTarget(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return path, nil
+	}
 	if err != nil {
-		return fmt.Errorf("failed to create local file: %w", err)
+		return "", err
 	}
-	defer localFile.Close()
-
-	// Copy content
-	_, err = io.Copy(localFile, remoteFile)
-	if err != nil {
-		return fmt.Errorf("failed to copy file: %w", err)
+	if info.Mode()&os.ModeSymlink != 0 {
+		path, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return "", err
+		}
+		info, err = os.Stat(path)
+		if err != nil {
+			return "", err
+		}
 	}
-
-	// Set permissions
-	if err := os.Chmod(localPath, remoteInfo.Mode()); err != nil {
-		logging.Warn("failed to set local file permissions", "error", err)
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("destination must be a regular file")
 	}
-
-	c.lastUseNano.Store(time.Now().UnixNano())
-	logging.Info("file downloaded", "remote", remotePath, "local", localPath)
-	return nil
+	return path, nil
 }
 
 // Close closes the SSH connection.

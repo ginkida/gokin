@@ -84,9 +84,9 @@ func (m Model) renderStatusBar() string {
 	case StatusBarLayoutCompact:
 		return m.renderStatusBarCompact()
 	case StatusBarLayoutMedium:
-		return m.renderStatusBarMedium()
+		return m.renderWideStatusBar(false)
 	default:
-		return m.renderStatusBarFull()
+		return m.renderWideStatusBar(true)
 	}
 }
 
@@ -110,11 +110,17 @@ func (m Model) hiddenPrimaryActionRecovery() (string, bool) {
 	case StateSettings:
 		return "Esc Close", m.selectedSettingToggleAvailable() && !m.settingsPrimaryActionReadable()
 	case StateModelSelector:
+		if m.preview.confirming {
+			return "Esc Back", !m.providerConfirmationReadable()
+		}
 		recovery := "Esc Close"
 		if m.modelSelectorReturnState == StateSettings {
 			recovery = "Esc Back"
 		}
-		return recovery, len(m.availableModels) > 0 && !m.modelSelectorPrimaryActionReadable()
+		if m.modelFilter.active {
+			recovery = "Esc Clear"
+		}
+		return recovery, len(m.selectorModels()) > 0 && !m.modelSelectorPrimaryActionReadable()
 	case StateAPIKeyEntry:
 		return "Esc Cancel", m.keyEntryAvailable() && !m.keyEntryPrimaryActionReadable()
 	case StateQuestionPrompt:
@@ -257,8 +263,6 @@ func (m Model) compactStatusSegments() []string {
 			label = "≈" + label
 		}
 		parts = append(parts, lipgloss.NewStyle().Foreground(color).Render(label+hint))
-	} else {
-		parts = append(parts, "ctx:n/a")
 	}
 
 	return parts
@@ -309,13 +313,9 @@ func (m Model) safetyModeSegments(minimal bool) []string {
 	return parts
 }
 
-// renderStatusBarMedium renders a medium status bar for standard terminals (80-119 chars).
-// Shows mandatory fields plus warnings.
-func (m Model) renderStatusBarMedium() string {
-	left := joinStatusSegments(m.baseStatusSegments(true))
-
-	// Right side: scroll indicator and urgent runtime health. Session cost is
-	// deliberately kept out of chrome to avoid low-value visual noise.
+// Medium and wide layouts share the same priorities. Drop the branch
+// before it can displace context usage, health, or a recovery action.
+func (m Model) renderWideStatusBar(withMCP bool) string {
 	var requiredRight []string
 	if h := m.interruptHint(); h != "" {
 		requiredRight = append(requiredRight, h)
@@ -323,40 +323,13 @@ func (m Model) renderStatusBarMedium() string {
 	if pending := m.modelSwitchStatus(false); pending != "" {
 		requiredRight = append(requiredRight, pending)
 	}
-	if !m.output.IsAtBottom() {
-		scrollStyle := lipgloss.NewStyle().Foreground(ColorDim)
-		requiredRight = append(requiredRight, scrollStyle.Render(fmt.Sprintf("↑ %d%%", m.output.ScrollPercent())))
-	}
-
-	return renderFittedStatusLine(m.width, left, m.statusBarHintSegments(false), requiredRight)
-}
-
-// renderStatusBarFull renders the full status bar for wide terminals (>= 120 chars).
-// Shows full Status Bar 2.0 with all reliability and runtime details.
-func (m Model) renderStatusBarFull() string {
-	// Identity (model) now lives in baseStatusSegments via identitySegment —
-	// no separate dim model cell appended here (it duplicated the provider).
-	leftParts := m.baseStatusSegments(true)
-
-	var requiredRight []string
-	if h := m.interruptHint(); h != "" {
-		requiredRight = append(requiredRight, h)
-	}
-	if pending := m.modelSwitchStatus(false); pending != "" {
-		requiredRight = append(requiredRight, pending)
-	}
-
-	// Retry / rate-limit are shown by the consolidated engine badge in
-	// baseStatusSegments — NOT duplicated here in requiredRight.
-
-	// Scroll indicator
 	if !m.output.IsAtBottom() {
 		scrollStyle := lipgloss.NewStyle().Foreground(ColorDim)
 		requiredRight = append(requiredRight, scrollStyle.Render(fmt.Sprintf("↑ %d%%", m.output.ScrollPercent())))
 	}
 
 	// MCP health (only when unhealthy)
-	if m.mcpTotal > 0 && m.mcpHealthy < m.mcpTotal {
+	if withMCP && m.mcpTotal > 0 && m.mcpHealthy < m.mcpTotal {
 		mcpColor := ColorWarning
 		if m.mcpHealthy == 0 {
 			mcpColor = ColorError
@@ -364,8 +337,22 @@ func (m Model) renderStatusBarFull() string {
 		requiredRight = append(requiredRight, lipgloss.NewStyle().Foreground(mcpColor).Render(fmt.Sprintf("MCP %d/%d", m.mcpHealthy, m.mcpTotal)))
 	}
 
-	left := joinStatusSegments(leftParts)
-	return renderFittedStatusLine(m.width, left, m.statusBarHintSegments(false), requiredRight)
+	left := joinStatusSegments(m.baseStatusSegments(true))
+	optional := m.statusBarHintSegments(false)
+	if branch := safeKeyEntryText(m.gitBranch); branch != "" && !m.isModalState() {
+		// Preserve the first action hint in an active prompt. On the idle
+		// screen a useful branch takes precedence over a rotating tip.
+		reserve := lipgloss.Width(joinStatusSegments(requiredRight))
+		if len(optional) > 0 && (m.state != StateInput || m.input.Value() != "") {
+			reserve += lipgloss.Width(optional[0]) + lipgloss.Width(statusSeparator())
+		}
+		budget := m.width - lipgloss.Width(left) - reserve - 1 - lipgloss.Width(statusSeparator()+"git ")
+		if budget >= min(12, lipgloss.Width(branch)) {
+			label := lipgloss.NewStyle().Foreground(ColorSecondary).Render(truncateMiddleForWidth(branch, min(budget, 32)))
+			left += statusSeparator() + lipgloss.NewStyle().Foreground(ColorMuted).Render("git ") + label
+		}
+	}
+	return renderFittedStatusLine(m.width, left, optional, requiredRight)
 }
 
 // statusSeparator returns the muted "│" used to delimit status-bar segments.
@@ -473,8 +460,23 @@ func (m Model) statusBarHintSegments(compact bool) []string {
 	// Curated discovery hint (hints.go corpus), fed by the idle UI heartbeat.
 	// The most expendable segment: appended last so renderFittedStatusLine
 	// drops it first under width pressure.
-	if m.state == StateInput && m.hintsEnabled && m.idleHint != "" && m.hintSystem != nil {
-		parts = append(parts, m.hintSystem.RenderHint(m.idleHint))
+	if m.state == StateInput && m.hintsEnabled && !m.input.hasComposerGuidance() {
+		switch {
+		case m.input.Value() != "":
+			if m.onSubmit != nil {
+				parts = append(parts, style.Render("Enter send"))
+			}
+			parts = append(parts, style.Render("Ctrl+J newline"))
+			if m.claudeKeys {
+				action := "Ctrl+S stash"
+				if m.input.stashedDraft != nil {
+					action = "Ctrl+S swap"
+				}
+				parts = append(parts, style.Render(action))
+			}
+		case m.idleHint != "" && m.hintSystem != nil:
+			parts = append(parts, m.hintSystem.RenderHint(m.idleHint))
+		}
 	}
 
 	return parts
@@ -524,7 +526,7 @@ func (m Model) baseStatusSegments(withContextBar bool) []string {
 	// welcome banner. Kept dim so it doesn't fight for attention with the
 	// live status cells. Always ~/-collapsed when inside $HOME; shortened
 	// only when long enough to eat the bar (>36 runes ≈ "~/a/very/long/path").
-	if dir := statusBarProjectPath(m.workDir); dir != "" {
+	if dir := statusBarProjectPath(m.displayWorkDir()); dir != "" {
 		parts = append(parts, dimStyle.Render(dir))
 	}
 
@@ -615,50 +617,56 @@ func (m Model) safetyBadge() string {
 // duplication; the provider is shown ONLY when the active backend diverges
 // from the model's family (a failover), rendered "provider→model".
 func (m Model) identitySegment() string {
-	style := lipgloss.NewStyle().Foreground(ColorAccent)
-	model := shortenModelName(safeKeyEntryText(m.currentModel))
+	label := m.modelIdentity()
+	if label == "" {
+		label = "unknown"
+	}
+	return lipgloss.NewStyle().Foreground(ColorAccent).Render(label)
+}
+
+func (m Model) modelIdentity() string {
+	model := safeKeyEntryText(m.currentModel)
 	provider := safeKeyEntryText(m.runtimeStatus.Provider)
+	if provider == "" {
+		provider = safeKeyEntryText(m.modelProvider)
+	}
 	if model == "" {
-		if provider == "" {
-			provider = "unknown"
-		}
-		return style.Render(provider)
+		return provider
 	}
-	if provider != "" {
-		// The arrow form is for a REAL provider/model mismatch (failover).
-		// The old prefix heuristic ("model starts with provider") worked for
-		// glm-5.2 but fails for local IDs without an ollama prefix. Resolve
-		// through the registry instead; an unknown model (custom/ollama tag)
-		// falls back to the prefix heuristic conservatively.
-		detected := config.DetectKnownProviderFromModel(model)
-		mismatch := false
-		if detected != "" {
-			mismatch = !strings.EqualFold(detected, provider)
-		} else {
-			mismatch = !strings.HasPrefix(strings.ToLower(model), strings.ToLower(provider))
+	if m.modelProvider == "ollama" && provider == "ollama" {
+		// Local aliases are arbitrary. Show the backend explicitly when
+		// a tag could be mistaken for a hosted subscription model.
+		if config.DetectKnownProviderFromModel(model) != "ollama" {
+			return "ollama/" + model
 		}
-		if mismatch {
-			return style.Render(provider + "→" + model)
-		}
+		return model
 	}
-	return style.Render(model)
+	model = shortenModelName(model)
+	if mismatchedProvider(provider, model) {
+		return provider + "→" + model
+	}
+	return model
+}
+
+// The Kimi Code model IDs k3.* and local tags need not start with the
+// provider's name. Use the registry on wide and compact layouts alike.
+func mismatchedProvider(provider, model string) bool {
+	if provider == "" || model == "" {
+		return false
+	}
+	if detected := config.DetectKnownProviderFromModel(model); detected != "" {
+		return !strings.EqualFold(detected, provider)
+	}
+	return !strings.HasPrefix(strings.ToLower(model), strings.ToLower(provider))
 }
 
 // compactIdentity keeps the active model visible on narrow layouts too. The
 // previous compact bar showed only the provider (or "ready"), so resizing from
 // 80 to 79 columns silently removed the most useful session identity.
 func (m Model) compactIdentity(width int) string {
-	model := shortenModelName(safeKeyEntryText(m.currentModel))
-	provider := safeKeyEntryText(m.runtimeStatus.Provider)
-	identity := model
-	if identity == "" {
-		identity = provider
-	}
+	identity := m.modelIdentity()
 	if identity == "" {
 		identity = "ready"
-	}
-	if model != "" && provider != "" && !strings.HasPrefix(strings.ToLower(model), strings.ToLower(provider)) {
-		identity = provider + "→" + model
 	}
 	return truncateForWidth(identity, width)
 }
@@ -1114,7 +1122,7 @@ func (m Model) contextualShortcutHintPairs() []shortcutHint {
 		if isUnavailablePromptNotice(m.permNotice) {
 			return []shortcutHint{{"esc", "Cancel"}, {"?", "Details"}}
 		}
-		return []shortcutHint{{"y", "Allow"}, {"a", "Always"}, {"n", "Deny"}, {"?", "Details"}, {"esc", "Deny"}}
+		return []shortcutHint{{"y", "Allow"}, {"a", "Session"}, {"n", "Deny"}, {"?", "Details"}, {"esc", "Deny"}}
 	case StatePlanApproval:
 		if m.planRequest != nil && !m.planPrimaryActionReadable() {
 			recovery := "Cancel"
@@ -1241,11 +1249,27 @@ func (m Model) contextualShortcutHintPairs() []shortcutHint {
 		}
 		return append(hints, shortcutHint{"Enter", "Confirm"}, shortcutHint{"esc", "Cancel"})
 	case StateModelSelector:
+		if m.preview.confirming {
+			if !m.providerConfirmationReadable() {
+				return []shortcutHint{{"↔", "Resize"}, {"esc", "Back"}}
+			}
+			if m.preview.needsKey {
+				return []shortcutHint{{"y", "Enter key"}, {"esc", "Back"}}
+			}
+			return []shortcutHint{{"y", "Switch"}, {"esc", "Back"}}
+		}
 		escapeAction := "Close"
 		if m.modelSelectorReturnState == StateSettings {
 			escapeAction = "Back"
 		}
-		if len(m.availableModels) == 0 {
+		if m.modelFilter.active {
+			escapeAction = "Clear filter"
+		}
+		if len(m.selectorModels()) == 0 {
+			if m.awaitingOllamaCatalog() && m.onOllamaList != nil &&
+				m.modelListRequestID == "" && m.modelSelectorPrimaryActionReadable() {
+				return []shortcutHint{{"Enter", "Load tags"}, {"esc", escapeAction}}
+			}
 			return []shortcutHint{{"esc", escapeAction}}
 		}
 		if !m.modelSelectorPrimaryActionReadable() {
@@ -1253,7 +1277,7 @@ func (m Model) contextualShortcutHintPairs() []shortcutHint {
 		}
 		selected, _ := m.selectedModelChoice()
 		navigation := func(action string) []shortcutHint {
-			if len(m.availableModels) > 1 {
+			if len(m.selectorModels()) > 1 {
 				return []shortcutHint{{"↑↓", action}, {"esc", escapeAction}}
 			}
 			return []shortcutHint{{"esc", escapeAction}}
@@ -1264,9 +1288,9 @@ func (m Model) contextualShortcutHintPairs() []shortcutHint {
 		if selected.ID == "" {
 			return navigation("Navigate")
 		}
-		if selected.ID == safeKeyEntryText(m.currentModel) {
+		if m.isCurrentModel(selected.ID) {
 			hints := make([]shortcutHint, 0, 3)
-			if len(m.availableModels) > 1 {
+			if len(m.selectorModels()) > 1 {
 				hints = append(hints, shortcutHint{"↑↓", "Navigate"})
 			}
 			return append(hints, shortcutHint{"Enter", "Keep current"}, shortcutHint{"esc", escapeAction})
@@ -1275,8 +1299,11 @@ func (m Model) contextualShortcutHintPairs() []shortcutHint {
 			return navigation("Inspect")
 		}
 		hints := make([]shortcutHint, 0, 3)
-		if len(m.availableModels) > 1 {
+		if len(m.selectorModels()) > 1 {
 			hints = append(hints, shortcutHint{"↑↓", "Navigate"})
+		}
+		if m.preview.provider != "" {
+			return append(hints, shortcutHint{"Enter", "Review"}, shortcutHint{"esc", escapeAction})
 		}
 		return append(hints, shortcutHint{"Enter", "Select"}, shortcutHint{"esc", escapeAction})
 	case StateSettings:

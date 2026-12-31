@@ -351,14 +351,15 @@ func (s *sandboxPolicyState) wrap(cmd *exec.Cmd, scope CommandScope, seed bool) 
 			return nil, err
 		}
 	}
-	var gitProtected []sandboxMount
-	for _, path := range append([]string{root}, scope.AllowedDirs...) {
+	grants := append([]string{root}, scope.AllowedDirs...)
+	var protectedMounts []sandboxMount
+	for _, path := range grants {
 		data, protected, err := sandboxGitMounts(path)
 		if err != nil {
 			return nil, err
 		}
 		mounts = append(mounts, data...)
-		gitProtected = append(gitProtected, protected...)
+		protectedMounts = append(protectedMounts, protected...)
 	}
 	for _, path := range scope.ReadFiles {
 		if err := add(path, false); err != nil {
@@ -406,7 +407,18 @@ func (s *sandboxPolicyState) wrap(cmd *exec.Cmd, scope CommandScope, seed bool) 
 	}
 	mounts = append(mounts, cacheMounts...)
 	mounts = append(mounts, sandboxMount{runtimeDir, true})
-	mounts = append(mounts, gitProtected...)
+	releaseConfig, removeRuntime := holdConfigDirectories(grants), cleanup
+	cleanup = func() {
+		removeRuntime()
+		releaseConfig()
+	}
+	configMounts, err := sandboxConfigMounts(grants)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	mounts = append(mounts, configMounts...)
+	mounts = append(mounts, protectedMounts...)
 	moduleCache := filepath.Join(cacheDir, "go-mod")
 	// A complete downloaded module tree works offline without copying a huge
 	// cache. Network-enabled downloads use the writable managed cache instead.
@@ -442,7 +454,10 @@ func (s *sandboxPolicyState) wrap(cmd *exec.Cmd, scope CommandScope, seed bool) 
 		"TMP="+filepath.Join(runtimeDir, "tmp"), "TEMP="+filepath.Join(runtimeDir, "tmp"),
 		"GOCACHE="+filepath.Join(cacheDir, "go-build"), "GOMODCACHE="+moduleCache,
 		"GOPATH="+filepath.Join(cacheDir, "go"), "npm_config_cache="+filepath.Join(cacheDir, "npm"),
-		"PIP_CACHE_DIR="+filepath.Join(cacheDir, "pip"))
+		"PIP_CACHE_DIR="+filepath.Join(cacheDir, "pip"),
+		// Bytecode of scripts in the read-only .claude and .gokin directories has
+		// to go somewhere, or python -m compileall fails on valid sources.
+		"PYTHONPYCACHEPREFIX="+filepath.Join(cacheDir, "pycache"))
 	if !s.config.AllowNetwork {
 		env = append(env, "GOPROXY=off", "GOSUMDB=off", "PIP_NO_INDEX=1", "npm_config_offline=true")
 	} else if host, err := canonicalSandboxPath(filepath.Join(hostGoModuleCache(), "cache", "download")); err == nil {

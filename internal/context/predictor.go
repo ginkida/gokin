@@ -10,7 +10,11 @@ import (
 	"time"
 
 	"gokin/internal/logging"
+	"gokin/internal/tools"
 )
+
+// Imports sit at the top of a file; a longer one is parsed up to this limit.
+const importScanBytes = 1 << 20
 
 // FileAccessPattern tracks how files are accessed during agent execution.
 type FileAccessPattern struct {
@@ -45,6 +49,7 @@ type ContextPredictor struct {
 
 	// Working directory for relative path resolution
 	workDir string
+	reader  *tools.AutomaticReader
 
 	mu sync.RWMutex
 }
@@ -57,7 +62,13 @@ func NewContextPredictor(workDir string) *ContextPredictor {
 		typeRelations: make(map[string]int),
 		importGraph:   make(map[string][]string),
 		workDir:       workDir,
+		reader:        tools.NewAutomaticReader(workDir, nil, nil),
 	}
+}
+
+// SetReader installs the reader that knows the user's grants and Read policy.
+func (cp *ContextPredictor) SetReader(r *tools.AutomaticReader) {
+	cp.reader = r
 }
 
 // RecordAccess records a file access for pattern learning.
@@ -264,8 +275,8 @@ func getPredictionReason(predictedFile, currentFile string, cp *ContextPredictor
 
 // LearnImports parses a file to learn its import relationships.
 func (cp *ContextPredictor) LearnImports(filePath string) {
-	content, err := os.ReadFile(filePath)
-	if err != nil {
+	content, ok := cp.reader.Read(filePath, importScanBytes)
+	if !ok {
 		return
 	}
 

@@ -21,12 +21,12 @@ type responseEvidenceLedger struct {
 }
 
 type responseEvidenceSnapshot struct {
-	ToolsUsed            []string
-	ReadPaths            []string
-	Searches             []string
-	TouchedPaths         []string
-	Commands             []string
-	VerificationCommands []string
+	ToolsUsed    []string
+	ReadPaths    []string
+	Searches     []string
+	TouchedPaths []string
+	Commands     []string
+	Verification tools.VerificationSummary
 }
 
 func (a *App) recordResponseEvidence(toolName string, args map[string]any, result tools.ToolResult) {
@@ -50,19 +50,18 @@ func (a *App) recordResponseEvidence(toolName string, args map[string]any, resul
 	}
 }
 
-func (a *App) snapshotResponseEvidence() responseEvidenceSnapshot {
+func (a *App) snapshotResponseEvidence(checks tools.VerificationSummary) responseEvidenceSnapshot {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	s := responseEvidenceSnapshot{
+	return responseEvidenceSnapshot{
+		Verification: checks,
 		ToolsUsed:    copyStrings(a.responseToolsUsed),
 		ReadPaths:    copyStrings(a.responseEvidence.ReadPaths),
 		Searches:     copyStrings(a.responseEvidence.Searches),
 		TouchedPaths: copyStrings(a.responseTouchedPaths),
 		Commands:     copyStrings(a.responseCommands),
 	}
-	s.VerificationCommands = pickVerificationCommands(s.Commands, s.ToolsUsed)
-	return s
 }
 
 func (s responseEvidenceSnapshot) FormatForCompletionReview() string {
@@ -82,8 +81,13 @@ func (s responseEvidenceSnapshot) FormatForCompletionReview() string {
 	if len(s.Commands) > 0 {
 		lines = append(lines, "- commands: "+joinLimited(s.Commands, 5))
 	}
-	if len(s.VerificationCommands) > 0 {
-		lines = append(lines, "- verification: "+joinLimited(s.VerificationCommands, 5))
+	// A tool name or a successful command from before the final edit does
+	// not establish a passing check. Give the evaluator the same observed
+	// outcome that the user sees in the transcript.
+	if checks := s.Verification.OutcomeLabels(); len(checks) > 0 {
+		lines = append(lines, "- verification: "+s.Verification.Status+" · "+joinLimited(checks, 5))
+	} else if len(s.TouchedPaths) > 0 || len(s.Commands) > 0 {
+		lines = append(lines, "- verification: not_run")
 	}
 	return strings.Join(lines, "\n")
 }

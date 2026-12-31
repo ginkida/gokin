@@ -79,7 +79,7 @@ try {
     yield user('Resume promoted worker.');
     await finished;
   }
-  const stream = query({ prompt: prompts(), options: { cwd, env, pathToClaudeCodeExecutable: binary,
+  const stream = query({ prompt: prompts(), options: { cwd, env, pathToClaudeCodeExecutable: binary, forwardSubagentText: true,
     allowedTools: ['Task', 'Agent', 'Read'],
     agents: { 'fixture-worker': { description: 'Backgrounding probe', prompt: 'PROMOTION_CHILD_ACTOR', tools: ['Read'] } },
     extraArgs: { config, 'base-url': `http://127.0.0.1:${server.address().port}`, 'no-plugins': null,

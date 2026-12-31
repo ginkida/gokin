@@ -259,7 +259,8 @@ func (m *Manager) cacheKeyWithWorkDir(toolName string, args map[string]any, work
 	if _, canonical, ok := strings.Cut(toolName, "\x00"); ok {
 		cacheTool = canonical
 	}
-	if paths := sensitiveReadPaths(cacheTool, args, workDir); len(paths) > 0 {
+	// Approval to hand a file on also names a destination, so it keeps the full-args key.
+	if paths := sensitiveReadPaths(cacheTool, args, workDir); len(paths) > 0 && !releasesCredentialFile(cacheTool) {
 		payload, _ := json.Marshal(paths)
 		return fmt.Sprintf("%s:credential:%s", toolName, payload)
 	}
@@ -350,7 +351,7 @@ func (m *Manager) Check(ctx context.Context, toolName string, args map[string]an
 		filePolicy.matches(ctx, LevelAsk, toolName, args, workDir) ||
 		bashTargetsMatch(ctx, bashTargets, LevelAsk, runRules.Ask, filePolicy, workDir)
 
-	sensitivePaths := sensitiveReadPaths(canonicalInvocationTool(ctx, toolName), args, workDir)
+	sensitivePaths := sensitiveInvocationPaths(canonicalInvocationTool(ctx, toolName), args, workDir, runRules.Allow)
 	credentialRead := len(sensitivePaths) > 0
 	// The credential confirmation floor also applies in bypass mode.
 	if !enabled && !credentialRead && !mandatoryAsk && !runAsk {
@@ -406,7 +407,20 @@ func (m *Manager) Check(ctx context.Context, toolName string, args map[string]an
 	runAllowed := invocationToolAllowed(ctx, runRules.Allow, toolName, args, workDir) ||
 		filePolicy.matches(ctx, LevelAllow, toolName, args, workDir)
 	if credentialRead {
-		runAllowed = sensitiveReadRunAllowed(runRules.Allow, canonicalInvocationTool(ctx, toolName), sensitivePaths, workDir)
+		credentialTool, sendAllowed := canonicalInvocationTool(ctx, toolName), true
+		if releasesCredentialFile(credentialTool) {
+			// A Read rule releases the file, never the upload or copy itself.
+			credentialTool, sendAllowed = "read", runAllowed || policy == LevelAllow
+		}
+		runAllowed = sendAllowed && sensitiveReadRunAllowed(runRules.Allow, credentialTool, sensitivePaths, workDir)
+	}
+	// Accepting edits in general does not accept the project files whose
+	// commands and settings take effect outside the sandbox. A tool the user
+	// allowed by a rule stays allowed; natively the mode leaves no such mark.
+	if policy == LevelAllow && !runAllowed && m.acceptsEdits() &&
+		(sdkMode == "" || invocationToolPolicy(ctx, rules, toolName) != LevelAllow) &&
+		protectedEditTarget(toolName, args, workDir) != "" {
+		policy = LevelAsk
 	}
 	forceAsk := runAsk || mandatoryAsk || hookDecisionFor(ctx, toolName, args) == "ask" ||
 		sdkMode == "bypassPermissions" && policy == LevelAsk
@@ -454,7 +468,7 @@ func (m *Manager) Check(ctx context.Context, toolName string, args map[string]an
 	}
 	if dontAsk {
 		if credentialRead {
-			return &Response{Allowed: false, Decision: DecisionDeny, Reason: sensitiveReadHint(sensitivePaths, workDir)}, nil
+			return &Response{Allowed: false, Decision: DecisionDeny, Reason: sensitiveReadHint(canonicalInvocationTool(ctx, toolName), sensitivePaths, workDir)}, nil
 		}
 		if !forceAsk && toolName == "bash" && !isElevatedBash(toolName, args) && isReadOnlyBashInvocation(ctx, args) {
 			return &Response{Allowed: true, Decision: DecisionAllow}, nil
@@ -638,7 +652,11 @@ func (m *Manager) askUser(
 		return &Response{Allowed: false, Decision: DecisionDeny, Reason: "Permission policy changed before approval"}, nil
 	}
 
-	hint := sensitiveReadHint(sensitiveReadPaths(canonicalInvocationTool(ctx, toolName), args, workDir), workDir)
+	canonical := canonicalInvocationTool(ctx, toolName)
+	hint := sensitiveReadHint(canonical, sensitiveInvocationPaths(canonical, args, workDir, nil), workDir)
+	if hint == "" && m.acceptsEdits() {
+		hint = protectedEditHint(protectedEditTarget(toolName, args, workDir), workDir)
+	}
 	if handler == nil {
 		if hint != "" {
 			err := fmt.Errorf("%s", hint)

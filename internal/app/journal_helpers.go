@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,6 +34,9 @@ func (a *App) saveRecoverySnapshot() error {
 	}
 
 	pending := a.pendingSnapshot()
+	// A queued inline login is valid only in this process. Never save a key
+	// (or a redacted placeholder that could replace a key on replay).
+	pending = slices.DeleteFunc(pending, a.isLoginRequest)
 	snap := RecoverySnapshot{
 		SessionID:       a.session.ID,
 		PendingMessages: pending,
@@ -278,6 +282,23 @@ func (a *App) sideEffectRecoverySnapshot() []tools.ToolCheckpoint {
 		return nil
 	}
 	return journal.Entries()
+}
+
+func (a *App) isLoginRequest(message string) bool {
+	line := strings.TrimSpace(message)
+	if !strings.HasPrefix(line, "/") {
+		return false
+	}
+	fields := strings.Fields(line)
+	name := strings.ToLower(strings.TrimPrefix(fields[0], "/"))
+	return name == "login" || a.commandHandler.ResolveAlias(name) == "login"
+}
+
+func (a *App) requestJournalPreview(message string) string {
+	if a.isLoginRequest(message) {
+		return "/login"
+	}
+	return previewForJournal(message)
 }
 
 func previewForJournal(s string) string {

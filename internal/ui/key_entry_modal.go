@@ -17,6 +17,7 @@ type OpenKeyEntryMsg struct {
 	Provider    string
 	DisplayName string
 	SetupURL    string
+	ModelID     string // Only supplied by the provider picker.
 }
 
 // KeyEntryResultMsg resolves a masked-key submission without ever carrying the
@@ -41,7 +42,20 @@ func (m *Model) SetKeyEntrySubmitCallback(cb func(provider, key string)) {
 // SetKeyEntrySubmitCallbackWithID correlates a result with one exact masked-key
 // submission. Provider names can repeat after a failed retry and are not IDs.
 func (m *Model) SetKeyEntrySubmitCallbackWithID(cb func(requestID, provider, key string)) {
-	m.onKeyEntrySubmitWithID = cb
+	m.providerConfigured, m.validateLoginKey = nil, nil
+	if cb == nil {
+		m.onKeyEntrySubmitWithID = nil
+		return
+	}
+	m.onKeyEntrySubmitWithID = func(id, provider, key, _ string) { cb(id, provider, key) }
+}
+
+// SetProviderLoginCallbacks lets the picker ask for missing credentials while
+// preserving the exact model choice. Configured only reports key presence.
+func (m *Model) SetProviderLoginCallbacks(configured func(string) bool,
+	validate func(string) error, submit func(requestID, provider, key, modelID string)) {
+	m.providerConfigured, m.validateLoginKey = configured, validate
+	m.onKeyEntrySubmitWithID = submit
 }
 
 // openKeyEntry enters the masked key-entry modal.
@@ -61,6 +75,7 @@ func (m *Model) openKeyEntry(msg OpenKeyEntryMsg) tea.Cmd {
 	ti.Width = keyEntryInputWidth(m.width)
 	m.keyEntryInput = ti
 	m.keyEntryProvider = safeKeyEntryProvider(msg.Provider)
+	m.keyEntryModelID = safeKeyEntryText(msg.ModelID)
 	m.keyEntryDisplayName = safeKeyEntryText(msg.DisplayName)
 	if m.keyEntryDisplayName == "" {
 		m.keyEntryDisplayName = safeKeyEntryText(msg.Provider)
@@ -111,6 +126,13 @@ func (m *Model) handleKeyEntryKeys(msg tea.KeyMsg) tea.Cmd {
 			m.keyEntryError = "API key contains unsupported control characters"
 			return m.keyEntryInput.Focus()
 		}
+		if m.validateLoginKey != nil {
+			if err := m.validateLoginKey(key); err != nil {
+				m.keyEntryInput.Reset()
+				m.keyEntryError = err.Error()
+				return m.keyEntryInput.Focus()
+			}
+		}
 		provider := m.keyEntryProvider
 		displayName := m.keyEntryDisplayName
 		requestID := ""
@@ -118,6 +140,7 @@ func (m *Model) handleKeyEntryKeys(msg tea.KeyMsg) tea.Cmd {
 			requestID = m.nextUIRequestID("login", &m.keyEntryRequestSeq)
 		}
 		m.keyEntryPendingProvider = provider
+		m.keyEntryPendingModelID = m.keyEntryModelID
 		m.keyEntryPendingID = requestID
 		m.keyEntryPendingDisplayName = displayName
 		m.keyEntryPendingSetupURL = m.keyEntrySetupURL
@@ -127,7 +150,7 @@ func (m *Model) handleKeyEntryKeys(msg tea.KeyMsg) tea.Cmd {
 			m.toastManager.ShowTagged("login-"+provider, ToastInfo, "Saving "+displayName+" API key…", 15*time.Second)
 		}
 		if m.onKeyEntrySubmitWithID != nil {
-			m.onKeyEntrySubmitWithID(requestID, provider, key)
+			m.onKeyEntrySubmitWithID(requestID, provider, key, m.keyEntryPendingModelID)
 		} else {
 			m.onKeyEntrySubmit(provider, key)
 		}
@@ -189,6 +212,7 @@ func (m *Model) closeKeyEntry() tea.Cmd {
 	// the submitted/cancelled secret after the modal closes.
 	m.keyEntryInput = textinput.Model{}
 	m.keyEntryProvider = ""
+	m.keyEntryModelID = ""
 	m.keyEntryDisplayName = ""
 	m.keyEntrySetupURL = ""
 	m.keyEntryError = ""
@@ -240,6 +264,9 @@ func (m Model) renderKeyEntry() string {
 		displayName = "provider"
 	}
 	title := "Set " + displayName + " API key"
+	if m.keyEntryModelID != "" {
+		title += " · " + m.keyEntryModelID
+	}
 	headerWidth := contentWidth
 	if !bordered {
 		headerWidth = max(m.width, 1)

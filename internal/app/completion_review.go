@@ -27,7 +27,7 @@ func (a *App) snapshotResponseCommands() []string {
 }
 
 func (a *App) recordResponseCommand(toolName string, args map[string]any, result tools.ToolResult) {
-	if !result.Success || toolName != "bash" || len(args) == 0 {
+	if !result.Success || result.StillRunning() || toolName != "bash" || len(args) == 0 {
 		return
 	}
 	command, _ := args["command"].(string)
@@ -113,6 +113,7 @@ func (a *App) runCompletionReviewIfNeeded(
 			Message: "Checking changes…",
 			Details: map[string]any{
 				"phaseLabel": "Checking changes",
+				"silent":     true,
 			},
 		})
 	}
@@ -127,7 +128,7 @@ func (a *App) runCompletionReviewIfNeeded(
 	gitChangedPaths = mergeToolWorkspacePaths(a.workDir, workDir, a.snapshotResponseMutatedPaths(), gitChangedPaths)
 	falselyClaimed := donegate.DetectFalselyClaimedPaths(*response, gitChangedPaths)
 
-	ledgerSummary := a.snapshotResponseEvidence().FormatForCompletionReview()
+	ledgerSummary := a.snapshotResponseEvidence(tools.TurnVerification(ctx)).FormatForCompletionReview()
 	reviewPrompt := donegate.BuildCompletionReviewPrompt(userMessage, *response, touchedPaths, commands, gitChangedPaths, falselyClaimed, ledgerSummary)
 	a.mu.Lock()
 	interactive := !a.headlessDirect

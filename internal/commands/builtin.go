@@ -111,7 +111,7 @@ func (c *HelpCommand) Execute(ctx context.Context, args []string, app AppInterfa
 		commands []string
 	}{
 		{"Getting Started", []string{"help", "quickstart", "shortcuts"}},
-		{"Session", []string{"model", "thinking", "effort", "clear", "compact", "save", "resume", "sessions", "stats", "tasks", "audit", "cost", "instructions", "memory", "goal", "loop", "undo", "redo", "rewind", "exit", "ssh-workspace"}},
+		{"Session", []string{"model", "thinking", "effort", "clear", "compact", "save", "resume", "sessions", "stats", "tasks", "audit", "cost", "usage", "context", "instructions", "memory", "goal", "loop", "undo", "redo", "rewind", "exit", "ssh-workspace"}},
 		{"Auth & Setup", []string{"login", "logout", "keys", "provider", "status", "doctor", "config", "set", "settings", "update", "restart", "whats-new", "changelog"}},
 		{"Git", []string{"init", "commit", "pr", "diff", "log", "branches", "grep", "blame", "show"}},
 		{"Planning", []string{"plan", "resume-plan", "checkpoints", "health", "policy", "ledger", "plan-proof", "journal", "recovery", "observability", "insights", "memory-governance", "tree-stats"}},
@@ -1082,10 +1082,22 @@ func RenderDoctor(options DoctorOptions) string {
 	}
 	fmt.Fprintf(&sb, "  Backend: %s%s%s\n", colorGreen, backend, colorReset)
 
-	hasKey := cfg != nil && cfg.API.HasProvider(backend)
-	if !hasKey && os.Getenv("GOKIN_API_KEY") != "" {
-		hasKey = true
+	if cfg != nil && cfg.Model.Name != "" {
+		fmt.Fprintf(&sb, "  Model: %s\n", cfg.Model.Name)
+		window := cfg.Context.InputWindow(backend, cfg.Model.Name)
+		hint := ""
+		if window <= 0 {
+			window = appcontext.GetProviderModelLimits(backend, cfg.Model.Name).MaxInputTokens
+			if backend == "ollama" {
+				hint = " (estimate, check ollama ps or set --context-window)"
+			}
+		}
+		fmt.Fprintf(&sb, "  Context window: %d tokens%s\n", window, hint)
 	}
+
+	// The loader already resolves environment credentials. Only providers
+	// that accept a legacy key may count GOKIN_API_KEY as authentication.
+	hasKey := cfg != nil && cfg.API.HasProvider(backend)
 
 	if hasKey {
 		provider := config.GetProvider(backend)
@@ -1108,7 +1120,7 @@ func RenderDoctor(options DoctorOptions) string {
 		if options.CLI {
 			solutions = append(solutions, fmt.Sprintf("Run gokin --setup or set %s", envHint))
 		} else {
-			solutions = append(solutions, fmt.Sprintf("Use /login <provider> <api_key> or set %s", envHint))
+			solutions = append(solutions, fmt.Sprintf("Use /login %s or set %s", backend, envHint))
 		}
 	}
 
@@ -1532,7 +1544,7 @@ func (c *ConfigCommand) Execute(ctx context.Context, args []string, app AppInter
 
 	// Context
 	fmt.Fprintf(&sb, "\n%s─── Context ───%s\n", colorCyan, colorReset)
-	maxInput := cfg.Context.MaxInputTokens
+	maxInput := cfg.Context.InputWindow(cfg.ModelProvider(), cfg.Model.Name)
 	if maxInput == 0 {
 		sb.WriteString("  Max Input: (model default)\n")
 	} else {
@@ -1817,9 +1829,12 @@ func getDataDir() (string, error) {
 
 // getCommandExample returns usage examples for a command.
 func getCommandExample(name string) string {
+	const loginExamples = "  /login glm           — enter a Z.AI / GLM key privately\n" +
+		"  /login deepseek      — enter a DeepSeek key privately\n" +
+		"  /login kimi          — enter a Kimi Code key privately"
 	examples := map[string]string{
 		"commit":   "  /commit              — AI generates commit message from staged changes\n  /commit fix typo     — commit with custom message",
-		"model":    "  /model glm-5.3-flash         — switch to GLM Flash (Z.AI Coding Plan default)\n  /model deepseek-v4-pro       — switch to DeepSeek V4 Pro",
+		"model":    "  /model glm-5.3-flash         — switch to GLM Flash (Z.AI Coding Plan default)\n  /model deepseek-v4-pro       — switch to DeepSeek V4 Pro\n  /model k3.1-pro             — switch to Kimi Code Pro\n  /model glm-5.4              — switch to GLM-5.4",
 		"plan":     "  /plan                — toggle planning mode on/off\n  Then type a complex task and it will be broken into steps",
 		"resume":   "  /resume              — search saved sessions for this project\n  /resume abc123       — restore session abc123\n  /resume abc123 --force — restore even from different project",
 		"save":     "  /save                — save current session for later /resume\n  /save mywork         — save with custom name (refuses to overwrite by default)\n  /save mywork --force — overwrite an existing 'mywork' checkpoint",
@@ -1827,13 +1842,13 @@ func getCommandExample(name string) string {
 		"clear":    "  /clear               — start fresh (saves active plan for /resume-plan)\n  /clear --force       — clear even if active-plan recovery cannot be saved",
 		"theme":    "  /theme               — show the active UI theme (gokin ships one unified Graphite + violet theme)",
 		"doctor":   "  /doctor              — check API key, git, config, and project setup",
-		"login":    "  /login glm <key>          — set Z.AI / GLM key\n  /login deepseek <key>     — set DeepSeek key",
+		"login":    loginExamples,
 		"undo":     "  /undo                — revert the last file change made by the AI\n  /undo all            — revert everything the last request changed, atomically\n  /undo 3              — revert the last three changes\n  /undo list           — preview what /undo would revert",
 		"redo":     "  /redo                — re-apply the last undone change\n  /redo all            — re-apply the whole request /undo all reverted",
 		"stats":    "  /stats               — show tokens, cost, cache hit rate, project info",
 		"status":   "  /status              — show provider, model, API keys, workdir, version",
 		"update":   "  /update              — check for new versions\n  /update install        — download and install latest\n  /update rollback       — revert to previous version",
-		"provider": "  /provider glm         — switch to GLM (Z.AI)\n  /provider deepseek    — switch to DeepSeek\n  /provider ollama      — switch to local Ollama",
+		"provider": "  /provider glm         — switch to GLM (Z.AI)\n  /provider deepseek    — switch to DeepSeek\n  /provider kimi        — switch to Kimi Code\n  /provider ollama      — switch to local Ollama",
 		// v0.77.x git-inspect family + v0.78.12 /blame
 		"diff":     "  /diff                — show working-tree diff\n  /diff --staged       — show staged-only diff\n  /diff --stat         — summary instead of patch\n  /diff main.go        — diff one file",
 		"log":      "  /log                 — last 10 commits\n  /log 20              — last 20 commits\n  /log internal/app    — commits touching a path\n  /log 5 README.md     — last 5 touching README",
@@ -1854,8 +1869,8 @@ func getCommandExample(name string) string {
 		"memory":      "  /memory               — show all stored memories\n  Project memories live in .gokin/MEMORY.md",
 		"sandbox":     "  /sandbox on           — gate bash on permission prompts\n  /sandbox off          — disable bash safety prompts (yolo)",
 		"permissions": "  /permissions on       — prompt before write/edit/bash\n  /permissions off      — auto-approve (yolo mode)",
-		"effort":      "  /effort max           — deep reasoning for GLM-5.3 coding\n  /effort low           — lightweight reasoning\n  /effort auto          — choose depth per task",
-		"thinking":    "  /thinking auto        — reason only when the task is hard\n  /thinking on          — force reasoning every turn\n  /thinking off         — disable optional reasoning (GLM-5.3: low effort)\n  /thinking 16384       — force reasoning with a 16K-token budget",
+		"effort":      "  /effort max           — deep reasoning for GLM and Kimi K3\n  /effort low           — lightweight reasoning\n  /effort auto          — choose depth per task",
+		"thinking":    "  /thinking auto        — reason only when the task is hard\n  /thinking on          — force reasoning every turn\n  /thinking off         — disable optional reasoning (GLM-5.3/5.4 and Kimi K3 use low effort)\n  /thinking 16384       — force reasoning with a 16K-token budget",
 		"timeout":     "  /timeout             — show the effective model round cap\n  /timeout 20m         — apply a 20-minute cap live\n  /timeout default     — restore the recommended default",
 		"open":        "  /open main.go         — open file in $EDITOR (or vi)\n  /open internal/app/app.go",
 		"resume-plan": "  /resume-plan          — restore the plan saved by the last /clear\n  /resume-plan list     — show which plans can be resumed\n  /resume-plan abc123   — resume one plan by ID",
@@ -1885,7 +1900,9 @@ func getRelatedCommands(name string) string {
 		"doctor":      "/login, /config, /status",
 		"config":      "/doctor, /model, /timeout, /theme",
 		"theme":       "/config",
-		"cost":        "/stats, /compact",
+		"cost":        "/stats, /usage, /compact",
+		"usage":       "/cost, /context, /stats",
+		"context":     "/compact, /usage",
 		"shortcuts":   "/help, /keys",
 		"keys":        "/help, /shortcuts",
 		"undo":        "/redo, /checkpoints",

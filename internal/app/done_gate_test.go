@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gokin/internal/config"
@@ -10,6 +12,67 @@ import (
 	"gokin/internal/testkit"
 	"gokin/internal/tools"
 )
+
+func TestDoneGateReportSeparatesSkippedAndDeniedChecks(t *testing.T) {
+	got := formatDoneGateReport([]donegate.Result{
+		{Name: "vet", Success: true},
+		{Name: "dry", Success: true, Skipped: true},
+		{Name: "lint", PolicyBlock: &tools.PolicyBlock{Kind: tools.PolicyBlockPermission}, Error: "sensitive-policy-input"},
+		{Name: "slow", TimedOut: true, Error: "check timed out"},
+		{Name: "unit", Error: "assertion failed"},
+	}, 1)
+	for _, want := range []string{
+		"1 passed, 2 failed, 1 skipped, 1 denied",
+		"dry: SKIP", "lint: DENIED", "slow: TIMEOUT", "unit: FAIL",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in %s", want, got)
+		}
+	}
+	if strings.Contains(got, "sensitive-policy-input") {
+		t.Fatal("raw denial leaked into report")
+	}
+}
+
+func TestDoneGateStopsNoOpRepairsAndRechecksNewPackages(t *testing.T) {
+	for _, mode := range []string{"unchanged", "new_package", "flaky_pass"} {
+		t.Run(mode, func(t *testing.T) {
+			a, executor, model, bash := callerReviewGateApp(t)
+			executor.SetWorkDir(a.workDir)
+			a.registry.MustRegister(tools.NewWriteTool(a.workDir))
+			path := filepath.Join(a.workDir, "other", "value.go")
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			failure := tools.NewErrorResultWithContext("exit status 1", "value.go:3: unknown identifier")
+			ok := tools.NewSuccessResult("ok")
+			bash.results = []tools.ToolResult{failure, ok, ok, ok, ok, ok, ok}
+			if mode == "unchanged" {
+				bash.results[3] = failure
+			} else if mode == "new_package" {
+				model.EnqueueToolCall("write", map[string]any{"file_path": path, "content": "package other\n"})
+			}
+			model.EnqueueText("Resolved.")
+			ctx, state := tools.ContextWithHeadlessPermissions(t.Context(), false, "acceptEdits")
+			passed := a.enforceDoneGate(ctx, "Fix m.go")
+			wantCalls, wantChecks, wantStatus := 1, 6, "passed"
+			switch mode {
+			case "unchanged":
+				wantStatus = "failed"
+			case "new_package":
+				wantCalls, wantChecks = 2, 7
+			}
+			calls := model.Calls()
+			if passed != (mode != "unchanged") || len(calls) != wantCalls || bash.CallCount() != wantChecks ||
+				state.Verification().Status != wantStatus {
+				t.Fatalf("passed=%v requests=%d checks=%d receipt=%+v", passed, len(calls), bash.CallCount(), state.Verification())
+			}
+			if !strings.Contains(calls[0].Message, "unknown identifier") {
+				t.Fatal("repair prompt lost the diagnostic")
+			}
+		})
+	}
+}
 
 func TestDoneGatePolicyBareIsDisabledWithoutMutatingConfig(t *testing.T) {
 	cfg := config.DefaultConfig()

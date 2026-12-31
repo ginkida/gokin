@@ -345,7 +345,9 @@ func TestSessionWriterLeaseCrashHelper(t *testing.T) {
 	if _, err := fmt.Fprintln(os.Stdout, "locked"); err != nil {
 		t.Fatalf("helper marker: %v", err)
 	}
-	select {}
+	// An empty select would end this process: without a pending timer the
+	// runtime reports a deadlock, and the lease goes with it.
+	time.Sleep(time.Minute)
 }
 
 var helperSessionWriterLease *SessionWriterLease

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"gokin/internal/claudesources"
+	"gokin/internal/client"
 	"gokin/internal/logging"
 	"gokin/internal/pluginpolicy"
 )
@@ -528,6 +529,10 @@ func killHookProcess(cmd *exec.Cmd, gracePeriod time.Duration, done <-chan struc
 
 // executeHook executes a single hook.
 func (m *Manager) executeHook(ctx context.Context, hook *Hook, hctx *Context, timeout time.Duration) Result {
+	if hook.Claude != nil && !hook.Claude.Async && !hook.Claude.AsyncRewake && asyncWorkerFromContext(ctx) == nil {
+		stopHeartbeat := client.StartToolHeartbeat(ctx, "", hook.Claude.Event)
+		defer stopHeartbeat()
+	}
 	result := m.executeHandler(ctx, hook, hctx, timeout)
 	if result.Error != nil && hook.Claude != nil && hook.Claude.OnFailure == "block" && !hook.Claude.Async && !hook.Claude.AsyncRewake {
 		var exitErr *exec.ExitError

@@ -13,7 +13,7 @@ func TestSecretPathsConsumersShareInventory(t *testing.T) {
 	for _, tc := range []struct{ path, function, helper string }{
 		{"bash_policy.go", "sandboxSecrets", "SecretPaths"},
 		{"path_validator.go", "IsGrantableDir", "IsSecretPath"},
-		{"../tools/ssh.go", "validateSSHLocalPath", "IsSecretPath"},
+		{"../tools/ssh.go", "resolveSSHLocalPath", "IsSecretPath"},
 	} {
 		t.Run(tc.function, func(t *testing.T) {
 			file, err := parser.ParseFile(token.NewFileSet(), tc.path, nil, 0)

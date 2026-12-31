@@ -100,7 +100,7 @@ try {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = `http://127.0.0.1:${server.address().port}`;
   const humanSubmissions = [];
-  const options = { cwd, env, pathToClaudeCodeExecutable: binary, allowedTools: ['Task', 'Agent', 'Read'],
+  const options = { cwd, env, pathToClaudeCodeExecutable: binary, forwardSubagentText: true, allowedTools: ['Task', 'Agent', 'Read'],
     hooks: { UserPromptSubmit: [{ hooks: [async input => { humanSubmissions.push(input.prompt); return {}; }] }] },
     agents: { 'fixture-worker': { description: 'Runs the background fixture', prompt: 'Answer the fixture prompt', tools: ['Read'] } },
     extraArgs: { config, 'base-url': address, 'no-plugins': null, 'no-self-review': null,
@@ -117,6 +117,7 @@ try {
   let sessionID;
   const saved = () => JSON.parse(execFileSync(binary, ['sessions', 'messages', sessionID, '--delegated'],
     { cwd, env, encoding: 'utf8' }));
+  const savedReplies = () => saved().filter(row => row.type === 'assistant');
   for await (const frame of query({ prompt: prompts(), options })) {
     if (frame.type === 'system' && frame.subtype === 'task_notification') {
       notification = frame;
@@ -133,7 +134,7 @@ try {
         assert.equal(frame.result, 'ROOT_FIRST_RESULT');
         assert.equal(requests[0].backgroundSchema, true);
         assert.ok(requests.some(request => request.user.includes('Agent spawned in background')), JSON.stringify(requests));
-        assert.deepEqual(saved(), []);
+        assert.deepEqual(savedReplies(), []);
         releaseChild();
       }
     } else if (frame.agent_id && frame.type === 'assistant') {
@@ -141,7 +142,7 @@ try {
       assert.equal(frame.parent_tool_use_id, 'background-task');
       assert.deepEqual(frame.message.content, [{ type: 'text', text: 'CHILD_AFTER_ROOT' }]);
       live.push(frame);
-      assert.deepEqual(saved().map(row => row.uuid), [frame.uuid]);
+      assert.deepEqual(savedReplies().map(row => row.uuid), [frame.uuid]);
     }
   }
   assert.equal(rounds, 5, JSON.stringify(requests));
@@ -152,7 +153,7 @@ try {
   assert.deepEqual(humanSubmissions, ['Launch from the first user prompt.', 'Second fixture prompt.']);
   assert.deepEqual(results, ['ROOT_FIRST_RESULT', 'ROOT_SECOND_RESULT']);
   assert.equal(live.length, 1);
-  assert.deepEqual(saved().map(row => row.uuid), live.map(row => row.uuid));
+  assert.deepEqual(savedReplies().map(row => row.uuid), live.map(row => row.uuid));
 
   async function* busyPrompts() {
     yield { type: 'user', message: { role: 'user', content: 'Launch while the root is busy.' } };
@@ -233,7 +234,7 @@ try {
       assert.equal(aborted.parent_tool_use_id, 'closing-task');
       assert.deepEqual(aborted.message.content, [{ type: 'text', text: 'VISIBLE_BEFORE_CONNECTION_CLOSE' }]);
       sessionID = closingResults[0].session_id;
-      assert.deepEqual(saved().map(row => row.uuid), [aborted.uuid]);
+      assert.deepEqual(savedReplies().map(row => row.uuid), [aborted.uuid]);
       if (clear) {
         sessionID = closingResults[1].session_id;
         assert.deepEqual(saved(), []);

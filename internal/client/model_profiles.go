@@ -1,6 +1,10 @@
 package client
 
-import "strings"
+import (
+	"strings"
+
+	"gokin/internal/config"
+)
 
 // ModelProfile contains metadata about an Ollama model family.
 type ModelProfile struct {
@@ -19,7 +23,11 @@ var knownModelProfiles = map[string]ModelProfile{
 	"llama3":   {Family: "llama", ContextWindow: 8192, SupportsTools: true},
 	"llama2":   {Family: "llama", ContextWindow: 4096, SupportsTools: false},
 
-	// Qwen family
+	// Qwen family. Qwen3 Coder Next shares the qwen3-coder prefix.
+	"qwen3-coder":   {Family: "qwen", ContextWindow: 262144, SupportsTools: true, IsCoding: true},
+	"qwen3.6":       {Family: "qwen", ContextWindow: 262144, SupportsTools: true},
+	"qwen3.5":       {Family: "qwen", ContextWindow: 262144, SupportsTools: true},
+	"qwen3":         {Family: "qwen", ContextWindow: 40960, SupportsTools: true},
 	"qwen2.5-coder": {Family: "qwen", ContextWindow: 32768, SupportsTools: true, IsCoding: true},
 	"qwen2.5":       {Family: "qwen", ContextWindow: 32768, SupportsTools: true},
 	"qwen2":         {Family: "qwen", ContextWindow: 32768, SupportsTools: true},
@@ -48,6 +56,7 @@ var knownModelProfiles = map[string]ModelProfile{
 	"command-r":      {Family: "command-r", ContextWindow: 128000, SupportsTools: true},
 
 	// GLM family
+	"glm-5.4":     {Family: "glm", ContextWindow: 1000000, SupportsTools: true, IsCoding: true},
 	"glm-5.3":     {Family: "glm", ContextWindow: 1000000, SupportsTools: true, IsCoding: true},
 	"glm-5.2":     {Family: "glm", ContextWindow: 1000000, SupportsTools: true, IsCoding: true},
 	"glm-5.1":     {Family: "glm", ContextWindow: 200000, SupportsTools: true, IsCoding: true},
@@ -60,16 +69,18 @@ var knownModelProfiles = map[string]ModelProfile{
 	"glm-4":       {Family: "glm", ContextWindow: 128000, SupportsTools: true},
 	"glm":         {Family: "glm", ContextWindow: 128000, SupportsTools: true},
 
-	// DeepSeek family. V4 Pro/Flash ship with a 1M-token context window.
-	// Legacy chat/reasoner now route to V4 Flash until retirement on
-	// 2026-07-24. All support tool calling via the Anthropic-compatible
-	// endpoint.
-	"deepseek-flash":    {Family: "deepseek", ContextWindow: 1000000, SupportsTools: true, IsCoding: true},
-	"deepseek-v4-pro":   {Family: "deepseek", ContextWindow: 1000000, SupportsTools: true, IsCoding: true},
-	"deepseek-v4-flash": {Family: "deepseek", ContextWindow: 1000000, SupportsTools: true, IsCoding: true},
-	"deepseek-chat":     {Family: "deepseek", ContextWindow: 1000000, SupportsTools: true},
-	"deepseek-reasoner": {Family: "deepseek", ContextWindow: 1000000, SupportsTools: true, IsCoding: true},
-	"deepseek":          {Family: "deepseek", ContextWindow: 1000000, SupportsTools: true, IsCoding: true},
+	// DeepSeek and Kimi support tool calling through the Messages endpoint.
+	"k3-256k":                   {Family: "kimi", ContextWindow: 262144, SupportsTools: true, IsCoding: true},
+	"kimi-for-coding":           {Family: "kimi", ContextWindow: 1048576, SupportsTools: true, IsCoding: true},
+	"kimi-for-coding-highspeed": {Family: "kimi", ContextWindow: 262144, SupportsTools: true, IsCoding: true},
+	"kimi":                      {Family: "kimi", ContextWindow: 262144, SupportsTools: true, IsCoding: true},
+	"moonshot":                  {Family: "kimi", ContextWindow: 128000, SupportsTools: true},
+	"deepseek-flash":            {Family: "deepseek", ContextWindow: 1000000, SupportsTools: true, IsCoding: true},
+	"deepseek-v4-pro":           {Family: "deepseek", ContextWindow: 1000000, SupportsTools: true, IsCoding: true},
+	"deepseek-v4-flash":         {Family: "deepseek", ContextWindow: 1000000, SupportsTools: true, IsCoding: true},
+	"deepseek-chat":             {Family: "deepseek", ContextWindow: 1000000, SupportsTools: true},
+	"deepseek-reasoner":         {Family: "deepseek", ContextWindow: 1000000, SupportsTools: true, IsCoding: true},
+	"deepseek":                  {Family: "deepseek", ContextWindow: 1000000, SupportsTools: true, IsCoding: true},
 }
 
 // GetModelProfile returns the profile for a given model name.
@@ -88,6 +99,10 @@ func GetModelProfile(modelName string) ModelProfile {
 		// Check size tag for IsSmall
 		profile.IsSmall = profile.IsSmall || isSmallByTag(modelName)
 		return profile
+	}
+
+	if config.KimiK3(baseName) {
+		return ModelProfile{Family: "kimi", ContextWindow: 1048576, SupportsTools: true, IsCoding: true, IsSmall: isSmallByTag(modelName)}
 	}
 
 	// Try longest prefix match

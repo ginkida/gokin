@@ -1,9 +1,24 @@
 package donegate
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
+
+// writeGoFiles creates the packages, because targets must exist on disk.
+func writeGoFiles(t *testing.T, root string, files ...string) {
+	t.Helper()
+	for _, file := range files {
+		path := filepath.Join(root, file)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("package "+filepath.Base(filepath.Dir(path))+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestModuleHasTouchedFile_EmptyTouchedReturnsTrue(t *testing.T) {
 	// Safety fallback: no touched-paths info = run everything.
@@ -47,13 +62,15 @@ func TestModuleHasTouchedFile_SiblingPrefixDoesntMatch(t *testing.T) {
 }
 
 func TestDoneGateGoVetTargets_FromTouchedGoFiles(t *testing.T) {
+	root := t.TempDir()
+	writeGoFiles(t, root, "internal/handler/user.go", "pkg/validator/rules.go")
 	profile := Profile{
-		GoModules: []string{"/repo"},
-		WorkDir:   "/repo",
+		GoModules: []string{root},
+		WorkDir:   root,
 		TouchedPaths: []string{
-			"/repo/internal/handler/user.go",
-			"/repo/internal/handler/user_test.go", // same dir
-			"/repo/pkg/validator/rules.go",
+			"internal/handler/user.go",
+			"internal/handler/user_test.go", // same dir
+			"pkg/validator/rules.go",
 		},
 	}
 	targets := doneGateGoVetTargets(profile, 5)
@@ -70,24 +87,28 @@ func TestDoneGateGoVetTargets_FromTouchedGoFiles(t *testing.T) {
 
 func TestDoneGateGoVetTargets_GoModTriggersWholeModule(t *testing.T) {
 	// go.mod edits should vet the whole module, not its directory.
+	root := t.TempDir()
+	writeGoFiles(t, root, "main.go")
 	profile := Profile{
-		GoModules:    []string{"/repo"},
-		WorkDir:      "/repo",
-		TouchedPaths: []string{"/repo/go.mod"},
+		GoModules:    []string{root},
+		WorkDir:      root,
+		TouchedPaths: []string{"go.mod"},
 	}
 	targets := doneGateGoVetTargets(profile, 5)
-	if len(targets) != 1 || filepath.Clean(targets[0].Path) != "/repo" {
-		t.Errorf("go.mod edit should target the module root (/repo), got %+v", targets)
+	if len(targets) != 1 || filepath.Clean(targets[0].Path) != root || !targets[0].Recursive {
+		t.Errorf("go.mod edit should target the whole module, got %+v", targets)
 	}
 }
 
 func TestDoneGateGoVetTargets_CapEnforced(t *testing.T) {
+	root := t.TempDir()
+	writeGoFiles(t, root, "a/foo.go", "b/foo.go", "c/foo.go", "d/foo.go", "e/foo.go")
 	profile := Profile{
-		GoModules: []string{"/repo"},
-		WorkDir:   "/repo",
+		GoModules: []string{root},
+		WorkDir:   root,
 		TouchedPaths: []string{
-			"/repo/a/foo.go", "/repo/b/foo.go", "/repo/c/foo.go",
-			"/repo/d/foo.go", "/repo/e/foo.go",
+			"a/foo.go", "b/foo.go", "c/foo.go",
+			"d/foo.go", "e/foo.go",
 		},
 	}
 	targets := doneGateGoVetTargets(profile, 2)

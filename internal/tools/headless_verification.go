@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"gokin/internal/permission"
 	"gokin/internal/security"
@@ -41,11 +42,54 @@ func ContextWithVerificationCheck(ctx context.Context) context.Context {
 	return context.WithValue(ctx, verificationCheckKey{}, true)
 }
 
-func (s *HeadlessPermissions) Verification() VerificationSummary {
+// Verification is independent of permission policy. An interactive turn
+// observes the same tool and done-gate outcomes without acquiring any of the
+// headless defaults or replacing its permission callbacks.
+type verificationTracker struct {
+	mu         sync.Mutex
+	checks     map[string]VerificationCheck
+	generation int // counts the writes which made checks stale
+}
+
+type turnVerificationKey struct{}
+
+func ContextWithTurnVerification(ctx context.Context) context.Context {
+	return context.WithValue(ctx, turnVerificationKey{}, &verificationTracker{})
+}
+
+func verificationForContext(ctx context.Context) *verificationTracker {
+	if state, _ := ctx.Value(headlessPermissionsKey{}).(*HeadlessPermissions); state != nil {
+		return &state.verification
+	}
+	tracker, _ := ctx.Value(turnVerificationKey{}).(*verificationTracker)
+	return tracker
+}
+
+func (s *verificationTracker) currentGeneration() int {
+	if s == nil {
+		return 0
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.generation
+}
+
+func TurnVerification(ctx context.Context) VerificationSummary {
+	return verificationForContext(ctx).summary()
+}
+
+func (s *HeadlessPermissions) Verification() VerificationSummary {
+	return s.verification.summary()
+}
+
+func (s *verificationTracker) summary() VerificationSummary {
 	summary := VerificationSummary{Status: "not_run"}
-	for _, check := range s.verification {
+	if s == nil {
+		return summary
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, check := range s.checks {
 		summary.Checks = append(summary.Checks, check)
 	}
 	sort.Slice(summary.Checks, func(i, j int) bool {
@@ -67,6 +111,18 @@ func (s *HeadlessPermissions) Verification() VerificationSummary {
 		}
 	}
 	return summary
+}
+
+// OutcomeLabels returns only the observations behind the displayed status.
+// Successful Git inspections cannot stand in for compilation or tests.
+func (s VerificationSummary) OutcomeLabels() []string {
+	var labels []string
+	for _, check := range s.Checks {
+		if check.Status == s.Status && !(check.inspection && check.Status == "passed") {
+			labels = append(labels, strings.TrimPrefix(check.Name, "bash: "))
+		}
+	}
+	return labels
 }
 
 func RecordHeadlessVerification(ctx context.Context, name, status string) {
@@ -92,27 +148,32 @@ func recordHeadlessVerification(ctx context.Context, id, name, status string) {
 }
 
 func recordHeadlessCheck(ctx context.Context, check VerificationCheck) {
-	state, _ := ctx.Value(headlessPermissionsKey{}).(*HeadlessPermissions)
-	if state == nil {
+	tracker := verificationForContext(ctx)
+	if tracker == nil {
 		return
 	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.verification == nil {
-		state.verification = make(map[string]VerificationCheck)
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	tracker.recordLocked(check)
+}
+
+func (s *verificationTracker) recordLocked(check VerificationCheck) {
+	if s.checks == nil {
+		s.checks = make(map[string]VerificationCheck)
 	}
-	state.verification[check.ID] = check
+	s.checks[check.ID] = check
 }
 
 // ObserveHeadlessToolResult is called at result finalization in both tool
 // dispatchers, including nested calls. Labels are bounded and secret-redacted;
 // stable IDs distinguish commands whose displayed labels coincide.
 func ObserveHeadlessToolResult(ctx context.Context, call *genai.FunctionCall, result ToolResult) {
-	state, _ := ctx.Value(headlessPermissionsKey{}).(*HeadlessPermissions)
-	if state == nil || call == nil {
+	tracker := verificationForContext(ctx)
+	if tracker == nil || call == nil {
 		return
 	}
-	if call.Name == "task" || call.Name == "task_output" {
+	state, _ := ctx.Value(headlessPermissionsKey{}).(*HeadlessPermissions)
+	if state != nil && (call.Name == "task" || call.Name == "task_output") {
 		if data, ok := result.Data.(map[string]any); ok {
 			id, _ := data["agent_id"].(string)
 			status, _ := data["status"].(string)
@@ -131,19 +192,27 @@ func ObserveHeadlessToolResult(ctx context.Context, call *genai.FunctionCall, re
 		args = result.HookUpdatedInput
 	}
 	command, _ := args["command"].(string)
-	validationCommand := call.Name == "bash" && IsVerificationCommand(command)
+	label, validationCommand := "", false
+	if call.Name == "bash" {
+		label, validationCommand = verificationChain(command, false)
+	}
 	runnerRecordsCheck, _ := ctx.Value(verificationCheckKey{}).(bool)
 	// An arbitrary shell can write without declaring paths, including before
 	// a nonzero exit. Retain earlier proof only for recognized checks or reads.
 	trustedWrapper := runnerRecordsCheck && result.HookUpdatedInput == nil
 	possibleShellWrite := call.Name == "bash" && !trustedWrapper && !validationCommand && !permission.IsSideEffectFreeBashCommand(command)
 	confirmedWrites := (result.Success || HasWorkspaceWriteObservation(result)) && len(WrittenPathsFromResult(result)) > 0
-	if possibleShellWrite && result.PolicyBlock == nil || confirmedWrites || result.Success &&
+	// The observer could not name every file which the new checkout replaced.
+	unknownCheckout := call.Name == "git_branch" && FilesChangedPartial(result)
+	tracker.mu.Lock()
+	stale := result.startObserved && result.startGeneration != tracker.generation
+	if possibleShellWrite && result.PolicyBlock == nil || confirmedWrites || unknownCheckout || result.Success &&
 		IsImplementationTool(call.Name) && len(MutationPathsFromResult(call.Name, args, result)) > 0 {
-		state.mu.Lock()
-		state.verification = nil
-		state.mu.Unlock()
+		tracker.checks = nil
+		tracker.generation++
 	}
+	generation := tracker.generation
+	tracker.mu.Unlock()
 	if runnerRecordsCheck {
 		return
 	}
@@ -157,14 +226,27 @@ func ObserveHeadlessToolResult(ctx context.Context, call *genai.FunctionCall, re
 		if background, _ := args["run_in_background"].(bool); background {
 			return
 		}
+		// A failed check that writes redirected output still failed. A
+		// successful redirect cannot verify the file it just replaced.
 		if !validationCommand {
-			return
+			if result.Success || !result.completedBashProcess {
+				return
+			}
+			var ok bool
+			if label, ok = verificationChain(command, true); !ok {
+				return
+			}
 		}
 		// Hash full arguments so retries replace their own outcome and distinct
 		// targets remain separate without exposing raw commands in the receipt.
 		key += fmt.Sprintf(":%x", sha256.Sum256([]byte(command)))
-		name += ": " + verificationCommandLabel(command)
+		name += ": " + verificationCommandLabel(label)
 	default:
+		return
+	}
+	// An earlier outcome stands until this run ends. A run which started before
+	// an edit says nothing about the edited files.
+	if result.StillRunning() || stale {
 		return
 	}
 	status := "failed"
@@ -178,7 +260,12 @@ func ObserveHeadlessToolResult(ctx context.Context, call *genai.FunctionCall, re
 	case result.Success:
 		status = "passed"
 	}
-	recordHeadlessVerification(ctx, key, name, status)
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	// A concurrent edit may have arrived since the comparison above.
+	if tracker.generation == generation {
+		tracker.recordLocked(VerificationCheck{ID: key, Name: name, Status: status})
+	}
 }
 
 var verificationLabelRedactor = security.NewSecretRedactor()
@@ -188,7 +275,7 @@ func verificationCommandLabel(command string) string {
 	// Go's -args tail is arbitrary user test input; omit it altogether.
 	fields := strings.Fields(command)
 	for i, field := range fields {
-		if field == "-args" {
+		if strings.Trim(field, "\"'") == "-args" {
 			fields = append(fields[:i+1], "[REDACTED]")
 			break
 		}
@@ -205,83 +292,154 @@ func verificationCommandLabel(command string) string {
 // IsVerificationCommand conservatively recognizes completed build/test/lint
 // operations, excluding informational, initialization and dry-run commands.
 func IsVerificationCommand(command string) bool {
-	// Only && chains preserve every command's success. Pipelines, conditional
-	// skips, substitutions and arbitrary shell syntax cannot prove a check ran.
-	if strings.ContainsAny(command, "|;\n`$()") || strings.Contains(strings.ReplaceAll(command, "&&", ""), "&") {
-		return false
-	}
-	found := false
-	for _, segment := range strings.Split(command, "&&") {
-		fields := strings.Fields(strings.TrimSpace(segment))
-		if len(fields) == 0 {
+	_, ok := verificationChain(command, false)
+	return ok
+}
+
+// verificationChain also returns the text to display: environment values may
+// hold credentials no pattern recognizes, so only their names are kept.
+func verificationChain(command string, allowRedirectedFailure bool) (label string, ok bool) {
+	found, hasEnv := false, false
+	var segments []string
+	valid := permission.IsLiteralBashChain(command, func(segment string, env, fields []string, redirected bool) bool {
+		shown := segment
+		for i := len(env) - 1; i >= 0; i-- {
+			name, value, _ := strings.Cut(env[i], "=")
+			if !verificationEnv(filepath.Base(fields[0]), name, value) {
+				return false
+			}
+			hasEnv = true
+			shown = name + "=… " + shown
+		}
+		segments = append(segments, shown)
+		if redirected && !allowRedirectedFailure {
 			return false
 		}
-		program := filepath.Base(fields[0])
-		for _, field := range fields[1:] {
-			flag, _, _ := strings.Cut(field, "=")
-			switch flag {
-			case "--help", "-h", "-help", "--version", "-version", "-v", "--collect-only", "--list", "-list", "-n", "--dry-run", "--init", "--showConfig", "--listFilesOnly", "--print-config", "--env-info", "--inspect-config", "--show-settings", "--show-files", "--add-noqa":
-				// -v means verbose in most runners, but version in tsc.
-				if flag == "-v" && program != "tsc" {
-					continue
-				}
-				return false
-			}
+		if !redirected && fields[0] == "cd" {
+			return true
 		}
-		if program == "cd" {
-			continue
+		// A trailing read or success marker cannot turn an earlier failed
+		// check into a success when every segment is connected with &&.
+		if !redirected && found && permission.IsSideEffectFreeBashCommand(segment) {
+			return true
 		}
-		// A successful && chain still proves its check ran when followed by
-		// an inspection/success marker. File redirects and unknown tails do
-		// not gain this exception.
-		if found && permission.IsSideEffectFreeBashCommand(segment) {
-			continue
-		}
-		switch program {
-		case "ruff":
-			if len(fields) < 2 || fields[1] != "check" && !(fields[1] == "format" && slices.Contains(fields[2:], "--check")) {
-				return false
-			}
-			found = true
-			continue
-		case "tsc":
-			if slices.Contains(fields[1:], "--all") || slices.Contains(fields[1:], "--clean") {
-				return false
-			}
-			found = true
-			continue
-		case "pytest", "eslint", "mypy":
-			found = true
-			continue
-		}
-		if len(fields) < 2 {
-			return false
-		}
-		verbs := ""
-		switch program {
-		case "go":
-			verbs = "test build vet"
-		case "cargo":
-			verbs = "test build check clippy"
-		case "npm", "pnpm", "yarn", "bun":
-			if fields[1] == "run" && len(fields) > 2 {
-				fields = fields[1:]
-			}
-			verbs = "test build lint typecheck check"
-		case "make":
-			verbs = "test check build lint"
-		case "mvn", "gradle", "gradlew":
-			verbs = "test check build verify"
-		case "python", "python3":
-			if len(fields) >= 3 && fields[1] == "-m" && (fields[2] == "pytest" || fields[2] == "unittest" || fields[2] == "compileall") {
-				found = true
-				continue
-			}
-		}
-		if verbs == "" || !strings.Contains(" "+verbs+" ", " "+fields[1]+" ") {
+		if !verificationProgram(filepath.Base(fields[0]), fields[1:]) {
 			return false
 		}
 		found = true
+		return true
+	})
+	if hasEnv {
+		command = strings.Join(segments, " && ")
 	}
-	return found
+	return command, valid && found
+}
+
+// verificationEnv rejects variables which can replace the program or turn the
+// check into a dry run, just as the equivalent option would.
+func verificationEnv(program, name, value string) bool {
+	upper := strings.ToUpper(name)
+	switch upper {
+	case "PATH", "BASH_ENV", "MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "GOROOT", "RUSTC", "CARGO":
+		return false
+	}
+	for _, prefix := range []string{"LD_", "DYLD_", "NPM_CONFIG_"} {
+		if strings.HasPrefix(upper, prefix) {
+			return false
+		}
+	}
+	return !strings.HasSuffix(upper, "_WRAPPER") && !hasNonCheckFlag(program, strings.Fields(value))
+}
+
+func hasNonCheckFlag(program string, args []string) bool {
+	for _, arg := range args {
+		flag, _, _ := strings.Cut(arg, "=")
+		switch flag {
+		case "--help", "-h", "-help", "--version", "-version", "-V", "--collect-only", "--collectonly", "--co",
+			"--list", "-list", "--listTests", "-n", "--dry-run", "--dry", "--if-present", "--init", "--showConfig",
+			"--listFilesOnly", "--print-config", "--env-info", "--inspect-config", "--show-settings", "--show-files",
+			"--add-noqa", "--fix", "--fix-only", "--write":
+			return true
+		case "-v":
+			if program == "tsc" || program == "node" || program == "npm" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// makeSkipsRecipes recognizes options which succeed without running a recipe
+// or despite its failure. Make also accepts joined short options, abbreviated
+// long ones, and the same settings as command-line variables.
+func makeSkipsRecipes(args []string) bool {
+	for _, arg := range args {
+		switch name, _, assigned := strings.Cut(arg, "="); {
+		case arg == "--": // variables still apply after it
+		case strings.HasPrefix(arg, "--"):
+			for _, option := range []string{
+				"--just-print", "--dry-run", "--recon", "--question", "--touch", "--ignore-errors", "--help", "--version",
+			} {
+				if strings.HasPrefix(option, name) {
+					return true
+				}
+			}
+		case strings.HasPrefix(arg, "-"):
+			for _, flag := range arg[1:] {
+				if strings.ContainsRune("CEfIjloW", flag) {
+					break // the rest is this option's value
+				}
+				if strings.ContainsRune("nqtihv", flag) {
+					return true
+				}
+			}
+		case assigned && slices.Contains([]string{"SHELL", ".SHELLFLAGS", "MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS"}, strings.TrimRight(name, ":+?!")):
+			return true
+		}
+	}
+	return false
+}
+
+func verificationProgram(program string, args []string) bool {
+	if hasNonCheckFlag(program, args) {
+		return false
+	}
+	switch program {
+	case "tsc":
+		return !slices.Contains(args, "--all") && !slices.Contains(args, "--clean")
+	case "pytest", "eslint", "mypy":
+		return true
+	}
+	if len(args) == 0 {
+		return false
+	}
+	switch program {
+	case "ruff":
+		return args[0] == "check" || args[0] == "format" && slices.Contains(args[1:], "--check")
+	case "go":
+		return slices.Contains([]string{"test", "build", "vet"}, args[0])
+	case "cargo":
+		return slices.Contains([]string{"test", "build", "check", "clippy"}, args[0])
+	case "npm", "pnpm", "yarn", "bun":
+		if args[0] == "run" && len(args) > 1 {
+			args = args[1:]
+		}
+		return slices.Contains([]string{"test", "build", "lint", "typecheck", "check"}, args[0])
+	case "make":
+		return slices.Contains([]string{"test", "check", "build", "lint"}, args[0]) && !makeSkipsRecipes(args[1:])
+	case "mvn", "gradle", "gradlew":
+		if program != "mvn" && slices.Contains(args, "-m") { // --dry-run
+			return false
+		}
+		return slices.Contains([]string{"test", "check", "build", "verify"}, args[0])
+	case "node":
+		return args[0] == "--test"
+	case "python", "python3":
+		for len(args) > 0 && slices.Contains([]string{"-B", "-E", "-I", "-s", "-S", "-u", "-q"}, args[0]) {
+			args = args[1:]
+		}
+		return len(args) >= 2 && args[0] == "-m" &&
+			slices.Contains([]string{"pytest", "unittest", "compileall"}, args[1])
+	}
+	return false
 }

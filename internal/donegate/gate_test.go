@@ -79,8 +79,10 @@ func TestShouldRunDoneGateToolTests_SkipsDocsOnlyTouches(t *testing.T) {
 }
 
 func TestShouldRunDoneGateToolTests_RequiresTestsForCodeTouches(t *testing.T) {
+	root := t.TempDir()
+	writeGoFiles(t, root, "internal/app/app.go")
 	profile := Profile{
-		GoModules:    []string{"/repo"},
+		GoModules:    []string{root},
 		TouchedPaths: []string{"internal/app/app.go"},
 	}
 
@@ -91,6 +93,7 @@ func TestShouldRunDoneGateToolTests_RequiresTestsForCodeTouches(t *testing.T) {
 
 func TestBuildDoneGateChecks_AddsRunTestsForMultipleTouchedModules(t *testing.T) {
 	dir := t.TempDir()
+	writeGoFiles(t, dir, "service-b/internal/handler.go", "service-a/internal/store.go")
 	registry := tools.NewRegistry()
 	if err := registry.Register(&doneGateStubTool{name: "run_tests"}); err != nil {
 		t.Fatalf("Register(run_tests) error = %v", err)
@@ -134,6 +137,7 @@ func TestBuildDoneGateChecks_AddsRunTestsForMultipleTouchedModules(t *testing.T)
 func TestDoneGateRunTestsTargets_GoTargetsTouchedPackageDirs(t *testing.T) {
 	dir := t.TempDir()
 	moduleDir := filepath.Join(dir, "service")
+	writeGoFiles(t, dir, "service/internal/handler.go", "service/internal/store.go")
 	profile := Profile{
 		WorkDir:   dir,
 		GoModules: []string{moduleDir},
@@ -159,6 +163,7 @@ func TestDoneGateRunTestsTargets_GoTargetsTouchedPackageDirs(t *testing.T) {
 func TestDoneGateRunTestsTargets_GoModFallsBackToModuleRoot(t *testing.T) {
 	dir := t.TempDir()
 	moduleDir := filepath.Join(dir, "service")
+	writeGoFiles(t, dir, "service/main.go")
 	profile := Profile{
 		WorkDir:      dir,
 		GoModules:    []string{moduleDir},

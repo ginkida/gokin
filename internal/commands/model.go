@@ -3,10 +3,12 @@ package commands
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"gokin/internal/client"
 	"gokin/internal/config"
+	"gokin/internal/format"
 )
 
 // ModelCommand switches the current model.
@@ -15,15 +17,20 @@ type ModelCommand struct{}
 func (c *ModelCommand) Name() string        { return "model" }
 func (c *ModelCommand) Description() string { return "Switch AI model" }
 func (c *ModelCommand) Usage() string {
-	return `/model                  - Show current model and available models
+	return `/model                  - Browse models (Tab changes provider)
+/model list [provider|all] - Browse model IDs without switching
 /model glm-5.3-flash    - GLM-5.3 Flash (default, native images, 1M context)
-/model glm-5.3          - GLM-5.3 (flagship, 1M context, always-on reasoning)
+/model glm-5.4          - GLM-5.4 (flagship, vision, 1M context)
+/model glm-5.3          - GLM-5.3 (1M context, always-on reasoning)
 /model glm-5.2          - GLM-5.2 (previous flagship)
 /model glm-5.1          - GLM-5.1 (previous flagship)
 /model glm-5            - GLM-5 (stable)
 /model glm-4.7          - GLM-4.7 (thinking-enabled)
 /model deepseek-v4-pro  - DeepSeek V4 Pro (Strong-tier, 1M context)
-/model deepseek-flash   - DeepSeek Flash (1M context; deepseek-v4-flash alias accepted)`
+/model deepseek-flash   - DeepSeek Flash (1M context, vision)
+/model k3.1-pro         - Kimi Code (Plus 256K, Pro 1M)
+/model k3.1-pro-highspeed - Kimi Code Pro and above (about 2x quota)
+/model k3.2-flash       - Kimi Code Flash (1M context)`
 }
 func (c *ModelCommand) GetMetadata() CommandMetadata {
 	return CommandMetadata{
@@ -46,61 +53,33 @@ func (c *ModelCommand) Execute(ctx context.Context, args []string, app AppInterf
 		return "Failed to get configuration.", nil
 	}
 
-	setter := app.GetModelSetter()
-	if setter == nil {
-		return "Model switching not available.", nil
-	}
-
-	currentModel := setter.GetModel()
-	activeProvider := cfg.API.GetActiveProvider()
-
-	// Get models for current provider
-	providerModels := client.GetModelsForProvider(activeProvider)
-
-	// No args — open the interactive model selector (the same picker as
-	// Ctrl+K) via the marker mechanism (SettingsMarker precedent). The
-	// textual list stays reachable as `/model list` for scripts/logs.
 	if len(args) == 0 {
 		return ModelSelectorMarker, nil
 	}
-	if strings.EqualFold(args[0], "list") {
-		if len(providerModels) == 0 {
-			return fmt.Sprintf("No models available for provider: %s", activeProvider), nil
-		}
-
-		var sb strings.Builder
-		fmt.Fprintf(&sb, "Provider: %s\n", activeProvider)
-		fmt.Fprintf(&sb, "Model:    %s\n\n", currentModel)
-		sb.WriteString("Available models:\n")
-
-		for _, m := range providerModels {
-			marker := "  "
-			if m.ID == currentModel {
-				marker = "> "
-			}
-			shortName := extractShortName(m.ID)
-			fmt.Fprintf(&sb, "%s%-8s %s\n", marker, shortName, m.Description)
-		}
-
-		sb.WriteString("\nUsage: /model <name>")
-		switch activeProvider {
-		case "glm":
-			sb.WriteString("\nExamples: /model glm-5.3  or  /model glm-5.3-flash  or  /model glm-4.7")
-		case "deepseek":
-			sb.WriteString("\nExamples: /model deepseek-v4-pro  (flagship, Strong-tier, 1M ctx)" +
-				"\n          /model deepseek-v4-flash  (fast/cheap V4, 1M ctx)" +
-				"\n          /model deepseek-flash  (current Flash model, 1M ctx)")
-		case "ollama":
-			sb.WriteString("\nExample: /model llama3.2  or any model pulled locally via `ollama pull …`")
-		}
-		sb.WriteString("\n\nUse /provider to switch providers")
-
-		return sb.String(), nil
+	activeProvider := cfg.ModelProvider()
+	setter := app.GetModelSetter()
+	currentModel := cfg.Model.Name
+	if setter != nil {
+		currentModel = setter.GetModel()
 	}
+	if strings.EqualFold(args[0], "list") {
+		return listModels(ctx, cfg, currentModel, args[1:]), nil
+	}
+	if setter == nil {
+		return "Model switching not available.", nil
+	}
+	providerModels := client.GetModelsForProvider(activeProvider)
 
 	// Switch to specified model
+	if len(args) != 1 {
+		return "Use the exact model ID from /model list, for example /model k3.1-pro", nil
+	}
 	newModel := args[0]
+	// Kimi also knows "haiku", but the configured small model comes first.
 	smallFastAlias := strings.EqualFold(strings.TrimSpace(newModel), "haiku")
+	if activeProvider == "kimi" && !smallFastAlias {
+		newModel = config.KimiModelAlias(currentModel, newModel)
+	}
 	if smallFastAlias {
 		resolved, err := config.SmallFastModel(activeProvider, currentModel)
 		if err != nil {
@@ -111,7 +90,12 @@ func (c *ModelCommand) Execute(ctx context.Context, args []string, app AppInterf
 
 	matchedProvider := activeProvider
 	matchedModel, ambiguous := matchModelInProvider(newModel, providerModels)
-	if smallFastAlias {
+	detected := config.DetectKnownProviderFromModel(newModel)
+	localTag := activeProvider == "ollama" && (strings.Contains(newModel, ":") || detected == "" || detected == "ollama")
+	if smallFastAlias || localTag {
+		if err := config.ValidateModelSelection(activeProvider, currentModel, newModel); err != nil {
+			return "", err
+		}
 		matchedModel, ambiguous = newModel, false
 	}
 	if ambiguous {
@@ -133,6 +117,22 @@ func (c *ModelCommand) Execute(ctx context.Context, args []string, app AppInterf
 		return fmt.Sprintf("Already using %s", currentModel), nil
 	}
 
+	unverified := ""
+	if localTag {
+		tags, err := client.InstalledOllamaModels(ctx, cfg)
+		switch {
+		case ctx.Err() != nil:
+			return "", ctx.Err()
+		case err != nil:
+			// The server may simply not be running yet, so keep the choice.
+			unverified = "\nNot verified: couldn't list the models installed on Ollama. If a request fails, run ollama pull " + matchedModel
+		case !slices.ContainsFunc(tags, func(tag string) bool {
+			return strings.EqualFold(tag, matchedModel) || strings.EqualFold(tag, matchedModel+":latest")
+		}):
+			return fmt.Sprintf("%s is not installed on Ollama. Keeping %s.\n\nRun ollama pull %s first, or see /model list.", matchedModel, currentModel, matchedModel), nil
+		}
+	}
+
 	if matchedProvider != activeProvider {
 		p := config.GetProvider(matchedProvider)
 		if p == nil {
@@ -142,20 +142,15 @@ func (c *ModelCommand) Execute(ctx context.Context, args []string, app AppInterf
 			return fmt.Sprintf("%s requires OAuth login.\n\nUse: /oauth-login %s", p.DisplayName, matchedProvider), nil
 		}
 		if !p.KeyOptional && !cfg.API.HasProvider(matchedProvider) {
-			return fmt.Sprintf("%s is not configured.\n\nUse: /login %s <api_key>", p.DisplayName, matchedProvider), nil
+			return fmt.Sprintf("%s is not configured.\n\nUse: /login %s", p.DisplayName, matchedProvider), nil
 		}
 	}
 
 	// Stage the full model/provider selection first. ApplyConfig constructs and
 	// installs the replacement client only after the snapshot commits, so a
 	// conflict or client-build failure cannot mutate the live session early.
-	cfg.API.ActiveProvider = matchedProvider
-	cfg.Model.Provider = matchedProvider
-	cfg.Model.Name = matchedModel
-	// Clear any stale model.preset: an explicit model choice must win.
-	// Otherwise MigrateConfig/NormalizeConfig (run on every ApplyConfig via
-	// NewClient) re-apply the preset and silently revert this selection.
-	cfg.Model.Preset = ""
+	cfg.SelectProvider(config.GetProvider(matchedProvider))
+	cfg.Model.SelectName(matchedModel)
 
 	if preset, ok := config.ModelPresets[matchedProvider]; ok {
 		cfg.Model.MaxOutputTokens = preset.MaxOutputTokens
@@ -180,7 +175,7 @@ func (c *ModelCommand) Execute(ctx context.Context, args []string, app AppInterf
 	}
 
 	// Find model info for nice output
-	var modelName string
+	modelName := matchedModel
 	for _, m := range client.GetModelsForProvider(matchedProvider) {
 		if m.ID == matchedModel {
 			modelName = m.Name
@@ -191,7 +186,72 @@ func (c *ModelCommand) Execute(ctx context.Context, args []string, app AppInterf
 	if providerSwitched {
 		return fmt.Sprintf("Switched to %s (%s) on %s — session cleared", modelName, matchedModel, matchedProvider), nil
 	}
-	return fmt.Sprintf("Switched to %s (%s)", modelName, matchedModel), nil
+	return fmt.Sprintf("Switched to %s (%s)%s", modelName, matchedModel, unverified), nil
+}
+
+// listModels is read-only. Browsing providers must never require their keys
+// or switch the session. Only an active Ollama endpoint can supply local tags.
+func listModels(ctx context.Context, cfg *config.Config, current string, args []string) string {
+	active := cfg.ModelProvider()
+	provider := active
+	if len(args) > 0 {
+		provider = strings.ToLower(strings.TrimSpace(args[0]))
+	}
+	if len(args) > 1 || (provider != "all" && config.GetProvider(provider) == nil) {
+		return "Usage: /model list [" + strings.Join(config.AllProviderNames(), "|") + "]"
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Current: %s (%s)\n", current, active)
+	if provider == "ollama" && active == "ollama" {
+		tags, err := client.InstalledOllamaModels(ctx, cfg)
+		switch {
+		case err != nil:
+			sb.WriteString("\nOllama unavailable. Check the server and retry /model list.\n")
+		case len(tags) == 0:
+			sb.WriteString("\nNo installed models. Run ollama pull <tag> first.\n")
+		default:
+			sb.WriteString("\nInstalled on Ollama:\n")
+			for _, tag := range tags {
+				marker := "  "
+				if tag == current || tag == current+":latest" {
+					marker = "> "
+				}
+				fmt.Fprintln(&sb, marker+tag)
+			}
+		}
+		sb.WriteString("\nOpen /model to select a tag or refresh with r.")
+		return sb.String()
+	}
+
+	for _, name := range config.ProviderNames() {
+		if provider != "all" && name != provider {
+			continue
+		}
+		fmt.Fprintln(&sb, config.GetProvider(name).DisplayName)
+		if name == "ollama" {
+			sb.WriteString("  List installed tags with gokin models ollama --installed.\n")
+			continue
+		}
+		for _, m := range client.GetModelsForProvider(name) {
+			selected := name == active && m.ID == current
+			if provider == "all" && m.Legacy && !selected {
+				continue
+			}
+			marker := "  "
+			if selected {
+				marker = "> "
+			}
+			row := format.ModelRow(m.ID, m.Description, 74)
+			fmt.Fprintln(&sb, marker+strings.ReplaceAll(row, "\n", "\n  "))
+		}
+	}
+	if provider == "all" {
+		sb.WriteString("\n/model list <provider> includes older IDs.")
+	} else {
+		sb.WriteString("\nUse /model list all to compare providers.")
+	}
+	sb.WriteString("\nSelect with /model <id>. Changing providers clears this conversation.")
+	return sb.String()
 }
 
 func matchModelInProvider(query string, models []client.ModelInfo) (string, bool) {

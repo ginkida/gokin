@@ -14,6 +14,7 @@ import (
 // content. Directory searches apply their own traversal exclusions instead.
 func sensitiveReadPaths(tool string, args map[string]any, workDir string) []string {
 	var keys []string
+	var targets []string
 	switch tool {
 	case "read":
 		keys = []string{"file_path"}
@@ -25,16 +26,43 @@ func sensitiveReadPaths(tool string, args map[string]any, workDir string) []stri
 		keys = []string{"filePath"}
 	case "grep":
 		keys = []string{"path"}
+	case "ssh":
+		// An upload sends the file off the machine byte for byte, without the
+		// redaction applied to tool output.
+		if action, _ := args["action"].(string); action != "upload" {
+			return nil
+		}
+		keys = []string{"local_path"}
+	case "copy", "move":
+		// The content becomes readable under a name nothing recognizes.
+		keys = []string{"source"}
+	case "batch":
+		if operation, _ := args["operation"].(string); operation != "rename" {
+			return nil
+		}
+		files, _ := args["files"].([]any)
+		for _, file := range files {
+			target, _ := file.(string)
+			targets = append(targets, target)
+		}
 	default:
 		return nil
 	}
-	var paths []string
 	for _, key := range keys {
-		raw, _ := args[key].(string)
+		target, _ := args[key].(string)
+		targets = append(targets, target)
+	}
+	var paths []string
+	for _, raw := range targets {
 		if raw == "" {
 			continue
 		}
 		path := raw
+		if rest, ok := strings.CutPrefix(path, "~/"); ok && tool == "ssh" {
+			if home, err := os.UserHomeDir(); err == nil {
+				path = filepath.Join(home, rest)
+			}
+		}
 		if !filepath.IsAbs(path) && workDir != "" {
 			path = filepath.Join(workDir, path)
 		}
@@ -57,11 +85,31 @@ func sensitiveReadPaths(tool string, args map[string]any, workDir string) []stri
 	return paths
 }
 
-func sensitiveReadHint(paths []string, workDir string) string {
+// releasesCredentialFile names tools that hand a file on instead of showing it.
+// A Read rule releases the file to them, never the action itself, and their
+// approval also names a destination.
+func releasesCredentialFile(tool string) bool {
+	switch tool {
+	case "ssh", "copy", "move", "batch":
+		return true
+	}
+	return false
+}
+
+func sensitiveReadHint(tool string, paths []string, workDir string) string {
 	if len(paths) == 0 {
 		return ""
 	}
 	path := paths[0]
+	hint := fmt.Sprintf("credential-like file %s withheld; pass --allowed-tools 'Read(%s)' to allow", filepath.Base(path), pathRuleSpecifier(path, workDir))
+	if releasesCredentialFile(tool) {
+		hint += fmt.Sprintf(" (the %s tool must be allowed as well)", tool)
+	}
+	return hint
+}
+
+// pathRuleSpecifier spells a path the way a permission rule names it.
+func pathRuleSpecifier(path, workDir string) string {
 	specifier := filepath.ToSlash(path)
 	if filepath.IsAbs(path) {
 		specifier = "/" + specifier // Claude absolute path rules start with //.
@@ -71,7 +119,7 @@ func sensitiveReadHint(paths []string, workDir string) string {
 	} else {
 		specifier = "./" + specifier
 	}
-	return fmt.Sprintf("credential-like file %s withheld; pass --allowed-tools 'Read(%s)' to allow", filepath.Base(path), specifier)
+	return specifier
 }
 
 // A bare tool allow is insufficient: every sensitive file must have a matching

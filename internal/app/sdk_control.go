@@ -113,6 +113,12 @@ func (a *App) HandleSDKControl(ctx context.Context, data json.RawMessage) (map[s
 	case "initialize":
 		a.sdkAgentInitMu.Lock()
 		defer a.sdkAgentInitMu.Unlock()
+		var progressSummaries *bool
+		if raw, present := fields["agentProgressSummaries"]; present {
+			if err := json.Unmarshal(raw, &progressSummaries); err != nil || progressSummaries == nil {
+				return nil, fmt.Errorf("agentProgressSummaries must be a boolean")
+			}
+		}
 		agentDefinitions, err := a.prepareSDKAgents(ctx, fields["agents"])
 		if err != nil {
 			return nil, err
@@ -154,6 +160,9 @@ func (a *App) HandleSDKControl(ctx context.Context, data json.RawMessage) (map[s
 		}
 		if err := a.ActivateMainAgent(ctx); err != nil {
 			return nil, err
+		}
+		if progressSummaries != nil {
+			setSDKAgentProgressSummaries(ctx, *progressSummaries)
 		}
 		if registration.recordLaunch != nil {
 			registration.recordLaunch()

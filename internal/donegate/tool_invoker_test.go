@@ -56,6 +56,7 @@ func TestDoneGatePreflightsEachCheckWithoutDispatchingDenials(t *testing.T) {
 				return executor.PreflightToolPermission(ctx, name, args)
 			})
 			work := t.TempDir()
+			writeGoFiles(t, work, "m.go")
 			profile := Profile{WorkDir: work, GoModules: []string{work}, TouchedPaths: []string{"m.go"}}
 			checks := BuildChecks(reg, work, "Update m.go", []string{"edit"}, profile, Policy{Mode: "strict"})
 			results := RunChecks(ctx, checks, time.Second, nil, nil)

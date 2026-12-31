@@ -209,10 +209,12 @@ func (t *RunTestsTool) Execute(ctx context.Context, args map[string]any) (ToolRe
 	if err != nil {
 		switch testCtx.Err() {
 		case context.DeadlineExceeded:
-			return interruptedTestResult(
+			result := interruptedTestResult(
 				fmt.Sprintf("tests timed out before completion (%s)", framework),
 				framework, outStr, err, duration,
-			), nil
+			)
+			result.TimedOut = true
+			return result, nil
 		case context.Canceled:
 			return interruptedTestResult(
 				fmt.Sprintf("tests cancelled before completion (%s)", framework),

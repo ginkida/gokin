@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -56,6 +57,79 @@ func TestContextLimitRecoveryHookRefusalPreservesProviderError(t *testing.T) {
 	}
 }
 
+func TestContextLimitRecoveryKeepsCompletedToolResults(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		t.Run(map[bool]string{false: "summarize", true: "compaction_refused"}[blocked], func(t *testing.T) {
+			failure := &client.HTTPError{StatusCode: 400, Message: "prompt is too long"}
+			call := &genai.FunctionCall{
+				ID: "change-1", Name: "edit",
+				Args: map[string]any{"file_path": "value.py", "old_string": "start", "new_string": "end"},
+			}
+			mock := testkit.NewMockClient().EnqueueScript(testkit.ResponseScript{Chunks: []client.ResponseChunk{
+				{FunctionCalls: []*genai.FunctionCall{call}}, {Done: true, FinishReason: genai.FinishReasonStop},
+			}}).EnqueueError(failure).EnqueueText("Summary of earlier work.").EnqueueText("Complete.")
+			edit := &appHeadlessScriptedTool{name: "edit", results: []tools.ToolResult{tools.NewSuccessResult("change-on-disk")}}
+			a, _ := newHeadlessPolicyTestApp(t, mock, edit)
+			for range 10 {
+				a.session.AddUserMessage(strings.Repeat("earlier details ", 30))
+				a.session.AddModelMessage("acknowledged")
+			}
+			a.contextManager = appcontext.NewContextManager(t.Context(), a.session, mock,
+				&config.ContextConfig{EnableAutoSummary: true, MaxInputTokens: 100000})
+			defer a.contextManager.Close()
+			a.contextManager.SetSummaryStrategy(appcontext.SummaryStrategy{
+				InitialMessageCount: 2, RecentMessageCount: 4, MinMessagesForSummary: 4, MaxHistorySize: 1000,
+			})
+			if blocked {
+				a.contextManager.SetCompactionHooks(appcontext.CompactionHooks{
+					Before: func(context.Context, appcontext.CompactionEvent) (appcontext.CompactionPreparation, error) {
+						return appcontext.CompactionPreparation{}, appcontext.CompactionBlock("keep original history")
+					},
+				})
+			}
+			result, err := a.RunHeadlessWithOptions(t.Context(), "Update value.py", HeadlessOptions{
+				Stdout: io.Discard, Stderr: io.Discard, NoSelfReview: true,
+			})
+			calls := mock.Calls()
+			if edit.CallCount() != 1 {
+				t.Fatalf("edits=%d, want 1, err=%v calls=%d", edit.CallCount(), err, len(calls))
+			}
+			if blocked {
+				if err == nil || len(calls) != 2 {
+					t.Fatalf("blocked recovery: requests=%d, error=%v", len(calls), err)
+				}
+			} else {
+				if err != nil || result.Result != "Complete." || len(calls) != 4 {
+					t.Fatalf("requests=%d error=%v result=%q", len(calls), err, result.Result)
+				}
+				if !strings.Contains(calls[3].Message, "edit") || !strings.Contains(calls[3].Message, "without repeating") {
+					t.Errorf("retry missing progress: %s", calls[3].Message)
+				}
+				assertRetainedEdit(t, calls[3].History, call.ID)
+			}
+			assertRetainedEdit(t, a.session.GetHistory(), call.ID)
+		})
+	}
+}
+
+func assertRetainedEdit(t *testing.T, history []*genai.Content, id string) {
+	t.Helper()
+	pairs := 0
+	for i, m := range history {
+		for _, part := range m.Parts {
+			if r := part.FunctionResponse; r != nil && r.ID == id && r.Response["content"] == "change-on-disk" {
+				if i == 0 || history[i-1].Parts[0].FunctionCall == nil || history[i-1].Parts[0].FunctionCall.ID != id {
+					t.Fatal("orphan tool result")
+				}
+				pairs++
+			}
+		}
+	}
+	if pairs != 1 {
+		t.Fatalf("found %d retained edit results, want 1", pairs)
+	}
+}
+
 func TestContextLimitRecoveryGuidedSummaryAndOneRetry(t *testing.T) {
 	a, cancel, prompt, _ := newNoCompactionTimeoutApp(t, 0)
 	defer cancel()
@@ -101,5 +175,57 @@ func TestContextLimitRecoveryGuidedSummaryAndOneRetry(t *testing.T) {
 	}
 	if !found || len(calls[2].History) >= len(calls[0].History) {
 		t.Fatal("retry used original overflowing history")
+	}
+}
+
+func TestContextLimitRetrySendsALargePromptOnce(t *testing.T) {
+	prompt := "Update value.py using this specification. " + strings.Repeat("Each record keeps its own checksum. ", 200) + "END_OF_SPEC"
+	for _, test := range []struct {
+		name     string
+		recent   int
+		retained bool
+	}{{"prompt retained", 4, true}, {"prompt summarized", 1, false}} {
+		t.Run(test.name, func(t *testing.T) {
+			mock := testkit.NewMockClient().EnqueueScript(testkit.ResponseScript{Chunks: []client.ResponseChunk{
+				{FunctionCalls: []*genai.FunctionCall{{ID: "change-1", Name: "edit", Args: map[string]any{"file_path": "value.py", "old_string": "start", "new_string": "end"}}}},
+				{Done: true, FinishReason: genai.FinishReasonStop},
+			}}).EnqueueError(&client.HTTPError{StatusCode: 400, Message: "prompt is too long"}).
+				EnqueueText("Summary of earlier work.").EnqueueText("Complete.")
+			edit := &appHeadlessScriptedTool{name: "edit", results: []tools.ToolResult{tools.NewSuccessResult("change-on-disk")}}
+			a, _ := newHeadlessPolicyTestApp(t, mock, edit)
+			for range 10 {
+				a.session.AddUserMessage(strings.Repeat("earlier details ", 30))
+				a.session.AddModelMessage("acknowledged")
+			}
+			a.contextManager = appcontext.NewContextManager(t.Context(), a.session, mock,
+				&config.ContextConfig{EnableAutoSummary: true, MaxInputTokens: 100000})
+			defer a.contextManager.Close()
+			a.contextManager.SetSummaryStrategy(appcontext.SummaryStrategy{
+				InitialMessageCount: 2, RecentMessageCount: test.recent, MinMessagesForSummary: 1, MaxHistorySize: 1000,
+			})
+			result, err := a.RunHeadlessWithOptions(t.Context(), prompt, HeadlessOptions{
+				Stdout: io.Discard, Stderr: io.Discard, NoSelfReview: true,
+			})
+			calls := mock.Calls()
+			if err != nil || result.Result != "Complete." || len(calls) != 4 || edit.CallCount() != 1 {
+				t.Fatalf("requests=%d edits=%d err=%v", len(calls), edit.CallCount(), err)
+			}
+			retry := calls[3]
+			inHistory := 0
+			for _, message := range retry.History {
+				for _, part := range message.Parts {
+					if strings.Contains(part.Text, prompt) {
+						inHistory++
+					}
+				}
+			}
+			resent := strings.Contains(retry.Message, prompt)
+			if (inHistory == 1) != test.retained || resent == test.retained {
+				t.Fatalf("history copies=%d, resent=%v, retained=%v", inHistory, resent, test.retained)
+			}
+			if !strings.Contains(retry.Message, prompt[:100]) || !strings.Contains(retry.Message, "without repeating") {
+				t.Fatalf("retry no longer identifies the request: %s", retry.Message)
+			}
+		})
 	}
 }

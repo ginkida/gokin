@@ -172,6 +172,7 @@ type AgentResult struct {
 	CacheReadInputTokens int     `json:"cache_read_input_tokens,omitempty"`
 	EstimatedCost        float64 `json:"estimated_cost,omitempty"`
 	CostTracked          bool    `json:"cost_tracked,omitempty"`
+	CostIncomplete       bool    `json:"cost_incomplete,omitempty"`
 
 	// InvocationScope is runtime-only attribution metadata. It is deliberately
 	// excluded from persistence and model/tool output; the App accounting

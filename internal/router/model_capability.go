@@ -2,6 +2,8 @@ package router
 
 import (
 	"strings"
+
+	"gokin/internal/config"
 )
 
 // CapabilityTier represents the general capability level of a model.
@@ -63,6 +65,11 @@ func InferModelCapability(provider, modelName string) *ModelCapability {
 		cap.Tier = CapabilityMedium
 		m := strings.ToLower(modelName)
 		if isStrongDeepSeekModel(m) {
+			cap.Tier = CapabilityStrong
+		}
+	case "kimi":
+		cap.Tier = CapabilityMedium
+		if config.KimiK3(modelName) {
 			cap.Tier = CapabilityStrong
 		}
 	case "ollama":

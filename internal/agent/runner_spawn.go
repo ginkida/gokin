@@ -81,7 +81,7 @@ func runAgentWithPanicRecovery(agent *Agent, ctx context.Context, prompt, spawnS
 		outputTokens := agent.usageOutputTokens
 		cacheReadTokens := agent.usageCacheReadTokens
 		estimatedCost := agent.usageEstimatedCost
-		costTracked := agent.usageCostTracked
+		costTracked, costIncomplete := agent.usageCostTracked, agent.usageCostIncomplete
 		invocationScope := agent.invocationScope
 		agent.stateMu.Unlock()
 
@@ -99,6 +99,7 @@ func runAgentWithPanicRecovery(agent *Agent, ctx context.Context, prompt, spawnS
 			CacheReadInputTokens: cacheReadTokens,
 			EstimatedCost:        estimatedCost,
 			CostTracked:          costTracked,
+			CostIncomplete:       costIncomplete,
 			InvocationScope:      invocationScope,
 			MutatingToolCalls:    agent.MutatingToolCount(),
 			StatefulToolAttempts: agent.StatefulToolAttemptCount(),

@@ -6,105 +6,55 @@ import (
 	"strings"
 
 	"gokin/internal/donegate"
+	"gokin/internal/tools"
+	"gokin/internal/ui"
 )
 
-// buildEvidenceFooterIfEnabled is the App-level wrapper that snapshots
-// per-turn state (touched paths, commands, tools used) and hands it to
-// the pure formatter. Returns "" when the completion.evidence_footer
-// config knob is off, or when the formatter decides there's nothing
-// worth saying.
-func (a *App) buildEvidenceFooterIfEnabled(response string) string {
-	if a == nil {
-		return ""
-	}
-	if a.config != nil && a.config.Bare {
-		return ""
-	}
-	if a.config != nil && !a.config.Completion.EvidenceFooter {
-		return ""
-	}
-	touched := a.snapshotResponseTouchedPaths()
-	commands := a.snapshotResponseCommands()
-	tools := a.snapshotResponseToolsUsed()
-	return buildResponseEvidenceFooter(response, touched, tools, commands)
-}
-
-// Evidence footer constraints. These are intentionally tight: the footer
-// is meant as a final "receipt" after the model already wrote its prose
-// answer, not a replacement for it.
 const (
 	evidenceFooterMaxFiles    = 4
 	evidenceFooterMaxCommands = 2
-	// A footer with 0 touched files is useless noise — it'd just say
-	// "Verified: go test" with no context of what was changed.
-	evidenceFooterMinFiles = 1
 )
 
-// buildResponseEvidenceFooter renders a compact, deterministic "what
-// actually changed" block appended to the model's final answer. The
-// intent is to make the response audit-able at a glance even if the
-// model forgot to list touched paths or glossed over verification.
-//
-// Returns "" to skip the footer when:
-//   - No touched paths (nothing to show — read-only or chat turn)
-//   - The response body already recites the same files AND verification
-//     signals (avoid duplicating the model's own self-summary)
-//
-// Keeps wrapping with `_..._` markdown italics so the footer reads as
-// meta-info, not a continuation of the main answer. The leading `\n\n`
-// ensures a blank line separates it from whatever the model wrote last
-// even if the model didn't end with a trailing newline.
-func buildResponseEvidenceFooter(response string, touchedPaths, toolsUsed, commands []string) string {
-	if len(touchedPaths) < evidenceFooterMinFiles {
-		return ""
+// Keep observations separate from the assistant's Markdown and from the
+// answer copied to the clipboard. Started tools and textual claims are not
+// evidence that a check completed against the final state of the files.
+func (a *App) buildEvidenceFooterIfEnabled(response string, checks tools.VerificationSummary) *ui.TurnEvidenceMsg {
+	if a == nil {
+		return nil
 	}
-
-	files := uniquePaths(touchedPaths)
-	verifyItems := pickVerificationCommands(commands, toolsUsed)
-
-	// Cheap duplication guard: if the response already names every file
-	// AND mentions verification, adding a footer just bloats it.
-	if responseAlreadyDescribesEvidence(response, files, verifyItems) {
-		return ""
+	if cfg := a.snapshotConfig(); cfg != nil && (cfg.Bare || !cfg.Completion.EvidenceFooter) {
+		return nil
 	}
-
-	var sb strings.Builder
-	sb.WriteString("\n\n_")
-	sb.WriteString("📁 Changed: ")
-	sb.WriteString(formatEvidenceFiles(files, evidenceFooterMaxFiles))
-	if len(verifyItems) > 0 {
-		sb.WriteString(" · ✓ Verified: ")
-		sb.WriteString(formatEvidenceCommands(verifyItems, evidenceFooterMaxCommands))
-	} else {
-		sb.WriteString(" · ⚠ Not verified")
-	}
-	sb.WriteString("_")
-	return sb.String()
+	return buildResponseEvidenceFooter(response, a.snapshotResponseTouchedPaths(), checks)
 }
 
-// pickVerificationCommands filters `commands` down to the ones that look
-// like verification (test, lint, build, vet). Falls back to the
-// verification tools in toolsUsed so a turn that only used verify_code
-// (and no bash) still shows a "Verified" half.
-func pickVerificationCommands(commands, toolsUsed []string) []string {
-	out := make([]string, 0, 2)
-	for _, cmd := range commands {
-		cmd = strings.TrimSpace(cmd)
-		if cmd == "" || !donegate.CommandsContainVerificationSignals([]string{cmd}) {
-			continue
+func buildResponseEvidenceFooter(
+	response string, touchedPaths []string, checks tools.VerificationSummary,
+) *ui.TurnEvidenceMsg {
+	files := uniquePaths(touchedPaths)
+	if len(files) == 0 {
+		return nil
+	}
+	status := checks.Status
+	labels := checks.OutcomeLabels()
+	if status == "passed" && len(labels) == 0 {
+		status = "not_run"
+	}
+	// Never suppress a failure or denial because the answer names a command.
+	if status != "failed" && status != "denied" {
+		var passed []string
+		if status == "passed" {
+			passed = labels
 		}
-		out = append(out, cmd)
-	}
-	if len(out) > 0 {
-		return out
-	}
-	for _, tn := range toolsUsed {
-		switch tn {
-		case "verify_code", "run_tests":
-			return []string{formatEvidenceCommand(tn)}
+		if responseAlreadyDescribesEvidence(response, files, passed) {
+			return nil
 		}
 	}
-	return nil
+	return &ui.TurnEvidenceMsg{
+		Files:  formatEvidenceFiles(files, evidenceFooterMaxFiles),
+		Status: status,
+		Checks: formatEvidenceCommands(labels, evidenceFooterMaxCommands),
+	}
 }
 
 // formatEvidenceFiles renders up to `limit` files joined by ", " with a

@@ -29,7 +29,7 @@ func (c *ThinkingCommand) Usage() string {
 	return `/thinking           - Show status
 /thinking auto      - Reason when the task is hard, skip when easy (default)
 /thinking on        - Force reasoning every turn
-/thinking off       - Disable optional reasoning (GLM-5.3 uses low effort)
+/thinking off       - Disable optional reasoning (GLM-5.3/5.4 and Kimi K3 use low effort)
 /thinking <tokens>  - Force on with an explicit budget (e.g. /thinking 16384)`
 }
 func (c *ThinkingCommand) GetMetadata() CommandMetadata {
@@ -108,7 +108,7 @@ func (c *ThinkingCommand) Execute(ctx context.Context, args []string, app AppInt
 		if err := app.ApplyConfig(cfg); err != nil {
 			return fmt.Sprintf("Failed to save: %v", err), nil
 		}
-		if config.GLMAlwaysOnReasoning(cfg.Model.Name) {
+		if config.AlwaysOnReasoning(cfg.ModelProvider(), cfg.Model.Name) {
 			return c.status(cfg), nil
 		}
 		return "✓ thinking: auto — reasons on hard tasks, skips easy ones (applied during work, not a manual setting)", nil
@@ -121,7 +121,7 @@ func (c *ThinkingCommand) Execute(ctx context.Context, args []string, app AppInt
 		if err := app.ApplyConfig(cfg); err != nil {
 			return fmt.Sprintf("Failed to save: %v", err), nil
 		}
-		if config.GLMAlwaysOnReasoning(cfg.Model.Name) {
+		if config.AlwaysOnReasoning(cfg.ModelProvider(), cfg.Model.Name) {
 			return c.status(cfg), nil
 		}
 		return fmt.Sprintf("✓ thinking: on — forced every turn (budget %d tokens)", cfg.Model.ThinkingBudget), nil
@@ -132,7 +132,7 @@ func (c *ThinkingCommand) Execute(ctx context.Context, args []string, app AppInt
 		if err := app.ApplyConfig(cfg); err != nil {
 			return fmt.Sprintf("Failed to save: %v", err), nil
 		}
-		if config.GLMAlwaysOnReasoning(cfg.Model.Name) {
+		if config.AlwaysOnReasoning(cfg.ModelProvider(), cfg.Model.Name) {
 			return c.status(cfg), nil
 		}
 		return "✓ thinking: off — never reasons", nil
@@ -155,7 +155,7 @@ func (c *ThinkingCommand) Execute(ctx context.Context, args []string, app AppInt
 	if err := app.ApplyConfig(cfg); err != nil {
 		return fmt.Sprintf("Failed to save: %v", err), nil
 	}
-	if config.GLMAlwaysOnReasoning(cfg.Model.Name) {
+	if config.AlwaysOnReasoning(cfg.ModelProvider(), cfg.Model.Name) {
 		return c.status(cfg), nil
 	}
 	return fmt.Sprintf("✓ thinking: on — forced every turn (budget %d tokens)", cfg.Model.ThinkingBudget), nil
@@ -171,8 +171,8 @@ func (c *ThinkingCommand) status(cfg *config.Config) string {
 	}
 
 	mode := config.ResolveThinkingMode(cfg.Model.ThinkingMode)
-	if config.GLMAlwaysOnReasoning(model) {
-		effort := strings.ToLower(strings.TrimSpace(cfg.Model.ReasoningEffort))
+	if config.AlwaysOnReasoning(cfg.ModelProvider(), model) {
+		effort := cfg.Model.ConfiguredEffort(cfg.ModelProvider(), model)
 		if effort == "" || effort == "auto" {
 			switch mode {
 			case config.ThinkingModeOff:
@@ -182,7 +182,7 @@ func (c *ThinkingCommand) status(cfg *config.Config) string {
 				if budget == 0 {
 					budget = thinkingDefaultBudget
 				}
-				effort = config.GLMEffortForBudget(budget)
+				effort = config.EffortForBudget(budget)
 			default:
 				effort = "auto (low/high/max per task)"
 			}
@@ -251,7 +251,7 @@ func clampThinkingBudget(budget int32) int32 {
 func modelSupportsThinking(modelID string) bool {
 	m := strings.ToLower(modelID)
 	switch {
-	case strings.HasPrefix(m, "glm-5"),
+	case config.KimiSupportsThinking(m), strings.HasPrefix(m, "glm-5"),
 		strings.HasPrefix(m, "glm-4.7"):
 		return true
 	case m == "deepseek-flash", m == "deepseek", strings.HasPrefix(m, "deepseek-v4"), strings.HasPrefix(m, "deepseek-reasoner"):

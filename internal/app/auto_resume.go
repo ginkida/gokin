@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"gokin/internal/client"
+	appcontext "gokin/internal/context"
 	"gokin/internal/logging"
 )
 
@@ -194,20 +195,19 @@ func (a *App) scheduleAutoResume(message string, err error) (attempt int, delay 
 	return next, delay, true
 }
 
-// performAutoResumeCompaction runs an emergency context compaction before the
-// auto-resume retry. It returns the number of messages removed. The compaction
-// is the key recovery mechanism: a smaller context → less reasoning → the model
-// finishes within the round timeout on the next attempt.
-func (a *App) performAutoResumeCompaction() int {
+// performAutoResumeCompaction attempts a shorter request before a retry.
+// A reminder can replace a long prompt without reducing the message count.
+func (a *App) performAutoResumeCompaction(ctx context.Context) appcontext.ContextRecoveryResult {
 	if a.contextManager == nil {
-		return 0
+		return appcontext.ContextRecoveryResult{}
 	}
-	removed := a.contextManager.EmergencyTruncate()
-	if removed > 0 {
-		logging.Info("auto-resume: compacted context",
-			"messages_removed", removed)
+	recovery, err := a.contextManager.RecoverByTruncation(ctx)
+	if err != nil {
+		logging.Debug("auto-resume: skipped context compaction", "error", err)
+	} else if recovery.Changed {
+		logging.Info("auto-resume: compacted context", "messages_removed", recovery.Removed)
 	}
-	return removed
+	return recovery
 }
 
 // clearAutoResume clears the resume counter for a message (called on success).

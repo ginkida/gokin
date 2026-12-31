@@ -6,8 +6,8 @@ import (
 )
 
 func TestGetProvider(t *testing.T) {
-	// All three providers must be findable
-	for _, name := range []string{"glm", "deepseek", "ollama"} {
+	// All supported providers must be findable.
+	for _, name := range []string{"glm", "deepseek", "kimi", "ollama"} {
 		p := GetProvider(name)
 		if p == nil {
 			t.Errorf("GetProvider(%q) = nil, want non-nil", name)
@@ -25,18 +25,18 @@ func TestGetProvider(t *testing.T) {
 }
 
 func TestProviderCount(t *testing.T) {
-	if len(Providers) != 3 {
-		t.Errorf("len(Providers) = %d, want 3", len(Providers))
+	if len(Providers) != 4 {
+		t.Errorf("len(Providers) = %d, want 4", len(Providers))
 	}
 }
 
 func TestProviderNames(t *testing.T) {
 	names := ProviderNames()
-	if !reflect.DeepEqual(names, []string{"glm", "deepseek", "ollama"}) {
+	if !reflect.DeepEqual(names, []string{"glm", "deepseek", "kimi", "ollama"}) {
 		t.Fatalf("provider order = %v", names)
 	}
-	if len(names) != 3 {
-		t.Errorf("len(ProviderNames) = %d, want 3", len(names))
+	if len(names) != 4 {
+		t.Errorf("len(ProviderNames) = %d, want 4", len(names))
 	}
 	if names[len(names)-1] != "ollama" {
 		t.Errorf("last provider = %q, want ollama", names[len(names)-1])
@@ -51,9 +51,8 @@ func TestKeyProviderNames(t *testing.T) {
 			t.Errorf("KeyProviderNames should not contain %q", name)
 		}
 	}
-	// Two key-required providers: glm and deepseek.
-	if len(names) != 2 {
-		t.Errorf("len(KeyProviderNames) = %d, want 2", len(names))
+	if !reflect.DeepEqual(names, []string{"glm", "deepseek", "kimi"}) {
+		t.Errorf("unexpected key providers %v", names)
 	}
 }
 
@@ -62,8 +61,8 @@ func TestAllProviderNames(t *testing.T) {
 	if names[len(names)-1] != "all" {
 		t.Errorf("AllProviderNames last = %q, want all", names[len(names)-1])
 	}
-	if len(names) != 4 { // 3 providers + "all"
-		t.Errorf("len(AllProviderNames) = %d, want 4", len(names))
+	if len(names) != 5 { // 4 providers + "all"
+		t.Errorf("len(AllProviderNames) = %d, want 5", len(names))
 	}
 }
 
@@ -75,10 +74,12 @@ func TestDetectProviderFromModel(t *testing.T) {
 		// GLM
 		{"glm-5", "glm"},
 		{"glm-4.7", "glm"},
-		// GLM
-
-		// DeepSeek
-
+		// Kimi
+		{"k3.2-flash", "kimi"},
+		{"K3.1-PRO", "kimi"},
+		{"k3-256k", "kimi"},
+		{"kimi-for-coding", "kimi"},
+		{"moonshot-v1-128k", "kimi"},
 		// DeepSeek
 		{"deepseek-v4-pro", "deepseek"},
 		{"deepseek-v4-flash", "deepseek"},
@@ -112,7 +113,8 @@ func TestDetectKnownProviderFromModel(t *testing.T) {
 		want  string
 	}{
 		{"deepseek-v4-pro", "deepseek"},
-
+		{"k3.1-pro-highspeed", "kimi"},
+		{"k3s", ""},
 		{"some-unknown-model", ""},
 		{"", ""},
 	}
@@ -161,6 +163,7 @@ func TestProviderDefaultModels(t *testing.T) {
 	expected := map[string]string{
 		"glm":      "glm-5.3-flash",
 		"deepseek": "deepseek-v4-pro",
+		"kimi":     "k3.2-flash",
 		"ollama":   "llama3.2",
 	}
 

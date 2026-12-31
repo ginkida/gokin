@@ -69,7 +69,7 @@ try {
       'no-plugins': null, 'no-self-review': null, 'deferred-schemas=false': null, tools: 'bash' },
     stderr: data => process.stderr.write(data),
   } });
-  let start, notification, update;
+  let start, notification, update, progress;
   const results = [];
   for await (const frame of stream) {
     if (frame.type === 'system' && frame.subtype === 'task_started') {
@@ -94,6 +94,16 @@ try {
       }
     } else if (frame.type === 'system' && frame.subtype === 'task_updated' && frame.patch.is_backgrounded) {
       update = frame;
+    } else if (frame.type === 'system' && frame.subtype === 'task_progress') {
+      assert.ok(start && !notification);
+      assert.equal(frame.task_id, start.task_id);
+      assert.equal(frame.run_id, start.run_id);
+      assert.equal(frame.tool_use_id, start.tool_use_id);
+      assert.equal(frame.usage.total_tokens, 0);
+      assert.equal(frame.usage.tool_uses, 0);
+      assert.ok(frame.usage.duration_ms > 0);
+      progress = frame;
+      if (mode === 'targeted' && results.length === 1) await writeFile(join(cwd, 'release'), '');
     } else if (frame.type === 'system' && frame.subtype === 'task_notification') {
       assert.equal(notification, undefined);
       notification = frame;
@@ -116,7 +126,7 @@ try {
           closeInput();
         } else if (explicit) {
           await stream.stopTask(start.task_id);
-        } else {
+        } else if (mode !== 'targeted' || progress) {
           await writeFile(join(cwd, 'release'), '');
         }
       } else {
@@ -141,6 +151,7 @@ try {
       assert.equal(update.run_id, start.run_id);
       assert.match(requests[2], /SHELL_AFTER/);
     }
+    if (mode === 'targeted') assert.ok(progress, 'the promoted shell never emitted progress');
   }
   console.log(JSON.stringify({ mode, startedOnce: true, report: !foreground, outputVerified: true }));
 } finally {

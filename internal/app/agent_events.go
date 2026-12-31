@@ -565,15 +565,10 @@ func (p *tuiPresenter) Warning(warning string) {
 	})
 }
 
-func (p *tuiPresenter) InlineDiff(filePath, oldText, newText string) {
-	if p.app.hasProgram() {
-		p.app.safeSendToProgram(ui.InlineDiffMsg{
-			FilePath: filePath,
-			OldText:  oldText,
-			NewText:  newText,
-		})
-	}
-}
+// The interactive ToolEnd carries the numbered diff computed from the file.
+// Echoing the raw search and replacement here duplicated that diff and could
+// misrepresent regex replacements. Structured stream consumers retain it.
+func (p *tuiPresenter) InlineDiff(string, string, string) {}
 
 func (p *tuiPresenter) LoopIteration(iteration, toolsUsed int) {
 	if p.app.hasProgram() {

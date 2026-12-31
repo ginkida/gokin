@@ -12,6 +12,7 @@ func TestGLM53LimitsAndCost(t *testing.T) {
 		model                 string
 		input, cached, output float64
 	}{
+		{"glm-5.4", 1.4, 0.26, 4.4},
 		{"glm-5.3", 1.4, 0.26, 4.4},
 		{"glm-5.3-flash", 0.15, 0.03, 0.5},
 		{"glm-5.3-flashx", 0.37, 0.075, 1.25},

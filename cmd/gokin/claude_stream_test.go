@@ -61,3 +61,12 @@ func TestClaudeStreamTextResultsAndWriteFailure(t *testing.T) {
 		t.Fatal("output failure ignored")
 	}
 }
+
+func TestClaudeStreamForwardsToolProgressUnchanged(t *testing.T) {
+	var output bytes.Buffer
+	writer := &claudeStreamWriter{out: &output}
+	frame := `{"type":"tool_progress","tool_use_id":"toolu_1","tool_name":"Bash","elapsed_time_seconds":30}` + "\n"
+	if n, err := writer.Write([]byte(frame)); err != nil || n != len(frame) || output.String() != frame {
+		t.Fatalf("wrote %d bytes, %v: %q", n, err, output.String())
+	}
+}

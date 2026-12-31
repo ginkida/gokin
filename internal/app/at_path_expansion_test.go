@@ -217,3 +217,25 @@ func TestExpandAtReferences_BadRangeFallsBackOrSkips(t *testing.T) {
 		t.Errorf("out-of-bounds range should be skipped:\n%s", got)
 	}
 }
+
+func TestExpandAtReferences_WithholdsCredentialFiles(t *testing.T) {
+	a, work := newAtRefTestApp(t)
+	for name, body := range map[string]string{".env": "TOKEN=fixture-value", "server.pem": "fixture-key-body", ".env.example": "TOKEN=", "main.go": "package main"} {
+		if err := os.WriteFile(filepath.Join(work, name), []byte(body+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(".env", filepath.Join(work, "settings.txt")); err != nil {
+		t.Skipf("symlink fixture unavailable: %v", err)
+	}
+	for _, name := range []string{".env", ".env:1-1", "server.pem", "settings.txt"} {
+		out := a.expandAtReferences("check @" + name)
+		if strings.Contains(out, "fixture-") || !strings.Contains(out, "was not attached") || !strings.HasPrefix(out, "check @"+name) {
+			t.Errorf("@%s:\n%s", name, out)
+		}
+	}
+	out := a.expandAtReferences("compare @.env @.env.example @main.go")
+	if strings.Contains(out, "fixture-value") || !strings.Contains(out, "[file: .env.example]") || !strings.Contains(out, "package main") {
+		t.Errorf("ordinary references were lost:\n%s", out)
+	}
+}

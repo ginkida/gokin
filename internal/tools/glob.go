@@ -193,9 +193,14 @@ func (t *GlobTool) Execute(ctx context.Context, args map[string]any) (ToolResult
 	}
 
 	var matches []string
+	var skipped credentialSkips
 	err := walkScopedFiles(searchPath, pattern, t.pathValidator, func(path string, _ fs.DirEntry) error {
 		matches = append(matches, path)
 		return nil
+	}, func(path string) {
+		if t.gitIgnore == nil || !t.gitIgnore.IsIgnored(path) {
+			skipped.addLink(path)
+		}
 	})
 	if err != nil {
 		return NewErrorResult(fmt.Sprintf("invalid pattern: %s", err)), nil
@@ -249,7 +254,7 @@ func (t *GlobTool) Execute(ctx context.Context, args map[string]any) (ToolResult
 	}
 
 	// Cache the results
-	if t.cache != nil && cacheKey != "" && !hooks.AgentHookActive(ctx) {
+	if t.cache != nil && cacheKey != "" && skipped.links == 0 && !hooks.AgentHookActive(ctx) {
 		filePaths := make([]string, len(files))
 		for i, f := range files {
 			filePaths[i] = f.path
@@ -261,7 +266,7 @@ func (t *GlobTool) Execute(ctx context.Context, args map[string]any) (ToolResult
 
 	// Build output
 	if len(files) == 0 {
-		return NewSuccessResult("(no matches)"), nil
+		return NewSuccessResult("(no matches)" + skipped.linkNote()), nil
 	}
 
 	// Collect relative paths for summary
@@ -298,6 +303,7 @@ func (t *GlobTool) Execute(ctx context.Context, args map[string]any) (ToolResult
 		builder.WriteString(p)
 		builder.WriteString("\n")
 	}
+	builder.WriteString(skipped.linkNote())
 
 	return NewSuccessResult(builder.String()), nil
 }

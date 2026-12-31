@@ -3,6 +3,10 @@ package commands
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -133,7 +137,7 @@ func TestLogin_UnknownProvider_ListsSupported(t *testing.T) {
 	if !strings.Contains(out, "Unknown provider") {
 		t.Errorf("output should call out unknown provider: %q", out)
 	}
-	for _, p := range []string{"deepseek", "glm", "glm"} {
+	for _, p := range []string{"deepseek", "glm", "kimi"} {
 		if !strings.Contains(out, "/login "+p) {
 			t.Errorf("output should list /login %s: %q", p, out)
 		}
@@ -737,5 +741,119 @@ func TestAuthStatus_SetupFriendliness(t *testing.T) {
 	}
 	if !strings.Contains(list, "will ask for the key") {
 		t.Errorf("bare /provider must explain the one-flow key entry:\n%s", list)
+	}
+}
+
+func TestLoginWithPickerModelAppliesExactlyOneValidatedSelection(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cfg := &config.Config{}
+	cfg.SelectProvider(config.GetProvider("deepseek"))
+	cfg.Model.CustomBaseURL = "https://previous.invalid"
+	app := newAuthApp(cfg)
+	login := &LoginCommand{ModelID: "deepseek-v4-pro", Masked: true}
+	args := []string{"kimi", "synthetic-test-only-key"}
+	if _, err := login.Execute(context.Background(), args, app); err == nil ||
+		app.applyCalls != 0 || app.clearCalls != 0 || cfg.API.KimiKey != "" {
+		t.Fatal("mismatched model and provider must be rejected before applying credentials")
+	}
+	login.ModelID = "k3.1-pro"
+	out, err := login.Execute(context.Background(), args, app)
+	if err != nil || app.applyCalls != 1 || app.clearCalls != 1 || app.persistCalls != 1 ||
+		app.applied.Model.Name != login.ModelID || app.applied.Model.CustomBaseURL != "" ||
+		app.applied.ModelProvider() != "kimi" || strings.Contains(out, "synt") || !strings.Contains(out, login.ModelID) ||
+		!strings.Contains(out, "session cleared") {
+		t.Fatalf("invalid selection or persistence: %s, %v", out, err)
+	}
+}
+
+func TestLogoutCountsLegacyKeyOfAnotherProvider(t *testing.T) {
+	newCfg := func() *config.Config {
+		cfg := config.DefaultConfig()
+		cfg.API.APIKey = "legacy-glm-key"
+		cfg.SelectProvider(config.GetProvider("kimi"))
+		cfg.API.KimiKey = "kimi-key"
+		return cfg
+	}
+	app := newAuthApp(newCfg())
+	out, err := (&LogoutCommand{}).Execute(t.Context(), nil, app)
+	if err != nil || strings.Contains(out, "No API keys configured") || app.applied == nil ||
+		app.applied.ModelProvider() != "glm" || app.applied.API.GetActiveKey() != "legacy-glm-key" {
+		t.Fatalf("legacy provider not used after logout: %s, %v", out, err)
+	}
+
+	app = newAuthApp(newCfg())
+	out, err = (&LogoutCommand{}).Execute(t.Context(), []string{"all"}, app)
+	if err != nil || !strings.Contains(out, "Kimi Code") || !strings.Contains(out, config.GetProvider("glm").DisplayName) || app.applyCalls != 0 {
+		t.Fatalf("preview omits a key that --force removes: %s, %v", out, err)
+	}
+	cfg := newCfg()
+	if out, err = (&LogoutCommand{}).Execute(t.Context(), []string{"all", "--force"}, newAuthApp(cfg)); err != nil ||
+		cfg.API.APIKey != "" || cfg.API.KimiKey != "" || cfg.API.LegacyKeyProvider != "" {
+		t.Fatalf("credentials or their owner remain: %s, %v", out, err)
+	}
+}
+
+func TestLogoutForgetsEnvironmentKeyOfTarget(t *testing.T) {
+	for name, env := range map[string]string{"provider": "GOKIN_GLM_KEY", "generic": "GOKIN_API_KEY"} {
+		t.Run(name, func(t *testing.T) {
+			for _, p := range config.Providers {
+				for _, key := range p.EnvVars {
+					t.Setenv(key, "")
+				}
+			}
+			t.Setenv("GOKIN_API_KEY", "")
+			t.Setenv("GOKIN_BACKEND", "")
+			t.Setenv("GOKIN_MODEL", "")
+			t.Setenv(env, "environment-key")
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			raw := "api: {active_provider: glm, backend: glm, legacy_key_provider: deepseek, api_key: saved-deepseek}\nmodel: {provider: glm}\n"
+			if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.LoadFrom(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			app := newAuthApp(cfg)
+			out, err := (&LogoutCommand{}).Execute(t.Context(), []string{"glm"}, app)
+			if err != nil || app.applied == nil || app.applied.ModelProvider() != "deepseek" || app.applied.API.GetActiveKey() != "saved-deepseek" {
+				t.Fatalf("logout kept the removed provider: %s, %v", out, err)
+			}
+		})
+	}
+}
+
+func TestProviderOllamaChecksExactTagBeforeClearingHistory(t *testing.T) {
+	t.Setenv("GOKIN_OLLAMA_KEY", "")
+	t.Setenv("OLLAMA_API_KEY", "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/tags" || r.Header.Get("Authorization") != "" {
+			t.Error("expected a tag query without hosted provider credentials")
+		}
+		_, _ = w.Write([]byte(`{"models":[{"name":"k3.1-pro"},{"name":"team/coder:8b"}]}`))
+	}))
+	defer server.Close()
+	cfg := config.DefaultConfig()
+	cfg.SelectProvider(config.GetProvider("kimi"))
+	cfg.API.KimiKey = "hosted-only"
+	cfg.Model.CustomBaseURL = "http://127.0.0.1:1"
+	cfg.API.OllamaBaseURL = server.URL
+	app := newAuthApp(cfg)
+	command := &ProviderCommand{}
+	for _, args := range [][]string{{"ollama", "gone"}, {"ollama", "two words"}, {"ollama", "extra", "tag"}} {
+		out, err := command.Execute(t.Context(), args, app)
+		if err != nil || out == "" || app.clearCalls != 0 || app.applyCalls != 0 || cfg.ModelProvider() != "kimi" {
+			t.Fatalf("changed provider after invalid selection %v: %s %v", args, out, err)
+		}
+	}
+	out, err := command.Execute(t.Context(), []string{"ollama", "k3.1-pro"}, app)
+	if err != nil || app.clearCalls != 1 || app.applyCalls != 1 || app.applied.ModelProvider() != "ollama" ||
+		app.applied.Model.Name != "k3.1-pro" || app.applied.Model.CustomBaseURL != "" {
+		t.Fatalf("local tag misrouted: %s, %v", out, err)
+	}
+	app.cfg = app.applied
+	out, err = command.Execute(t.Context(), []string{"ollama", "team/coder:8b"}, app)
+	if err != nil || app.clearCalls != 1 || app.applyCalls != 2 || app.applied.Model.Name != "team/coder:8b" {
+		t.Fatalf("same-provider switch cleared history: %s, %v", out, err)
 	}
 }

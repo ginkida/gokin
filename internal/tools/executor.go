@@ -1663,21 +1663,32 @@ func (e *Executor) executeLoop(ctx context.Context, history []*genai.Content) ([
 		return costTracked, spent
 	}
 
-	provider := ""
-	if identified, ok := cl.(client.ProviderIdentity); ok {
-		provider = identified.GetProvider()
-	}
-	modelName := cl.GetModel()
-	if budgetEnabled {
+	var provider, modelName string
+	priced := func(provider, model string) bool {
 		e.tokenMu.Lock()
 		calculator := e.costCalculator
 		e.tokenMu.Unlock()
 		if calculator == nil {
+			return false
+		}
+		_, tracked := calculator(provider, model, 0, 0, 0)
+		return tracked
+	}
+	// Checked before every round: an inline skill can change the model mid-turn.
+	nextRoundPriced := func() bool {
+		provider = ""
+		if identified, ok := cl.(client.ProviderIdentity); ok {
+			provider = identified.GetProvider()
+		}
+		modelName = cl.GetModel()
+		return client.HasPricedCandidate(cl, priced)
+	}
+	if budgetEnabled {
+		if !nextRoundPriced() {
 			return costUnavailableFailure(nil, provider, modelName)
 		}
-		if _, tracked := calculator(provider, modelName, 0, 0, 0); !tracked {
-			return costUnavailableFailure(nil, provider, modelName)
-		}
+		// The client picks the provider after this check, from priced ones only.
+		ctx = client.ContextWithPricedFallbacks(ctx, priced)
 	}
 
 	i := 0
@@ -1721,6 +1732,9 @@ func (e *Executor) executeLoop(ctx context.Context, history []*genai.Content) ([
 			_, spent := budgetLedger.Snapshot()
 			if spent >= maxBudgetUSD {
 				return budgetFailure(nil, spent)
+			}
+			if !nextRoundPriced() {
+				return costUnavailableFailure(nil, provider, modelName)
 			}
 		}
 		if invocationTurnCap && modelTurns >= maxModelTurns {
@@ -2250,6 +2264,9 @@ func (e *Executor) executeLoop(ctx context.Context, history []*genai.Content) ([
 					_, spent := budgetLedger.Snapshot()
 					if spent >= maxBudgetUSD {
 						return budgetFailure(nil, spent)
+					}
+					if !nextRoundPriced() {
+						return costUnavailableFailure(nil, provider, modelName)
 					}
 				}
 				if invocationTurnCap && modelTurns >= maxModelTurns {
@@ -3067,7 +3084,7 @@ func (e *Executor) executeTool(ctx context.Context, call *genai.FunctionCall) To
 		// If it's not circuit open error, it's the wrapped tool error, which is already in 'result'
 	}
 
-	result = ApplyHeadlessPermissionResult(ctx, call, result)
+	result = applyHeadlessPermissionResult(ctx, call, result, isInternalToolInvocation(ctx, e))
 	ObserveHeadlessToolResult(ctx, call, result)
 	if result.PolicyBlock != nil && e.handler != nil && e.handler.OnToolPolicyBlocked != nil {
 		e.handler.OnToolPolicyBlocked(call.Name, *result.PolicyBlock)
@@ -3148,7 +3165,13 @@ func (e *Executor) doExecuteTool(ctx context.Context, call *genai.FunctionCall) 
 		if e.planModeCheck != nil && e.planModeCheck() && !IsReadOnlyForPlanMode(call.Name) {
 			return NewPolicyBlockedResult(PolicyBlockPlan, "tool denied by plan mode")
 		}
-		return newTerminalPermissionResult(fmt.Sprintf("tool %q was not available in this request's tool schema", call.Name))
+		// The invocation did not exclude this name explicitly, so the model can
+		// correct itself. Suggest only tools this request actually advertised.
+		if _, registered := workspace.Registry.Get(call.Name); !registered {
+			return NewErrorResult(formatUnknownToolError(call.Name, ceiling))
+		}
+		return NewPolicyBlockedResult(PolicyBlockPermission,
+			fmt.Sprintf("tool %q was not available in this request's tool schema", call.Name))
 	}
 
 	// Step 1: Basic tool lookup and validation
@@ -3678,6 +3701,11 @@ revalidateHostInput:
 	execCtx = e.SkillInvocationContext(execCtx)
 
 	start := time.Now()
+	stopHeartbeat := func() {}
+	if call.ID != "" && !isInternalToolInvocation(ctx, e) {
+		stopHeartbeat = client.StartToolHeartbeat(execCtx, call.ID, ClaudeHookToolName(tool))
+		defer stopHeartbeat()
+	}
 
 	// Start progress heartbeat for long-running operations
 	// Use 500ms interval for responsive UI feedback (was 5s)
@@ -3797,6 +3825,7 @@ revalidateHostInput:
 		outcome := runTool()
 		result, err = outcome.result, outcome.err
 	}
+	stopHeartbeat()
 	close(done)
 	duration := time.Since(start)
 
@@ -5034,6 +5063,7 @@ var toolBudgetFamilies = map[string]bool{
 	"anthropic": true,
 	"deepseek":  true,
 	"glm":       true,
+	"kimi":      true,
 }
 
 // shouldEnforceToolBudget reports whether the per-turn tool budget cap
@@ -5044,6 +5074,9 @@ var toolBudgetFamilies = map[string]bool{
 // than trimming an in-flight one.
 func (e *Executor) shouldEnforceToolBudget(model string, consumed int) bool {
 	if e == nil || e.toolBudget <= 0 {
+		return false
+	}
+	if provider, ok := e.getClient().(client.ProviderIdentity); ok && provider.GetProvider() == "ollama" {
 		return false
 	}
 	family := client.GetModelProfile(model).Family

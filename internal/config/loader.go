@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -49,7 +50,9 @@ func Load() (*Config, error) {
 
 	// Try to load from global config file
 	configPath := getConfigPath()
+	var disk []string
 	if configPath != "" {
+		disk = readSavedSettings(configPath)
 		if err := loadFromFile(cfg, configPath); err != nil {
 			// Config file is optional, don't fail if it doesn't exist
 			if !os.IsNotExist(err) {
@@ -70,6 +73,10 @@ func Load() (*Config, error) {
 	loadProjectConfig(cfg)
 
 	migrateRemovedProviders(cfg)
+	migrateLegacyKimiModel(cfg)
+	if disk != nil {
+		cfg.saved = &savedSettings{disk: disk, own: cfg.ownSettings()}
+	}
 
 	return cfg, nil
 }
@@ -89,6 +96,7 @@ func LoadFrom(path string) (*Config, error) {
 	}
 
 	cfg := DefaultConfig()
+	disk := readSavedSettings(absolute)
 	if err := loadFromFile(cfg, absolute); err != nil {
 		return nil, fmt.Errorf("load config %q: %w", absolute, err)
 	}
@@ -100,6 +108,8 @@ func LoadFrom(path string) (*Config, error) {
 	loadFromEnv(cfg)
 	loadProjectConfig(cfg)
 	migrateRemovedProviders(cfg)
+	migrateLegacyKimiModel(cfg)
+	cfg.saved = &savedSettings{disk: disk, own: cfg.ownSettings()}
 	return cfg, nil
 }
 
@@ -170,29 +180,26 @@ func LoadWithProjectDir(projectDir string) (*Config, error) {
 		return nil, err
 	}
 
-	// Load project-specific config
-	projectConfigPath := filepath.Join(projectDir, ".gokin", "config.yaml")
-	// A repository-controlled config must not opt itself into reading the
-	// user's cross-project memory. Treat the user-level decision loaded by Load
-	// as a capability ceiling: project config may narrow it, never widen it.
-	userAllowsGlobal := cfg.Memory.AllowGlobal
-	userBash := cfg.Tools.Bash
-	userDirs := append([]string(nil), cfg.Tools.AllowedDirs...)
-	userSecretPaths := append([]string(nil), cfg.Tools.AllowSecretPaths...)
-	if err := loadFromFile(cfg, projectConfigPath); err != nil {
-		if !os.IsNotExist(err) {
-			return nil, fmt.Errorf("failed to load project config: %w", err)
-		}
-	} else if configDefinesModelRoundTimeout(projectConfigPath) {
-		cfg.modelRoundTimeoutProjectPath = projectConfigPath
+	err = mergeProjectConfig(cfg, filepath.Join(projectDir, ".gokin", "config.yaml"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("failed to load project config: %w", err)
 	}
-	cfg.Memory.AllowGlobal = userAllowsGlobal && cfg.Memory.AllowGlobal
-	narrowProjectBashPolicy(cfg, userBash)
-	narrowProjectAllowedDirs(cfg, userDirs)
-	cfg.Tools.AllowSecretPaths = userSecretPaths
-
-	migrateRemovedProviders(cfg)
 	return cfg, nil
+}
+
+// mergeProjectConfig applies a repository's config. Unless the user trusts it,
+// capabilities stay the user's: the project may narrow them, never widen them.
+func mergeProjectConfig(cfg *Config, path string) error {
+	finish := cfg.trackProjectOverlay()
+	defer finish()
+	user := cfg.Clone() // YAML merges into existing maps
+	err := loadFromFile(cfg, path)
+	if err == nil && configDefinesModelRoundTimeout(path) {
+		cfg.modelRoundTimeoutProjectPath = path
+	}
+	// A file with an error may have been applied in part.
+	cfg.restrictProjectConfig(user, path)
+	return err
 }
 
 // loadProjectConfig attempts to find and load .gokin/config.yaml from the current directory upward.
@@ -211,29 +218,9 @@ func loadProjectConfig(cfg *Config) {
 	for {
 		projectConfig := filepath.Join(dir, ".gokin", "config.yaml")
 		if _, err := os.Stat(projectConfig); err == nil {
-			// Found project config, merge it
-			userAllowsGlobal := cfg.Memory.AllowGlobal
-			userBash := cfg.Tools.Bash
-			userDirs := append([]string(nil), cfg.Tools.AllowedDirs...)
-			userSecretPaths := append([]string(nil), cfg.Tools.AllowSecretPaths...)
-			userTrustedWorkspaces := append([]string(nil), cfg.Hooks.TrustedWorkspaces...)
-			if err := loadFromFile(cfg, projectConfig); err != nil {
+			if err := mergeProjectConfig(cfg, projectConfig); err != nil {
 				slog.Warn("failed to load project config", "path", projectConfig, "error", err)
-			} else if configDefinesModelRoundTimeout(projectConfig) {
-				cfg.modelRoundTimeoutProjectPath = projectConfig
 			}
-			// allow_global is a user trust decision, not a capability a repository
-			// may grant itself. A project may explicitly disable it, but cannot
-			// widen a user-level false into cross-project prompt injection.
-			cfg.Memory.AllowGlobal = userAllowsGlobal && cfg.Memory.AllowGlobal
-			narrowProjectBashPolicy(cfg, userBash)
-			narrowProjectAllowedDirs(cfg, userDirs)
-			cfg.Tools.AllowSecretPaths = userSecretPaths
-			// Workspace trust is also user-owned authority. A repository may
-			// configure hook behavior after the user trusts it, but it may not
-			// add its own path to the trust ledger and thereby activate
-			// executable hooks or SKILL.md allowed-tools grants.
-			cfg.Hooks.TrustedWorkspaces = userTrustedWorkspaces
 			return
 		}
 
@@ -390,12 +377,18 @@ func loadFromFile(cfg *Config, path string) error {
 	if err := yaml.Unmarshal([]byte(expanded), cfg); err != nil {
 		return fmt.Errorf("failed to parse config file %s: %w", path, err)
 	}
-	var misplaced struct {
+	var supplied struct {
+		Model struct {
+			Name *string `yaml:"name"`
+		} `yaml:"model"`
 		Tools struct {
 			Sandbox *bool `yaml:"sandbox"`
 		} `yaml:"tools"`
 	}
-	if err := yaml.Unmarshal([]byte(expanded), &misplaced); err == nil && misplaced.Tools.Sandbox != nil {
+	if err := yaml.Unmarshal([]byte(expanded), &supplied); err == nil && supplied.Model.Name != nil {
+		cfg.Model.nameExplicit = true
+	}
+	if supplied.Tools.Sandbox != nil {
 		slog.Warn("tools.sandbox is ignored; use tools.bash.sandbox", "path", path)
 	}
 
@@ -434,6 +427,8 @@ func expandSafeEnvVars(data string) string {
 
 // loadFromEnv loads configuration from environment variables.
 func loadFromEnv(cfg *Config) {
+	// Remove obsolete credentials before recording the persisted selection.
+	migrateRemovedProviders(cfg)
 	// Load provider-specific keys from environment via registry
 	for _, p := range Providers {
 		for _, envVar := range p.EnvVars {
@@ -444,37 +439,50 @@ func loadFromEnv(cfg *Config) {
 		}
 	}
 
-	// Legacy API key from environment (check multiple sources)
-	// Priority: GOKIN_API_KEY > GOKIN_GLM_KEY > GLM_API_KEY
-	//
-	// Pre-v0.80.18 also pulled in GEMINI_API_KEY as a final fallback —
-	// leftover from v0.65 when Gemini was removed. The Gemini key would
-	// silently land in cfg.API.APIKey, then fail auth at runtime with
-	// a cryptic "401" because no current provider accepts Gemini-format
-	// keys. Better to fall through to "no key configured" so the user
-	// gets a clear /doctor signal and runs /login with the right key.
+	// Preserve the legacy field for GLM callers, without making a provider-
+	// specific key available to the other hosted backends.
 	if apiKey := os.Getenv("GOKIN_API_KEY"); apiKey != "" {
 		cfg.API.environmentKey(legacyCredential, apiKey)
-	} else if apiKey := os.Getenv("GOKIN_GLM_KEY"); apiKey != "" {
-		cfg.API.environmentKey(legacyCredential, apiKey)
-		cfg.API.environmentKey("glm", apiKey)
-		if cfg.API.Backend == "" {
-			cfg.API.Backend = "glm"
-		}
-	} else if apiKey := os.Getenv("GLM_API_KEY"); apiKey != "" {
-		cfg.API.environmentKey(legacyCredential, apiKey)
-		cfg.API.environmentKey("glm", apiKey)
+	} else if glm, ok := cfg.API.environmentCredentials["glm"]; ok {
+		cfg.API.environmentKey(legacyCredential, glm.runtime)
+		legacy := cfg.API.environmentCredentials[legacyCredential]
+		legacy.provider = "glm"
+		cfg.API.environmentCredentials[legacyCredential] = legacy
 		if cfg.API.Backend == "" {
 			cfg.API.Backend = "glm"
 		}
 	}
 
-	if model := os.Getenv("GOKIN_MODEL"); model != "" {
-		cfg.Model.Name = model
+	// An explicit model must displace a saved preset. Keep a custom endpoint
+	// only when the requested model belongs to the same provider.
+	model := strings.TrimSpace(os.Getenv("GOKIN_MODEL"))
+	backend := strings.ToLower(strings.TrimSpace(os.Getenv("GOKIN_BACKEND")))
+	// A stale variable must not migrate, and so discard, the saved settings.
+	if removedProvider(backend) {
+		slog.Warn("MiniMax was removed. Ignoring GOKIN_BACKEND.")
+		backend = ""
 	}
-
-	if backend := os.Getenv("GOKIN_BACKEND"); backend != "" {
+	if target := cmp.Or(backend, cfg.ModelProvider()); removedModel(model, target) {
+		slog.Warn("MiniMax was removed. Ignoring GOKIN_MODEL.")
+		model = ""
+	}
+	if backend != "" || model != "" {
+		finish := cfg.TrackRunOverrides()
+		defer finish()
+	}
+	if backend == "" && model != "" && !(cfg.ModelProvider() == "ollama" && strings.Contains(model, ":")) {
+		backend = DetectKnownProviderFromModel(model)
+	}
+	if p := GetProvider(backend); p != nil && cfg.ModelProvider() != backend {
+		cfg.SelectProvider(p)
+	} else if backend != "" {
+		if owner := cfg.LegacyKeyOwner(); owner != backend {
+			cfg.API.bindLegacyKey(owner)
+		}
 		cfg.API.Backend = backend
+	}
+	if model != "" {
+		cfg.Model.SelectName(model)
 	}
 	if value, present := os.LookupEnv("GOKIN_DEFERRED_SCHEMAS"); present {
 		cfg.Tools.DeferredSchemas = value == "1" || strings.EqualFold(value, "true")
@@ -548,24 +556,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 
-	// Check provider keys via registry. (Pre-v0.65 also checked an
-	// OAuth-token-for-Gemini path here; that flow was removed and the
-	// HasOAuthToken stub now always returns false. Keeping the OAuth
-	// check made the code read like there was a parallel auth path
-	// that no longer exists.)
-	for _, p := range Providers {
-		if p.GetKey(&c.API) != "" {
-			return nil
-		}
-	}
-
-	// Legacy API key
-	if c.API.APIKey != "" {
-		return nil
-	}
-
-	// Ollama doesn't require API key for local server
-	if c.API.GetActiveProvider() == "ollama" {
+	// Only the selected provider's credentials can authorize this launch.
+	// In particular, Kimi Code does not accept the legacy API key.
+	if c.API.HasProvider(c.ModelProvider()) {
 		return nil
 	}
 
@@ -640,7 +633,7 @@ func newMissingAuthError() ConfigError {
 		}
 	}
 	return ConfigError(fmt.Sprintf(
-		"missing authentication: set %s, or use /login <provider> <api_key>",
+		"missing authentication: run gokin --setup or set the selected provider key (%s)",
 		strings.Join(envVars, ", ")))
 }
 
@@ -659,23 +652,35 @@ func (c *Config) Save() error {
 		return fmt.Errorf("could not determine config path")
 	}
 
-	// Marshal config to YAML with proper ordering. When a repository overlay
-	// owns the timeout, retain the pre-project value in the user-wide file;
-	// otherwise a harmless UI/settings save in one repository would leak its
-	// local timeout into every other workspace.
-	configToSave := c
-	if c.modelRoundTimeoutProjectPath != "" && c.modelRoundTimeoutGlobalTracked {
-		configToSave = c.Clone()
-		configToSave.Tools.ModelRoundTimeout = c.modelRoundTimeoutGlobalValue
-	}
-	data, err := yaml.Marshal(configToSave)
+	// Values from a repository overlay or this run's flags stay out of the
+	// user-wide file. Otherwise a harmless UI/settings save in one repository
+	// would leak its local values into every other workspace.
+	data, err := yaml.Marshal(c.savedConfig())
 	if err != nil {
 		return fmt.Errorf("failed to marshal config: %w", err)
 	}
 
-	if err := WriteConfigFile(configPath, data); err != nil {
+	configSaveMu.Lock()
+	defer configSaveMu.Unlock()
+	if c.saved == nil {
+		if err := writeConfigFile(configPath, data); err != nil {
+			return fmt.Errorf("failed to write config file: %w", err)
+		}
+		return nil
+	}
+	own := c.ownSettings()
+	var kept []int
+	// An unreadable or broken file is replaced as a whole.
+	if existing, readErr := readConfigFile(configPath); readErr == nil {
+		newer := c.newerGroups(existing, own)
+		if merged, mergeErr := keepGroups(newer, data, existing); mergeErr == nil {
+			data, kept = merged, newer
+		}
+	}
+	if err := writeConfigFile(configPath, data); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
+	c.saved.record(savedSettingValues(data), own, kept)
 
 	return nil
 }
@@ -780,6 +785,10 @@ func yamlMappingValue(mapping *yaml.Node, key string) *yaml.Node {
 
 func ensureYAMLMappingValue(mapping *yaml.Node, key string) (*yaml.Node, error) {
 	if existing := yamlMappingValue(mapping, key); existing != nil {
+		if existing.Kind == yaml.ScalarNode && existing.Tag == "!!null" {
+			// A section whose children are all commented out loads as defaults.
+			existing.Kind, existing.Tag, existing.Value, existing.Style = yaml.MappingNode, "!!map", "", 0
+		}
 		if existing.Kind != yaml.MappingNode {
 			return nil, fmt.Errorf("%s must be a mapping", key)
 		}

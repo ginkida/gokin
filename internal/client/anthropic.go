@@ -12,13 +12,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
-	"gokin/internal/config"
 	"gokin/internal/logging"
 	"gokin/internal/security"
 	"gokin/internal/toolschema"
@@ -142,6 +142,11 @@ func NewAnthropicClient(config AnthropicConfig) (*AnthropicClient, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create secure HTTP client: %w", err)
 	}
+	baseURL, err := url.Parse(config.BaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid provider base URL: %w", err)
+	}
+	httpClient.CheckRedirect = sameServerRedirects(baseURL)
 
 	return &AnthropicClient{
 		config:               config,
@@ -194,7 +199,7 @@ func (c *AnthropicClient) SendMessageWithHistory(ctx context.Context, history []
 		messages = c.convertHistoryToMessages(history, message)
 	} else {
 		// Legacy fallback: extract system prompt from first user message
-		messages, systemPrompt = c.convertHistoryToMessagesWithSystem(history, message, true)
+		messages, systemPrompt = c.convertHistoryToMessagesWithSystem(history, message, true, false)
 	}
 	if len(history) == 0 {
 		// A fresh invocation (including /clear with an identical prompt) must
@@ -268,7 +273,7 @@ func (c *AnthropicClient) SendFunctionResponse(ctx context.Context, history []*g
 		systemPrompt = sysInstruction
 		messages = c.convertHistoryWithResults(history, results)
 	} else {
-		messages, systemPrompt = c.convertHistoryWithResultsAndSystem(history, results)
+		messages, systemPrompt = c.convertHistoryWithResultsAndSystem(history, results, false)
 	}
 	messages = c.appendStableTurnContext(messages, turnContext, true)
 
@@ -392,6 +397,8 @@ func (c *AnthropicClient) isProvider(want string) bool {
 		return strings.Contains(base, "api.z.ai") || strings.Contains(base, "bigmodel.cn")
 	case "deepseek":
 		return strings.Contains(base, "api.deepseek.com")
+	case "kimi":
+		return strings.Contains(base, "api.kimi.ai") || strings.Contains(base, "api.kimi.com")
 	default:
 		return false
 	}
@@ -466,7 +473,7 @@ func (c *AnthropicClient) applyCacheControl(requestBody map[string]any) {
 func (c *AnthropicClient) SetThinkingBudget(budget int32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.config.EnableThinking = budget > 0 || (c.isProvider("glm") && config.GLMAlwaysOnReasoning(c.config.Model))
+	c.config.EnableThinking = budget > 0 || c.alwaysOnReasoning(c.config.Model)
 	c.config.ThinkingBudget = budget
 }
 
@@ -653,7 +660,7 @@ func anthropicCharsPerToken(model string) float64 {
 // user input. A synthetic Continue would otherwise look like a real new turn
 // and add a snapshot that the supplied history never requested.
 func (c *AnthropicClient) projectHistoryForCount(contents []*genai.Content, snapshot string) []map[string]any {
-	messages, _ := c.convertHistoryToMessagesWithSystem(contents, "", false)
+	messages, _ := c.convertHistoryToMessagesWithSystem(contents, "", false, true)
 	if len(messages) == 0 || messages[len(messages)-1]["role"] != "user" {
 		messages = append(messages, map[string]any{"role": "user", "content": []map[string]any{}})
 	}
@@ -1173,6 +1180,15 @@ func calculateBackoffWithJitter(baseDelay time.Duration, attempt int, maxDelay t
 
 // streamRequest performs a streaming request to the Anthropic API with retry logic.
 func (c *AnthropicClient) streamRequest(ctx context.Context, requestBody map[string]any) (*StreamingResponse, error) {
+	// WithModel and SetModel can change the ID after factory validation.
+	if c.isProvider("kimi") {
+		model, _ := requestBody["model"].(string)
+		canonical, err := canonicalKimiModel(c.config.BaseURL, model)
+		if err != nil {
+			return nil, err
+		}
+		requestBody["model"] = canonical
+	}
 	var lastErr error
 	var lastStatusCode int
 	providerAttempted := false
@@ -1238,12 +1254,8 @@ func (c *AnthropicClient) streamRequest(ctx context.Context, requestBody map[str
 				cb.OnRetry(attempt, c.config.MaxRetries, delay, reason)
 			}
 
-			backoffTimer := time.NewTimer(delay)
-			select {
-			case <-backoffTimer.C:
-			case <-ctx.Done():
-				backoffTimer.Stop()
-				return nil, ContextErr(ctx)
+			if err := WaitForRetry(ctx, lastErr, attempt, c.config.MaxRetries, delay); err != nil {
+				return nil, err
 			}
 		}
 
@@ -1383,8 +1395,10 @@ func (c *AnthropicClient) doStreamRequest(ctx context.Context, requestBody map[s
 	req.Header.Set("x-api-key", c.config.APIKey)
 	req.Header.Set("anthropic-version", "2023-06-01")
 
-	// Z.AI / BigModel accept both x-api-key and Authorization: Bearer
-	if c.isProvider("glm") {
+	if c.isProvider("kimi") {
+		req.Header.Set("User-Agent", "gokin")
+	}
+	if c.isProvider("glm") || c.isProvider("kimi") {
 		req.Header.Set("Authorization", "Bearer "+c.config.APIKey)
 	}
 
@@ -1440,6 +1454,10 @@ func (c *AnthropicClient) doStreamRequest(ctx context.Context, requestBody map[s
 		}
 		if c.isProvider("deepseek") {
 			return nil, newDeepSeekHTTPError(resp.StatusCode, retryAfter, body)
+		}
+		if c.isProvider("kimi") {
+			errType, message := parseMessagesError(body)
+			return nil, newKimiProviderError(resp.StatusCode, retryAfter, errType, message)
 		}
 		return nil, &HTTPError{
 			StatusCode: resp.StatusCode,
@@ -1498,7 +1516,7 @@ func (c *AnthropicClient) doStreamRequest(ctx context.Context, requestBody map[s
 	}
 	c.mu.RUnlock()
 	silentThinkingSnap := enableThinkingSnap ||
-		(c.isProvider("glm") && config.GLMAlwaysOnReasoning(modelSnap))
+		c.alwaysOnReasoning(modelSnap)
 
 	// Process stream in goroutine
 	go func() {
@@ -1983,6 +2001,8 @@ func (c *AnthropicClient) processStreamEvent(event map[string]any, acc *toolCall
 			logging.Error("API error event", "type", errType, "message", errMsg)
 			if c.isProvider("deepseek") {
 				chunk.Error = newDeepSeekProviderError(0, 0, errType, errMsg)
+			} else if c.isProvider("kimi") {
+				chunk.Error = newKimiProviderError(0, 0, errType, errMsg)
 			} else {
 				chunk.Error = fmt.Errorf("API error: %s - %s", errType, errMsg)
 			}
@@ -2218,69 +2238,79 @@ func applyAnthropicUsage(chunk *ResponseChunk, usage map[string]any) {
 	}
 }
 
-// convertHistoryToMessagesWithSystem converts Gemini history to Anthropic messages format,
-// extracting the system prompt from the first user message if it looks like a system prompt.
-// Returns (messages, systemPrompt).
-func (c *AnthropicClient) convertHistoryToMessagesWithSystem(history []*genai.Content, newMessage string, appendInput bool) ([]map[string]any, string) {
-	messages := make([]map[string]any, 0)
-	var systemPrompt string
-	skipFirst := 0
+// AgentSystemPromptAck is the model turn a delegated agent stores after its own
+// instructions. It marks that opening message as instructions, not user input.
+const AgentSystemPromptAck = "I understand. I'll help with the task using only my allowed tools."
 
-	// Sanitize tool pairs before conversion — last defense against corrupted history.
-	history = sanitizeToolPairs(history)
-
-	// Check if first message is a system prompt (user message with system prompt markers)
-	// This handles both cases:
-	// - [user_system, model_ack, ...] - skip both
-	// - [user_system] only - skip just the system prompt
-	if len(history) >= 1 && history[0].Role == genai.RoleUser {
-		for _, part := range history[0].Parts {
-			if part.Text != "" {
-				text := part.Text
-				// Check if it looks like a system prompt using stricter heuristics
-				// Require multiple indicators or explicit system prompt markers
-				indicators := 0
-				if strings.Contains(text, "You are a") || strings.Contains(text, "You are an") {
-					indicators += 2 // Strong indicator
-				}
-				if strings.HasPrefix(text, "You are") {
-					indicators += 2 // Strong indicator at start
-				}
-				if strings.Contains(text, "IMPORTANT:") || strings.Contains(text, "MANDATORY:") {
-					indicators++
-				}
-				if strings.Contains(text, "available tools") || strings.Contains(text, "function calling") {
-					indicators++
-				}
-				if strings.Contains(text, "system prompt") || strings.Contains(text, "System:") {
-					indicators += 2 // Explicit marker
-				}
-				// Long message with at least one indicator
-				isSystemPrompt := (indicators >= 2) || (len(text) > 1000 && indicators >= 1)
-
-				if isSystemPrompt {
-					systemPrompt = text
-					skipFirst = 1 // Skip system prompt
-					logging.Debug("extracted system prompt from history", "length", len(systemPrompt), "indicators", indicators)
-
-					// Also skip model acknowledgment if present
-					if len(history) >= 2 && history[1].Role == genai.RoleModel {
-						// Check if it's just an acknowledgment (short response)
-						for _, p := range history[1].Parts {
-							if p.Text != "" && len(p.Text) < 200 &&
-								(strings.Contains(p.Text, "understand") ||
-									strings.Contains(p.Text, "help") ||
-									strings.Contains(p.Text, "I'll")) {
-								skipFirst = 2 // Skip both system prompt and ack
-								break
-							}
-						}
-					}
-				}
+// leadingSystemPrompt finds instructions stored as the first user message and
+// returns them with the number of messages they occupy. With an explicit system
+// instruction the caller discards the text, so only the pair written by a
+// delegated agent qualifies: guessing by content would delete a user's request
+// that merely says "IMPORTANT:".
+func leadingSystemPrompt(history []*genai.Content, explicitSystem bool) (string, int) {
+	if len(history) == 0 || history[0].Role != genai.RoleUser {
+		return "", 0
+	}
+	ack := ""
+	if len(history) >= 2 && history[1].Role == genai.RoleModel && len(history[1].Parts) == 1 && history[1].Parts[0] != nil {
+		ack = history[1].Parts[0].Text
+	}
+	if explicitSystem && ack != AgentSystemPromptAck {
+		return "", 0
+	}
+	text := ""
+	for _, part := range history[0].Parts {
+		if part.Text != "" {
+			text = part.Text
+			break
+		}
+	}
+	indicators := 0
+	if strings.Contains(text, "You are a") {
+		indicators += 2
+	}
+	if strings.HasPrefix(text, "You are") {
+		indicators += 2
+	}
+	if strings.Contains(text, "IMPORTANT:") || strings.Contains(text, "MANDATORY:") {
+		indicators++
+	}
+	if strings.Contains(text, "available tools") || strings.Contains(text, "function calling") {
+		indicators++
+	}
+	if strings.Contains(text, "system prompt") || strings.Contains(text, "System:") {
+		indicators += 2
+	}
+	if indicators < 2 && (len(text) <= 1000 || indicators == 0) {
+		return "", 0
+	}
+	skip := 1
+	if len(history) >= 2 && history[1].Role == genai.RoleModel {
+		// Also skip a short acknowledgment of those instructions.
+		for _, p := range history[1].Parts {
+			if p.Text != "" && len(p.Text) < 200 &&
+				(strings.Contains(p.Text, "understand") ||
+					strings.Contains(p.Text, "help") ||
+					strings.Contains(p.Text, "I'll")) {
+				skip = 2
 				break
 			}
 		}
 	}
+	logging.Debug("extracted system prompt from history", "length", len(text), "indicators", indicators)
+	return text, skip
+}
+
+// convertHistoryToMessagesWithSystem converts Gemini history to Anthropic messages format,
+// extracting the system prompt from the first user message if it looks like a system prompt.
+// Returns (messages, systemPrompt).
+func (c *AnthropicClient) convertHistoryToMessagesWithSystem(history []*genai.Content, newMessage string, appendInput, explicitSystem bool) ([]map[string]any, string) {
+	messages := make([]map[string]any, 0)
+
+	// Sanitize tool pairs before conversion — last defense against corrupted history.
+	history = sanitizeToolPairs(history)
+
+	systemPrompt, skipFirst := leadingSystemPrompt(history, explicitSystem)
 
 	logging.Debug("system prompt detection",
 		"history_len", len(history),
@@ -2335,16 +2365,14 @@ func (c *AnthropicClient) convertHistoryToMessagesWithSystem(history []*genai.Co
 
 // convertHistoryToMessages converts Gemini history to Anthropic messages format.
 func (c *AnthropicClient) convertHistoryToMessages(history []*genai.Content, newMessage string) []map[string]any {
-	messages, _ := c.convertHistoryToMessagesWithSystem(history, newMessage, true)
+	messages, _ := c.convertHistoryToMessagesWithSystem(history, newMessage, true, true)
 	return messages
 }
 
 // convertHistoryWithResultsAndSystem converts history with function results to messages,
 // extracting the system prompt. Returns (messages, systemPrompt).
-func (c *AnthropicClient) convertHistoryWithResultsAndSystem(history []*genai.Content, results []*genai.FunctionResponse) ([]map[string]any, string) {
+func (c *AnthropicClient) convertHistoryWithResultsAndSystem(history []*genai.Content, results []*genai.FunctionResponse, explicitSystem bool) ([]map[string]any, string) {
 	messages := make([]map[string]any, 0)
-	var systemPrompt string
-	skipFirst := 0
 
 	logging.Debug("convertHistoryWithResultsAndSystem", "history_len", len(history), "results_len", len(results))
 
@@ -2352,52 +2380,7 @@ func (c *AnthropicClient) convertHistoryWithResultsAndSystem(history []*genai.Co
 	// Include pending results so current tool_use IDs are preserved in SendFunctionResponse.
 	history = sanitizeToolPairsWithPendingResults(history, results)
 
-	// Check if first message is a system prompt using stricter heuristics
-	if len(history) >= 1 && history[0].Role == genai.RoleUser {
-		for _, part := range history[0].Parts {
-			if part.Text != "" {
-				text := part.Text
-				// Use stricter heuristics - require multiple indicators
-				indicators := 0
-				if strings.Contains(text, "You are a") || strings.Contains(text, "You are an") {
-					indicators += 2
-				}
-				if strings.HasPrefix(text, "You are") {
-					indicators += 2
-				}
-				if strings.Contains(text, "IMPORTANT:") || strings.Contains(text, "MANDATORY:") {
-					indicators++
-				}
-				if strings.Contains(text, "available tools") || strings.Contains(text, "function calling") {
-					indicators++
-				}
-				if strings.Contains(text, "system prompt") || strings.Contains(text, "System:") {
-					indicators += 2
-				}
-				isSystemPrompt := (indicators >= 2) || (len(text) > 1000 && indicators >= 1)
-
-				if isSystemPrompt {
-					systemPrompt = text
-					skipFirst = 1
-					logging.Debug("extracted system prompt from history (with results)", "length", len(systemPrompt), "indicators", indicators)
-
-					// Also skip model acknowledgment if present
-					if len(history) >= 2 && history[1].Role == genai.RoleModel {
-						for _, p := range history[1].Parts {
-							if p.Text != "" && len(p.Text) < 200 &&
-								(strings.Contains(p.Text, "understand") ||
-									strings.Contains(p.Text, "help") ||
-									strings.Contains(p.Text, "I'll")) {
-								skipFirst = 2
-								break
-							}
-						}
-					}
-				}
-				break
-			}
-		}
-	}
+	systemPrompt, skipFirst := leadingSystemPrompt(history, explicitSystem)
 
 	// Convert remaining history
 	for i := skipFirst; i < len(history); i++ {
@@ -2441,12 +2424,7 @@ func (c *AnthropicClient) convertHistoryWithResultsAndSystem(history []*genai.Co
 		}
 		logging.Debug("adding tool result", "tool_use_id", toolUseID, "name", result.Name)
 
-		resultContents = append(resultContents, map[string]any{
-			"type":        "tool_result",
-			"tool_use_id": toolUseID,
-			"id":          toolUseID, // Z.AI compatibility
-			"content":     anthropicToolResultContent(result.Response),
-		})
+		resultContents = append(resultContents, anthropicToolResult(toolUseID, result.Response))
 	}
 
 	messages = append(messages, map[string]any{
@@ -2462,35 +2440,8 @@ func (c *AnthropicClient) convertHistoryWithResultsAndSystem(history []*genai.Co
 
 // convertHistoryWithResults converts history with function results to messages.
 func (c *AnthropicClient) convertHistoryWithResults(history []*genai.Content, results []*genai.FunctionResponse) []map[string]any {
-	messages, _ := c.convertHistoryWithResultsAndSystem(history, results)
+	messages, _ := c.convertHistoryWithResultsAndSystem(history, results, true)
 	return messages
-}
-
-// Native tools use content/data/error envelopes, but FunctionResponse also
-// permits arbitrary structured output. Preserve that output rather than
-// acknowledging an operation whose actual result the model never received.
-func anthropicToolResultContent(response map[string]any) string {
-	if message, ok := response["error"].(string); ok && message != "" {
-		return "Error: " + message
-	}
-	if content, ok := response["content"].(string); ok && content != "" {
-		return content
-	}
-	if data, ok := response["data"]; ok {
-		encoded, err := json.Marshal(data)
-		if err != nil {
-			return "Error: tool result could not be serialized as JSON"
-		}
-		return string(encoded)
-	}
-	if len(response) > 0 {
-		encoded, err := json.Marshal(response)
-		if err != nil {
-			return "Error: tool result could not be serialized as JSON"
-		}
-		return string(encoded)
-	}
-	return "Operation completed"
 }
 
 // buildUserMessage builds a user message from parts.
@@ -2553,12 +2504,7 @@ func (c *AnthropicClient) buildUserMessage(parts []*genai.Part) map[string]any {
 			}
 
 			logging.Debug("buildUserMessage tool_result", "tool_use_id", toolUseID, "name", part.FunctionResponse.Name)
-			content = append(content, map[string]any{
-				"type":        "tool_result",
-				"tool_use_id": toolUseID,
-				"id":          toolUseID,
-				"content":     anthropicToolResultContent(part.FunctionResponse.Response),
-			})
+			content = append(content, anthropicToolResult(toolUseID, part.FunctionResponse.Response))
 			lastToolResultIdx = len(content) - 1
 			toolResultOrdinal++
 		}
@@ -2621,7 +2567,7 @@ func (c *AnthropicClient) requiresThinkingReplay() bool {
 	if c.config.BaseURL == DefaultAnthropicBaseURL || c.config.BaseURL == "" {
 		return true
 	}
-	return c.isProvider("deepseek")
+	return c.isProvider("deepseek") || c.isProvider("kimi")
 }
 
 // canSerialiseAssistantForProvider tightens hasSerializableAssistantParts

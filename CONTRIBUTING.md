@@ -22,7 +22,7 @@ Thank you for your interest in contributing to Gokin!
 
 ### Prerequisites
 
-- **Go 1.25+** (check with `go version`)
+- **Go 1.26+** (check with `go version`)
 - **Git** (for version control)
 
 ### Setup

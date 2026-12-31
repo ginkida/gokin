@@ -29,6 +29,13 @@ func TestOfflineSessionsCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := &chat.SessionState{
+		SDKUsage: &chat.SDKSessionUsage{
+			Models: map[string]chat.SDKModelUsage{
+				"glm-5.4":  {InputTokens: 12, CacheReadInputTokens: 5, CacheCreationInputTokens: 2, OutputTokens: 3, CostUSD: .001, CostBasis: "list"},
+				"k3.1-pro": {InputTokens: 11, CacheReadInputTokens: 4, CacheCreationInputTokens: 1, OutputTokens: 6, CostBasis: "unknown"},
+			},
+			CostUSD: .001, Incomplete: true, APITime: 2 * time.Second, DurationMS: 2123,
+		},
 		ID: "offline-session", WorkDir: project, StartTime: time.Unix(1, 0), LastActive: time.Unix(4, 0),
 		History: []chat.SerializedContent{
 			{Role: "user", Parts: []chat.SerializedPart{{Type: "text", Text: "Read the file"}}},
@@ -109,6 +116,18 @@ func TestOfflineSessionsCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = lease.Release() })
+	var usage chat.SessionUsageReport
+	if err := json.Unmarshal([]byte(run("", "usage", state.ID, "--dir", ".")), &usage); err != nil || usage.SessionID != state.ID || !usage.Recorded || usage.TotalTokens != 44 || usage.InputTokens != 35 || usage.OutputTokens != 9 || usage.CostTracked || usage.EstimatedUSD != .001 || usage.APIDurationMS != 2000 || usage.DurationMS != 2123 || len(usage.Models) != 2 {
+		t.Fatalf("offline usage with active writer: %+v, %v", usage, err)
+	}
+	var legacy chat.SessionUsageReport
+	if err := json.Unmarshal([]byte(run("", "usage", other.ID)), &legacy); err != nil || legacy.Recorded || legacy.CostTracked || legacy.Models == nil || len(legacy.Models) != 0 {
+		t.Fatalf("legacy usage: %+v, %v", legacy, err)
+	}
+	run("different project", "usage", other.ID, "--dir", ".")
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, data) {
+		t.Fatalf("usage changed saved session: %v", err)
+	}
 	run("lease already held", "rename", state.ID, "Blocked")
 	if err := lease.Release(); err != nil {
 		t.Fatal(err)

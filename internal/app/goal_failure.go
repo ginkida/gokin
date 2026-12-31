@@ -94,7 +94,8 @@ func unrecoverableGoalError(err error) bool {
 	var terminal *client.TerminalProviderError
 	if errors.As(err, &terminal) {
 		switch terminal.Code {
-		case "1000", "1001", "1003", "1005", "1113", "1211", "1212", "1261", "deepseek_authentication_failed", "deepseek_insufficient_balance":
+		case "1000", "1001", "1003", "1005", "1113", "1211", "1212", "1261", "deepseek_authentication_failed", "deepseek_insufficient_balance",
+			"kimi_authentication_failed", "kimi_insufficient_balance", "kimi_model_not_found", "kimi_access_denied", "kimi_highspeed_access_denied":
 			return true
 		}
 		// Typed usage-window limits may share a billing HTTP status. They are

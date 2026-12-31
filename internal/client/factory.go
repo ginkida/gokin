@@ -119,6 +119,14 @@ func NewClient(ctx context.Context, cfg *config.Config, modelID string) (Client,
 		return nil, err
 	}
 	modelID = resolvedModel
+	// A typo in a subscription model must not silently move the request to a
+	// fallback provider when the primary client cannot be constructed.
+	if provider == "kimi" {
+		modelID, err = canonicalKimiModel(cfg.Model.CustomBaseURL, modelID)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	// If fallback providers are configured, build a FallbackClient
 	if len(cfg.Model.FallbackProviders) > 0 {
@@ -271,15 +279,11 @@ func clientConfigFingerprint(cfg *config.Config, provider, modelID string) strin
 	}
 	apiKey := ""
 	if def := config.GetProvider(provider); def != nil {
-		legacyKey := ""
-		if def.UsesLegacyKey {
-			legacyKey = cfg.API.APIKey
-		}
-		apiKey = security.GetProviderKey(def.EnvVars, def.GetKey(&cfg.API), legacyKey).Value
+		apiKey = security.GetProviderKey(def.EnvVars, def.GetKey(&cfg.API), cfg.API.LegacyKeyFor(provider)).Value
 	}
 	override := cfg.API.Retry.Providers[provider]
 	identity := fmt.Sprintf(
-		"provider=%q\x00model=%q\x00custom_base=%q\x00ollama_base=%q\x00key=%q\x00temp=%g\x00max=%d/%d\x00thinking=%t/%d\x00effort=%q\x00retry=%d/%d/%d\x00provider_retry=%d/%d",
+		"provider=%q\x00model=%q\x00custom_base=%q\x00ollama_base=%q\x00key=%q\x00temp=%g\x00max=%d/%d\x00thinking=%t/%d/%s\x00effort=%q\x00retry=%d/%d/%d\x00provider_retry=%d/%d",
 		provider,
 		modelID,
 		cfg.Model.CustomBaseURL,
@@ -290,6 +294,7 @@ func clientConfigFingerprint(cfg *config.Config, provider, modelID string) strin
 		cfg.Model.MaxToolArgumentBytes,
 		cfg.Model.EnableThinking,
 		cfg.Model.ThinkingBudget,
+		cfg.Model.ThinkingMode,
 		cfg.Model.ReasoningEffort,
 		cfg.API.Retry.RetryDelay,
 		cfg.API.Retry.HTTPTimeout,
@@ -308,6 +313,8 @@ func createClientForProvider(ctx context.Context, cfg *config.Config, provider, 
 		return newGLMClient(cfg, modelID)
 	case "deepseek":
 		return newDeepSeekClient(cfg, modelID)
+	case "kimi":
+		return newKimiClient(cfg, modelID)
 	case "ollama":
 		return newOllamaClient(cfg, modelID)
 	default:
@@ -362,7 +369,7 @@ func EffectiveProviderTimeouts(cfg *config.Config, provider string) ProviderTime
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	defaultIdle, defaultHTTP := 30*time.Second, config.DefaultHTTPTimeout
 	switch provider {
-	case "glm":
+	case "glm", "kimi":
 		defaultIdle, defaultHTTP = 180*time.Second, 5*time.Minute
 	case "deepseek":
 		defaultIdle, defaultHTTP = 120*time.Second, 5*time.Minute
@@ -382,24 +389,21 @@ func EffectiveProviderTimeouts(cfg *config.Config, provider string) ProviderTime
 	}
 }
 
-// newGLMClient creates a GLM client using Z.AI's Anthropic-compatible API.
-func newGLMClient(cfg *config.Config, modelID string) (Client, error) {
+// All hosted backends share Messages transport and credential policy.
+// Only the registry can opt a provider into use of the legacy generic key.
+func newHostedClient(cfg *config.Config, provider, modelID, defaultURL string, enableThinking bool, thinkingBudget int32) (Client, error) {
 	// Load API key from environment or config via registry
 	if err := config.ValidateReasoningEffort(cfg.Model.ReasoningEffort); err != nil {
 		return nil, err
 	}
-	p := config.GetProvider("glm")
+	p := config.GetProvider(provider)
 	if p == nil {
-		return nil, fmt.Errorf("provider registry missing entry for glm")
+		return nil, fmt.Errorf("provider registry missing entry for %s", provider)
 	}
-	legacyKey := ""
-	if p.UsesLegacyKey {
-		legacyKey = cfg.API.APIKey
-	}
-	loadedKey := security.GetProviderKey(p.EnvVars, p.GetKey(&cfg.API), legacyKey)
+	loadedKey := security.GetProviderKey(p.EnvVars, p.GetKey(&cfg.API), cfg.API.LegacyKeyFor(provider))
 
 	if !loadedKey.IsSet() {
-		return nil, fmt.Errorf("%s API key required (set %s environment variable or use /login %s <key>)", p.DisplayName, p.EnvVars[0], p.Name)
+		return nil, fmt.Errorf("%s API key required (set %s or run gokin --setup --provider %s)", p.DisplayName, p.EnvVars[0], p.Name)
 	}
 
 	// Log key source for debugging (without exposing the key)
@@ -413,15 +417,37 @@ func newGLMClient(cfg *config.Config, modelID string) (Client, error) {
 		return nil, fmt.Errorf("invalid %s API key: %w", p.DisplayName, err)
 	}
 
-	// Use custom base URL if provided, otherwise use default GLM endpoint
 	baseURL := cfg.Model.CustomBaseURL
 	if baseURL == "" {
-		baseURL = DefaultGLMBaseURL
+		baseURL = defaultURL
 	}
 
-	// GLM/Z.AI needs longer timeouts — server is slower than Anthropic.
-	timeouts := EffectiveProviderTimeouts(cfg, "glm")
+	timeouts := EffectiveProviderTimeouts(cfg, provider)
 
+	anthropicConfig := AnthropicConfig{
+		APIKey:               loadedKey.Value,
+		BaseURL:              baseURL,
+		Model:                modelID,
+		MaxTokens:            cfg.Model.MaxOutputTokens,
+		MaxToolArgumentBytes: cfg.Model.MaxToolArgumentBytes,
+		Temperature:          cfg.Model.Temperature,
+		StreamEnabled:        true,
+		EnableThinking:       enableThinking,
+		ThinkingBudget:       thinkingBudget,
+		ReasoningEffort:      cfg.Model.ConfiguredEffort(provider, modelID),
+		StreamIdleTimeout:    timeouts.StreamIdleTimeout,
+		// Request retries are orchestrated at App layer.
+		MaxRetries:  0,
+		RetryDelay:  cfg.API.Retry.RetryDelay,
+		HTTPTimeout: timeouts.ResponseHeaderTimeout,
+		Provider:    provider,
+	}
+
+	return NewAnthropicClient(anthropicConfig)
+}
+
+// newGLMClient creates a GLM client using Z.AI's Anthropic-compatible API.
+func newGLMClient(cfg *config.Config, modelID string) (Client, error) {
 	// GLM 4.7+ supports extended thinking — enable by default if the user
 	// hasn't explicitly configured it. This includes the default GLM-5.3-Flash.
 	defaultBudget := int32(defaultGLMThinkingBudget)
@@ -446,26 +472,7 @@ func newGLMClient(cfg *config.Config, modelID string) (Client, error) {
 		enableThinking = true
 	}
 
-	anthropicConfig := AnthropicConfig{
-		APIKey:               loadedKey.Value,
-		BaseURL:              baseURL,
-		Model:                modelID,
-		MaxTokens:            cfg.Model.MaxOutputTokens,
-		MaxToolArgumentBytes: cfg.Model.MaxToolArgumentBytes,
-		Temperature:          cfg.Model.Temperature,
-		StreamEnabled:        true,
-		EnableThinking:       enableThinking,
-		ThinkingBudget:       thinkingBudget,
-		ReasoningEffort:      cfg.Model.ReasoningEffort,
-		StreamIdleTimeout:    timeouts.StreamIdleTimeout,
-		// Request retries are orchestrated at App layer.
-		MaxRetries:  0,
-		RetryDelay:  cfg.API.Retry.RetryDelay,
-		HTTPTimeout: timeouts.ResponseHeaderTimeout,
-		Provider:    "glm",
-	}
-
-	return NewAnthropicClient(anthropicConfig)
+	return newHostedClient(cfg, "glm", modelID, DefaultGLMBaseURL, enableThinking, thinkingBudget)
 }
 
 // supportsGLMThinking returns true for GLM models that support extended thinking.
@@ -481,39 +488,6 @@ const defaultDeepSeekThinkingBudget = 8192
 // newDeepSeekClient creates a DeepSeek client using the Anthropic-compat
 // endpoint (/anthropic), using the shared Anthropic wire-format client.
 func newDeepSeekClient(cfg *config.Config, modelID string) (Client, error) {
-	p := config.GetProvider("deepseek")
-	if p == nil {
-		return nil, fmt.Errorf("provider registry missing entry for deepseek")
-	}
-	legacyKey := ""
-	if p.UsesLegacyKey {
-		legacyKey = cfg.API.APIKey
-	}
-	loadedKey := security.GetProviderKey(p.EnvVars, p.GetKey(&cfg.API), legacyKey)
-
-	if !loadedKey.IsSet() {
-		return nil, fmt.Errorf("%s API key required (set %s environment variable or use /login %s <key>)", p.DisplayName, p.EnvVars[0], p.Name)
-	}
-
-	logging.Debug("loaded API key",
-		"provider", p.Name,
-		"source", loadedKey.Source,
-		"model", modelID)
-
-	if err := security.ValidateKeyFormat(loadedKey.Value); err != nil {
-		return nil, fmt.Errorf("invalid %s API key: %w", p.DisplayName, err)
-	}
-
-	baseURL := cfg.Model.CustomBaseURL
-	if baseURL == "" {
-		baseURL = DefaultDeepSeekBaseURL
-	}
-
-	// DeepSeek V4 reasoning tool chains can pause 30-60s between chunks
-	// on deep analytical calls. Wider idle tolerance than GLM's default
-	// matches real-world behaviour.
-	timeouts := EffectiveProviderTimeouts(cfg, "deepseek")
-
 	// Auto-enable thinking for supported model IDs. Saved retired IDs are
 	// resolved to current Flash before this factory runs.
 	enableThinking := cfg.Model.EnableThinking
@@ -529,25 +503,30 @@ func newDeepSeekClient(cfg *config.Config, modelID string) (Client, error) {
 		thinkingBudget = normalizeThinkingBudget(thinkingBudget, defaultDeepSeekThinkingBudget)
 	}
 
-	anthropicConfig := AnthropicConfig{
-		APIKey:               loadedKey.Value,
-		BaseURL:              baseURL,
-		Model:                modelID,
-		MaxTokens:            cfg.Model.MaxOutputTokens,
-		MaxToolArgumentBytes: cfg.Model.MaxToolArgumentBytes,
-		Temperature:          cfg.Model.Temperature,
-		StreamEnabled:        true,
-		EnableThinking:       enableThinking,
-		ThinkingBudget:       thinkingBudget,
-		ReasoningEffort:      cfg.Model.ReasoningEffort,
-		StreamIdleTimeout:    timeouts.StreamIdleTimeout,
-		MaxRetries:           0, // Request retries are orchestrated at App layer.
-		RetryDelay:           cfg.API.Retry.RetryDelay,
-		HTTPTimeout:          timeouts.ResponseHeaderTimeout,
-		Provider:             "deepseek",
-	}
+	return newHostedClient(cfg, "deepseek", modelID, DefaultDeepSeekBaseURL, enableThinking, thinkingBudget)
+}
 
-	return NewAnthropicClient(anthropicConfig)
+// Kimi Code can route a misspelled ID to a different model. Validate the
+// subscription endpoints while leaving private gateways free to use other IDs.
+func canonicalKimiModel(baseURL, id string) (string, error) {
+	switch strings.ToLower(strings.TrimRight(strings.TrimSpace(baseURL), "/")) {
+	case "", DefaultKimiBaseURL, "https://api.kimi.com/coding":
+		info, ok := GetModelInfo(strings.ToLower(id))
+		if !ok || info.Provider != "kimi" {
+			return "", &TerminalProviderError{Code: "kimi_model_not_found", Message: fmt.Sprintf("unknown Kimi Code model %q. Use an exact ID from gokin models kimi, e.g. k3.1-pro", id)}
+		}
+		return info.ID, nil
+	}
+	return id, nil
+}
+
+func newKimiClient(cfg *config.Config, modelID string) (Client, error) {
+	enabled := cfg.Model.EnableThinking || config.KimiSupportsThinking(modelID)
+	budget := normalizeThinkingBudget(cfg.Model.ThinkingBudget, 8192)
+	if config.ResolveThinkingMode(cfg.Model.ThinkingMode) == config.ThinkingModeOff {
+		enabled, budget = config.KimiK3(modelID), 0
+	}
+	return newHostedClient(cfg, "kimi", modelID, DefaultKimiBaseURL, enabled, budget)
 }
 
 // supportsDeepSeekThinking covers current IDs and legacy reasoning aliases.
@@ -563,7 +542,7 @@ func supportsDeepSeekThinking(modelID string) bool {
 }
 
 // newOllamaClient creates an Ollama client for local LLM inference.
-func newOllamaClient(cfg *config.Config, modelID string) (Client, error) {
+func newOllamaClient(cfg *config.Config, modelID string) (*OllamaClient, error) {
 	// Load optional API key (for remote Ollama servers with auth)
 	p := config.GetProvider("ollama")
 	if p == nil {

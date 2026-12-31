@@ -18,20 +18,20 @@ jobs:
 
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
-          go-version: '1.25'
+          go-version: '1.26'
 
       - name: Build binaries
         run: |
           # Linux
-          GOOS=linux GOARCH=amd64 go build -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o gokin-linux-amd64 ./cmd/gokin
-          GOOS=linux GOARCH=arm64 go build -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o gokin-linux-arm64 ./cmd/gokin
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o gokin-linux-amd64 ./cmd/gokin
+          GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o gokin-linux-arm64 ./cmd/gokin
 
           # macOS
-          GOOS=darwin GOARCH=amd64 go build -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o gokin-darwin-amd64 ./cmd/gokin
-          GOOS=darwin GOARCH=arm64 go build -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o gokin-darwin-arm64 ./cmd/gokin
+          GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o gokin-darwin-amd64 ./cmd/gokin
+          GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o gokin-darwin-arm64 ./cmd/gokin
 
           # Windows
-          GOOS=windows GOARCH=amd64 go build -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o gokin-windows-amd64.exe ./cmd/gokin
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o gokin-windows-amd64.exe ./cmd/gokin
 
       - name: Create archives
         run: |

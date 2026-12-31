@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"gokin/internal/format"
 	"gokin/internal/skills"
 	"gokin/internal/toolschema"
 
@@ -57,7 +58,12 @@ func (rc *ResponseCompressor) CompressFunctionResponse(part *genai.FunctionRespo
 	}
 
 	// Process each field in the response
+	success, hasStatus := part.Response["success"].(bool)
 	for key, value := range part.Response {
+		if text, ok := value.(string); ok && hasStatus && !success && key == "content" {
+			compressed.Response[key] = format.ClipDiagnostic(text, rc.maxChars, "\n...[truncated]...\n")
+			continue
+		}
 		if preserveContent && key == "content" {
 			compressed.Response[key] = value
 			continue

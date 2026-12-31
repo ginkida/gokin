@@ -84,7 +84,7 @@ func TestAgentDoneGateMaxFixes_Caps(t *testing.T) {
 // nothing-mutated both skip without ever building/running checks.
 func TestRunDoneGateAtBreak_SkipGuards(t *testing.T) {
 	var output strings.Builder
-	fixes, gen := 0, -1
+	fixes, gen := donegate.RepairState{}, -1
 	ctx := context.Background()
 
 	a := &Agent{workDir: "/tmp/x"}

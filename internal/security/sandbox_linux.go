@@ -30,10 +30,16 @@ func wrapBashSandbox(cmd *exec.Cmd, launcher string, mounts []sandboxMount, secr
 	}
 	for _, mount := range mounts {
 		if !mount.writable {
-			if _, err := os.Lstat(mount.path); os.IsNotExist(err) {
+			resolved, err := filepath.EvalSymlinks(mount.path)
+			if os.IsNotExist(err) {
 				continue
 			} else if err != nil {
 				return err
+			}
+			// A mount follows links, so it would expose the target instead of
+			// protecting the link. Callers add a granted target separately.
+			if resolved != mount.path {
+				continue
 			}
 		}
 		flag := "--ro-bind"

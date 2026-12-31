@@ -107,6 +107,7 @@ const (
 
 // Message types for communication.
 type (
+	GitDiffMsg        string // Literal /diff output, never parsed as Markdown.
 	StreamTextMsg     string
 	StreamThinkingMsg string
 	// QueuedCountMsg carries the current type-ahead queue length (sent on
@@ -288,6 +289,7 @@ type (
 		ShowTokenUsage      bool
 		HintsEnabled        bool
 		ShowToolCalls       bool
+		ModelProvider       string // Current provider for the model picker
 		ModelName           string // Current model name (empty = no change)
 		ModelRoundTimeout   time.Duration
 	}
@@ -353,13 +355,6 @@ type (
 		// sub-agent tool line shows meaningful output, not just a name.
 		Success bool
 		Summary string
-	}
-
-	// InlineDiffMsg carries a compact diff for display in the output stream.
-	InlineDiffMsg struct {
-		FilePath string
-		OldText  string
-		NewText  string
 	}
 
 	// AgentTreeUpdateMsg carries a snapshot of the coordinated agent tree.
@@ -528,6 +523,9 @@ type RuntimeStatusSnapshot struct {
 type RuntimeStatusMsg struct {
 	Status RuntimeStatusSnapshot
 }
+
+// CommandSucceededMsg updates the running composer's ranking without retaining arguments.
+type CommandSucceededMsg struct{ Name string }
 
 // OpenModelSelectorMsg opens the interactive model selector (the Ctrl+K
 // picker) — sent by the app when /model runs with no arguments.
