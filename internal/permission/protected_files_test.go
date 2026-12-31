@@ -83,6 +83,21 @@ func TestSensitiveBashReads(t *testing.T) {
 	}
 }
 
+func TestSensitiveBashReadsWithNonLatinNames(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "секреты"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "секреты", "живой.key"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"cat секреты/*.key", `cat \секреты/жив*.key`, "cat 'секреты'/*", "cat */живой.key", "cat секреты/живой.key"} {
+		if len(sensitiveBashReads(map[string]any{"command": command}, root)) != 1 {
+			t.Errorf("%q: secret not noticed", command)
+		}
+	}
+}
+
 func TestIgnoredFilesDoNotStopSearch(t *testing.T) {
 	root := protectedFixture(t)
 	if out, err := exec.Command("git", "init", root).CombinedOutput(); err != nil {

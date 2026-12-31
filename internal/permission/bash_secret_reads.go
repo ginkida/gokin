@@ -146,20 +146,23 @@ func (s *bashSecretScan) word(word *syntax.Word) bashWord {
 					literal(s.home)
 					value = value[1:]
 				}
+				start := 0 // of the text not written yet
 				for j := 0; j < len(value); j++ {
 					c := value[j]
 					switch {
 					case c == '\\' && j+1 < len(value) && (!quoted || strings.IndexByte("$`\"\\\n", value[j+1]) >= 0):
-						j++
-						literal(value[j : j+1])
+						literal(value[start:j])
+						j++ // the next character is ordinary text
+						start = j
 					case !quoted && strings.IndexByte("*?[]", c) >= 0:
+						literal(value[start:j])
+						start = j + 1
 						result.glob = result.glob || c != ']'
 						text.WriteByte(c)
 						pattern.WriteByte(c)
-					default:
-						literal(value[j : j+1])
 					}
 				}
+				literal(value[start:])
 			case *syntax.SglQuoted:
 				literal(part.Value)
 			case *syntax.DblQuoted:
@@ -189,11 +192,12 @@ func (s *bashSecretScan) word(word *syntax.Word) bashWord {
 
 func escapeGlob(text string) string {
 	var out strings.Builder
-	for _, r := range text {
-		if strings.ContainsRune(`*?[]\`, r) {
+	out.Grow(len(text))
+	for i := range len(text) { // the metacharacters are single bytes
+		if strings.IndexByte(`*?[]\`, text[i]) >= 0 {
 			out.WriteByte('\\')
 		}
-		out.WriteRune(r)
+		out.WriteByte(text[i])
 	}
 	return out.String()
 }
