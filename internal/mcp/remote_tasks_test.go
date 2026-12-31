@@ -281,18 +281,21 @@ func TestRemoteTasksSurviveMonitorRestartAndStayWithOriginalSession(t *testing.T
 }
 
 func TestRemoteTasksLeaseAndAuthorityBinding(t *testing.T) {
-	var polls, cancels atomic.Int32
+	var misdirected atomic.Int32
 	server := taskFixture(t, func(w http.ResponseWriter, r *http.Request, message *JSONRPCMessage) {
+		// A poll that the first manager sent before its shutdown may be handled
+		// after it, so only the reconfigured manager's requests count.
+		if r.Header.Get("X-Authority") != "" && strings.HasPrefix(message.Method, "tasks/") {
+			misdirected.Add(1)
+		}
 		switch message.Method {
 		case MethodToolsCall:
 			state := taskState("working")
 			state["resultType"] = "task"
 			writeRPCResult(w, message, state)
 		case "tasks/get":
-			polls.Add(1)
 			writeRPCResult(w, message, taskState("working"))
 		case "tasks/cancel":
-			cancels.Add(1)
 			writeRPCResult(w, message, map[string]any{"resultType": "complete"})
 		}
 	})
@@ -309,7 +312,6 @@ func TestRemoteTasksLeaseAndAuthorityBinding(t *testing.T) {
 	second.mu.Lock()
 	second.servers["tasks"].Headers = map[string]string{"X-Authority": "replacement"}
 	second.mu.Unlock()
-	before := polls.Load()
 	if err := second.TaskRuntime().Resume("bound"); err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +319,7 @@ func TestRemoteTasksLeaseAndAuthorityBinding(t *testing.T) {
 	if err := second.TaskRuntime().CancelRemoteTask(t.Context(), info.ID); err == nil {
 		t.Fatal("cancel sent to reconfigured authority")
 	}
-	if polls.Load() != before || cancels.Load() != 0 {
+	if misdirected.Load() != 0 {
 		t.Fatal("old task reached a changed server")
 	}
 }
